@@ -23,7 +23,10 @@ struct GhRepoViewJson {
     std::string name;
   };
   std::optional<DefaultBranch> defaultBranchRef;
-  std::optional<bool> autoMergeAllowed;
+};
+
+struct GhRepoApiJson {
+  std::optional<bool> allow_auto_merge;
 };
 
 struct GhUserJson {
@@ -140,6 +143,7 @@ auto is_permanent_gh_error(int exit_code, std::string_view msg) -> bool {
          || msg.find("Could not resolve") != std::string_view::npos
          || msg.find("not found") != std::string_view::npos
          || msg.find("already exists") != std::string_view::npos
+         || msg.find("Unknown JSON field") != std::string_view::npos
          || msg.find("not logged into any GitHub hosts") != std::string_view::npos;
 }
 
@@ -328,8 +332,7 @@ auto GitHubClient::gh_retry(std::vector<std::string> args) const -> Result<std::
 }
 
 auto GitHubClient::detect_repo() const -> Result<RepoInfo> {
-  auto out =
-    gh_retry({"repo", "view", "--json", "nameWithOwner,defaultBranchRef,autoMergeAllowed"});
+  auto out = gh_retry({"repo", "view", "--json", "nameWithOwner,defaultBranchRef"});
   if (!out.has_value()) {
     return std::unexpected(out.error());
   }
@@ -344,7 +347,15 @@ auto GitHubClient::detect_repo() const -> Result<RepoInfo> {
     (parsed.defaultBranchRef.has_value() && !parsed.defaultBranchRef->name.empty())
       ? parsed.defaultBranchRef->name
       : "main";
-  info.allow_auto_merge = parsed.autoMergeAllowed.value_or(false);
+  auto api_out = gh_retry({"api", "repos/" + info.name_with_owner});
+  if (!api_out.has_value()) {
+    return std::unexpected(api_out.error());
+  }
+  detail::GhRepoApiJson api_parsed;
+  if (glz::read<kOpts>(api_parsed, *api_out)) {
+    return err(ExitCode::api_unavailable, "could not parse gh api repos output");
+  }
+  info.allow_auto_merge = api_parsed.allow_auto_merge.value_or(false);
   return info;
 }
 

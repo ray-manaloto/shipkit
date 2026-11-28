@@ -542,10 +542,13 @@ jobs:
       }
       auto joined = shipkit::util::join(spec.argv, " ");
       if (joined.find("repo view") != std::string::npos) {
-        return {
-          0,
-          R"({"nameWithOwner":"ray-manaloto/demo","defaultBranchRef":{"name":"main"},"autoMergeAllowed":false})",
-          "", false};
+        expect(joined.find("autoMergeAllowed") == std::string::npos);
+        return {0, R"({"nameWithOwner":"ray-manaloto/demo","defaultBranchRef":{"name":"main"}})",
+                "", false};
+      }
+      if (spec.argv.size() == 3 && spec.argv[1] == "api"
+          && spec.argv[2] == "repos/ray-manaloto/demo") {
+        return {0, R"({"allow_auto_merge":false})", "", false};
       }
       if (joined.find("gh api user") != std::string::npos) {
         return {0, R"({"id":1428022,"login":"sortakool"})", "", false};
@@ -620,10 +623,13 @@ jobs:
       }
       auto joined = shipkit::util::join(spec.argv, " ");
       if (joined.find("repo view") != std::string::npos) {
-        return {
-          0,
-          R"({"nameWithOwner":"ray-manaloto/demo","defaultBranchRef":{"name":"main"},"autoMergeAllowed":false})",
-          "", false};
+        expect(joined.find("autoMergeAllowed") == std::string::npos);
+        return {0, R"({"nameWithOwner":"ray-manaloto/demo","defaultBranchRef":{"name":"main"}})",
+                "", false};
+      }
+      if (spec.argv.size() == 3 && spec.argv[1] == "api"
+          && spec.argv[2] == "repos/ray-manaloto/demo") {
+        return {0, R"({"allow_auto_merge":false})", "", false};
       }
       if (joined.find("pr list") != std::string::npos) {
         return {0, R"([{"number":7}])", "", false};
@@ -653,6 +659,42 @@ jobs:
     expect(!std::filesystem::exists(feature));
     expect(
       std::filesystem::is_regular_file(main_repo / ".planning" / "plan-feat" / "task_plan.md"));
+  };
+
+  "detect_repo reads allow_auto_merge from rest api and rejects unknown fields"_test = [] {
+    MockRunner runner;
+    runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+      if (spec.argv.size() >= 3 && spec.argv[1] == "repo" && spec.argv[2] == "view") {
+        return {0, R"({"nameWithOwner":"ray-manaloto/demo","defaultBranchRef":{"name":"trunk"}})",
+                "", false};
+      }
+      if (spec.argv.size() == 3 && spec.argv[1] == "api"
+          && spec.argv[2] == "repos/ray-manaloto/demo") {
+        return {0, R"({"allow_auto_merge":true})", "", false};
+      }
+      return {1, "", "unexpected gh call", false};
+    };
+
+    shipkit::GitHubClient gh(runner, std::filesystem::temp_directory_path());
+    auto info = gh.detect_repo();
+    expect(info.has_value()) << (info.has_value() ? "" : info.error().message);
+    expect(info->name_with_owner == "ray-manaloto/demo");
+    expect(info->default_branch == "trunk");
+    expect(info->allow_auto_merge);
+    expect(runner.recorded.size() == std::size_t{2});
+    expect(runner.recorded[0]
+           == std::vector<std::string>{"gh", "repo", "view", "--json",
+                                       "nameWithOwner,defaultBranchRef"});
+    expect(runner.recorded[1] == std::vector<std::string>{"gh", "api", "repos/ray-manaloto/demo"});
+
+    runner.recorded.clear();
+    runner.handler = [](shipkit::ProcessSpec const &) -> shipkit::ProcessResult {
+      return {1, "", R"(Unknown JSON field: "autoMergeAllowed")", false};
+    };
+    auto fail = gh.detect_repo();
+    expect(!fail.has_value());
+    expect(fail.error().code == shipkit::ExitCode::refused);
+    expect(runner.recorded.size() == std::size_t{1});
   };
 };
 
