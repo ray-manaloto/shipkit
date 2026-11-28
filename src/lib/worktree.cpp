@@ -38,6 +38,9 @@ struct BaseResolution {
 
 auto resolve_bases(GitClient const &git, std::optional<std::string> const &base)
   -> Result<BaseResolution> {
+  if (deadline_expired(git.deadline())) {
+    return err(ExitCode::timeout, "TimeoutError: time budget used up");
+  }
   auto remotes_res = git.remotes();
   if (!remotes_res.has_value()) {
     return std::unexpected(remotes_res.error());
@@ -50,7 +53,11 @@ auto resolve_bases(GitClient const &git, std::optional<std::string> const &base)
   }
 
   if (base.has_value() && !base->empty()) {
-    if (!git.rev_parse(*base + "^{commit}").has_value()) {
+    auto rp = git.rev_parse(*base + "^{commit}");
+    if (!rp.has_value()) {
+      if (rp.error().code == ExitCode::timeout) {
+        return std::unexpected(rp.error());
+      }
       return err(ExitCode::timeout, "--base " + *base + " is not a commit");
     }
     std::string name = *base;
@@ -67,6 +74,9 @@ auto resolve_bases(GitClient const &git, std::optional<std::string> const &base)
   if (!remote.empty()) {
     auto sym =
       git.run_raw({"symbolic-ref", "--quiet", "--short", "refs/remotes/" + remote + "/HEAD"});
+    if (sym.timed_out) {
+      return err(ExitCode::timeout, "TimeoutError: time budget used up");
+    }
     if (sym.exit_code == 0) {
       auto s = util::trim(sym.stdout_str);
       std::string prefix = remote + "/";
@@ -78,11 +88,24 @@ auto resolve_bases(GitClient const &git, std::optional<std::string> const &base)
   }
   if (name.empty()) {
     for (std::string_view cand : {"main", "master"}) {
-      if (git.show_ref_exists("refs/heads/" + std::string(cand))
-          || (!remote.empty()
-              && git.show_ref_exists("refs/remotes/" + remote + "/" + std::string(cand)))) {
+      auto local_ex = git.show_ref_exists_checked("refs/heads/" + std::string(cand));
+      if (!local_ex.has_value()) {
+        return std::unexpected(local_ex.error());
+      }
+      if (*local_ex) {
         name = std::string(cand);
         break;
+      }
+      if (!remote.empty()) {
+        auto rem_ex =
+          git.show_ref_exists_checked("refs/remotes/" + remote + "/" + std::string(cand));
+        if (!rem_ex.has_value()) {
+          return std::unexpected(rem_ex.error());
+        }
+        if (*rem_ex) {
+          name = std::string(cand);
+          break;
+        }
       }
     }
   }
@@ -97,9 +120,16 @@ auto resolve_bases(GitClient const &git, std::optional<std::string> const &base)
   }
   std::vector<std::string> refs;
   for (auto const &r : candidates) {
-    if (git.show_ref_exists(r)) {
+    auto ex = git.show_ref_exists_checked(r);
+    if (!ex.has_value()) {
+      return std::unexpected(ex.error());
+    }
+    if (*ex) {
       refs.push_back(r);
     }
+  }
+  if (refs.empty()) {
+    return err(ExitCode::timeout, "base branch '" + name + "' has no local or remote ref");
   }
   return BaseResolution{std::move(name), std::move(refs)};
 }
@@ -107,52 +137,85 @@ auto resolve_bases(GitClient const &git, std::optional<std::string> const &base)
 class BasesCache {
 public:
   BasesCache(GitClient const &git, BaseResolution base_res)
-    : git_(git), name_(std::move(base_res.name)), refs_(std::move(base_res.refs)) {
+    : git_(git), name_(std::move(base_res.name)), refs_(std::move(base_res.refs)) {}
+
+  [[nodiscard]] auto init() -> Result<void> {
     std::unordered_set<std::string> seen_shas;
     for (auto const &ref : refs_) {
+      if (deadline_expired(git_.deadline())) {
+        return err(ExitCode::timeout, "TimeoutError: time budget used up");
+      }
       auto sha = git_.rev_parse(ref + "^{commit}");
-      if (sha.has_value() && seen_shas.insert(*sha).second) {
+      if (!sha.has_value()) {
+        if (sha.error().code == ExitCode::timeout) {
+          return std::unexpected(sha.error());
+        }
+        continue;
+      }
+      if (seen_shas.insert(*sha).second) {
         distinct_.push_back(ref);
       }
     }
+    return {};
   }
 
   [[nodiscard]] auto name() const noexcept -> std::string const & { return name_; }
   [[nodiscard]] auto refs() const noexcept -> std::vector<std::string> const & { return refs_; }
 
-  [[nodiscard]] auto in_mainline(std::string const &tip) -> bool {
+  [[nodiscard]] auto in_mainline(std::string const &tip) -> Result<bool> {
     if (!mainline_loaded_) {
-      mainline_loaded_ = true;
       for (auto const &ref : distinct_) {
-        if (auto shas = git_.rev_list_first_parent(ref); shas.has_value()) {
-          mainline_.insert(shas->begin(), shas->end());
+        if (deadline_expired(git_.deadline())) {
+          return err(ExitCode::timeout, "TimeoutError: time budget used up");
         }
+        auto shas = git_.rev_list_first_parent(ref);
+        if (!shas.has_value()) {
+          return std::unexpected(shas.error());
+        }
+        mainline_.insert(shas->begin(), shas->end());
       }
+      mainline_loaded_ = true;
     }
     return mainline_.contains(tip);
   }
 
-  [[nodiscard]] auto merged_into(std::string const &tip) -> std::string const & {
+  [[nodiscard]] auto merged_into(std::string const &tip) -> Result<std::string> {
     if (auto it = merged_cache_.find(tip); it != merged_cache_.end()) {
       return it->second;
     }
     std::string found;
     for (auto const &b : refs_) {
-      if (git_.is_ancestor(tip, b)) {
+      if (deadline_expired(git_.deadline())) {
+        return err(ExitCode::timeout, "TimeoutError: time budget used up");
+      }
+      auto is_and = git_.is_ancestor_checked(tip, b);
+      if (!is_and.has_value()) {
+        return std::unexpected(is_and.error());
+      }
+      if (*is_and) {
         found = b;
         break;
       }
     }
-    return merged_cache_.emplace(tip, std::move(found)).first->second;
+    merged_cache_.emplace(tip, found);
+    return found;
   }
 
-  [[nodiscard]] auto fork(std::string const &base, std::string const &tip) -> std::string const & {
+  [[nodiscard]] auto fork(std::string const &base, std::string const &tip) -> Result<std::string> {
     std::string key = base + '\0' + tip;
     if (auto it = forks_cache_.find(key); it != forks_cache_.end()) {
       return it->second;
     }
-    auto mb = git_.merge_base(base, tip).value_or(std::string{});
-    return forks_cache_.emplace(std::move(key), std::move(mb)).first->second;
+    if (deadline_expired(git_.deadline())) {
+      return err(ExitCode::timeout, "TimeoutError: time budget used up");
+    }
+    auto mb = git_.merge_base_checked(base, tip);
+    if (!mb.has_value()) {
+      return std::unexpected(mb.error());
+    }
+    std::string val = mb->value_or(std::string{});
+    forks_cache_.emplace(std::move(key), val);
+    return val;
   }
 
   [[nodiscard]] auto load_patches(std::vector<std::string> const &tips) -> Result<void> {
@@ -165,12 +228,12 @@ public:
       }
       std::set<std::string> fork_set;
       for (auto const &t : tips) {
-        if (deadline_expired(git_.deadline())) {
-          return err(ExitCode::timeout, "TimeoutError: time budget used up");
+        auto f = fork(base, t);
+        if (!f.has_value()) {
+          return std::unexpected(f.error());
         }
-        auto const &f = fork(base, t);
-        if (!f.empty()) {
-          fork_set.insert(f);
+        if (!f->empty()) {
+          fork_set.insert(*f);
         }
       }
       if (fork_set.empty()) {
@@ -179,7 +242,11 @@ public:
       std::vector<std::string> fork_list(fork_set.begin(), fork_set.end());
       std::string floor_sha = fork_list[0];
       if (fork_list.size() > 1) {
-        floor_sha = git_.merge_base_octopus(fork_list).value_or(std::string{});
+        auto oct = git_.merge_base_octopus_checked(fork_list);
+        if (!oct.has_value()) {
+          return std::unexpected(oct.error());
+        }
+        floor_sha = oct->value_or(std::string{});
       }
       std::string range = floor_sha.empty() ? base : (floor_sha + ".." + base);
       auto log_res = git_.run_raw(
@@ -187,19 +254,31 @@ public:
       if (log_res.timed_out || deadline_expired(git_.deadline())) {
         return err(ExitCode::timeout, "TimeoutError: time budget used up");
       }
-      auto pairs = git_.patch_ids(log_res.stdout_str)
-                     .value_or(std::vector<std::pair<std::string, std::string>>{});
+      auto pairs_res = git_.patch_ids(log_res.stdout_str);
+      if (!pairs_res.has_value()) {
+        if (pairs_res.error().code == ExitCode::timeout) {
+          return std::unexpected(pairs_res.error());
+        }
+        continue;
+      }
       auto &index = patches_[base];
-      for (auto const &[pid, commit] : pairs) {
+      for (auto const &[pid, commit] : *pairs_res) {
         index.try_emplace(pid, commit);
       }
     }
     return {};
   }
 
-  [[nodiscard]] auto squash_merged(std::string const &tip) -> std::string {
+  [[nodiscard]] auto squash_merged(std::string const &tip) -> Result<std::string> {
     for (auto const &base : distinct_) {
-      auto const &fk = fork(base, tip);
+      if (deadline_expired(git_.deadline())) {
+        return err(ExitCode::timeout, "TimeoutError: time budget used up");
+      }
+      auto fk_res = fork(base, tip);
+      if (!fk_res.has_value()) {
+        return std::unexpected(fk_res.error());
+      }
+      std::string const &fk = *fk_res;
       if (fk.empty()) {
         continue;
       }
@@ -207,29 +286,46 @@ public:
       if (base_it == patches_.end() || base_it->second.empty()) {
         continue;
       }
-      auto landed = [&](std::string const &pid) -> std::string {
+      auto landed = [&](std::string const &pid) -> Result<std::string> {
         auto it = base_it->second.find(pid);
         if (it == base_it->second.end()) {
-          return "";
+          return std::string{};
         }
-        if (!git_.is_ancestor(it->second, fk)) {
+        auto is_and = git_.is_ancestor_checked(it->second, fk);
+        if (!is_and.has_value()) {
+          return std::unexpected(is_and.error());
+        }
+        if (!*is_and) {
           return it->second;
         }
-        return "";
+        return std::string{};
       };
       auto count_res = git_.rev_list_count({"--no-merges", fk + ".." + tip});
       if (!count_res.has_value()) {
+        if (count_res.error().code == ExitCode::timeout) {
+          return std::unexpected(count_res.error());
+        }
         continue;
       }
       auto const count = static_cast<std::size_t>(*count_res);
       auto mine_log = git_.run_raw({"log", "--no-merges", "--no-ext-diff", "--no-color", "-p",
                                     "--format=commit %H", fk + ".." + tip});
-      auto mine = git_.patch_ids(mine_log.stdout_str)
-                    .value_or(std::vector<std::pair<std::string, std::string>>{});
-      if (!mine.empty() && mine.size() == count) {
+      if (mine_log.timed_out || deadline_expired(git_.deadline())) {
+        return err(ExitCode::timeout, "TimeoutError: time budget used up");
+      }
+      auto mine_res = git_.patch_ids(mine_log.stdout_str);
+      if (!mine_res.has_value()) {
+        if (mine_res.error().code == ExitCode::timeout) {
+          return std::unexpected(mine_res.error());
+        }
+      } else if (!mine_res->empty() && mine_res->size() == count) {
         bool all_landed = true;
-        for (auto const &[pid, _] : mine) {
-          if (landed(pid).empty()) {
+        for (auto const &[pid, _] : *mine_res) {
+          auto lres = landed(pid);
+          if (!lres.has_value()) {
+            return std::unexpected(lres.error());
+          }
+          if (lres->empty()) {
             all_landed = false;
             break;
           }
@@ -239,17 +335,28 @@ public:
         }
       }
       auto whole_diff = git_.run_raw({"diff", "--no-ext-diff", "--no-color", fk, tip});
-      auto whole = git_.patch_ids(whole_diff.stdout_str)
-                     .value_or(std::vector<std::pair<std::string, std::string>>{});
-      if (!whole.empty()) {
-        auto commit = landed(whole[0].first);
-        if (!commit.empty()) {
+      if (whole_diff.timed_out || deadline_expired(git_.deadline())) {
+        return err(ExitCode::timeout, "TimeoutError: time budget used up");
+      }
+      auto whole_res = git_.patch_ids(whole_diff.stdout_str);
+      if (!whole_res.has_value()) {
+        if (whole_res.error().code == ExitCode::timeout) {
+          return std::unexpected(whole_res.error());
+        }
+        continue;
+      }
+      if (!whole_res->empty()) {
+        auto lres = landed((*whole_res)[0].first);
+        if (!lres.has_value()) {
+          return std::unexpected(lres.error());
+        }
+        if (!lres->empty()) {
           return "squash of " + std::to_string(count) + " commit(s) matches " + base + " "
-                 + commit.substr(0, std::min<std::size_t>(9, commit.size())) + " (patch-id)";
+                 + lres->substr(0, std::min<std::size_t>(9, lres->size())) + " (patch-id)";
         }
       }
     }
-    return "";
+    return std::string{};
   }
 
 private:
@@ -313,8 +420,11 @@ auto prune_base_ref(GitClient const &git) -> std::string {
     return "";
   }
   auto remotes_res = git.remotes();
+  if (!remotes_res.has_value()) {
+    return "";
+  }
   std::string want;
-  if (remotes_res.has_value() && !remotes_res->empty()) {
+  if (!remotes_res->empty()) {
     std::string remote =
       (std::find(remotes_res->begin(), remotes_res->end(), "origin") != remotes_res->end())
         ? "origin"
@@ -333,10 +443,13 @@ auto allowlist_blocker(std::filesystem::path const &main_root, WorktreeAuditEntr
   if (!e.branch.has_value() || !e.branch->starts_with("wt/") || e.branch->size() <= 3) {
     return std::string(kNeedsOwner);
   }
+  std::string slug = e.branch->substr(3);
+  if (!util::is_valid_slug(slug)) {
+    return std::string(kNeedsOwner) + "; invalid wt/* branch slug";
+  }
   if (!e.worktree.has_value()) {
     return std::string(kNeedsOwner) + "; no worktree, so no PLAN_ID to check";
   }
-  std::string slug = e.branch->substr(3);
   auto const sibling = main_root.parent_path() / (main_root.filename().string() + "-" + slug);
   if (util::normalize_path(*e.worktree) != util::normalize_path(sibling)) {
     return std::string(kNeedsOwner) + "; worktree is not " + sibling.string();
@@ -355,7 +468,11 @@ auto prune_blocker(ProcessRunner &runner, GitClient const &main_git,
   if (prune_base.empty()) {
     return "no origin/<default> (or local default) ref to verify the merge against";
   }
-  if (!main_git.is_ancestor(e.head, prune_base)) {
+  auto is_and = main_git.is_ancestor_checked(e.head, prune_base);
+  if (!is_and.has_value()) {
+    return is_and.error().message;
+  }
+  if (!*is_and) {
     return "not merged into " + std::string(prune_base);
   }
   if (e.branch.has_value()) {
@@ -379,7 +496,8 @@ auto prune_blocker(ProcessRunner &runner, GitClient const &main_git,
   if (e.locked) {
     return "worktree is locked";
   }
-  if (!std::filesystem::is_directory(*e.worktree)) {
+  std::error_code ec;
+  if (!std::filesystem::is_directory(*e.worktree, ec) || ec) {
     return "worktree directory is missing; run `git worktree prune`";
   }
   if (check_dirty_path(runner, *e.worktree) != false) {
@@ -394,7 +512,14 @@ auto prune_blocker(ProcessRunner &runner, GitClient const &main_git,
   if (plan_id.empty()) {
     return "worktree pins no PLAN_ID in mise.local.toml, so no learn review can be checked";
   }
-  if (!has_review_for_plan(reviews_ledger_path(), plan_id)) {
+  if (!util::is_safe_single_name(plan_id)) {
+    return "worktree pins invalid PLAN_ID '" + plan_id + "'";
+  }
+  auto hr = has_review_for_plan(reviews_ledger_path(), plan_id);
+  if (!hr.has_value()) {
+    return "learn review ledger error: " + hr.error().message;
+  }
+  if (!*hr) {
     return "PLAN_ID " + plan_id
            + " has no recorded post-task-learn review; land it with `mise run pr:land` (only the owner may approve --skip-learn-check)";
   }
@@ -428,6 +553,14 @@ auto run_worktree_new(ProcessRunner &runner, WorktreeNewOptions const &opts, std
                "invalid slug '" + opts.slug
                  + "': use lowercase alphanumeric, '-', or '_' starting with alphanumeric");
   }
+  std::filesystem::path cwd = opts.cwd;
+  if (cwd.empty()) {
+    std::error_code ec;
+    cwd = std::filesystem::current_path(ec);
+    if (ec) {
+      return err(ExitCode::check_failed, "cannot determine current working directory");
+    }
+  }
 
   std::optional<IssueInfo> issue_info;
   if (opts.issue.has_value()) {
@@ -437,7 +570,7 @@ auto run_worktree_new(ProcessRunner &runner, WorktreeNewOptions const &opts, std
     if (!runner.find_in_path("gh").has_value()) {
       return err(ExitCode::check_failed, "gh CLI is required when --issue is specified");
     }
-    GitHubClient gh(runner, opts.cwd);
+    GitHubClient gh(runner, cwd);
     auto fetched = gh.view_issue(*opts.issue);
     if (!fetched.has_value()) {
       return err(ExitCode::check_failed, fetched.error().message);
@@ -449,7 +582,7 @@ auto run_worktree_new(ProcessRunner &runner, WorktreeNewOptions const &opts, std
     return err(ExitCode::check_failed, pwf_check.error().message);
   }
 
-  GitClient git(runner, opts.cwd);
+  GitClient git(runner, cwd);
   auto root_res = git.toplevel();
   if (!root_res.has_value()) {
     return err(ExitCode::check_failed, root_res.error().message);
@@ -464,36 +597,73 @@ auto run_worktree_new(ProcessRunner &runner, WorktreeNewOptions const &opts, std
   std::filesystem::path const wt_dir = main_root.parent_path() / (repo_name + "-" + opts.slug);
   std::string const branch = "wt/" + opts.slug;
 
-  if (std::filesystem::exists(wt_dir)) {
-    return err(ExitCode::check_failed, "worktree directory already exists: " + wt_dir.string());
+  std::error_code wt_ec;
+  if (std::filesystem::exists(wt_dir, wt_ec) || wt_ec) {
+    return err(ExitCode::check_failed,
+               wt_ec ? ("cannot check worktree directory: " + wt_ec.message())
+                     : ("worktree directory already exists: " + wt_dir.string()));
   }
 
-  bool const branch_exists = git.show_ref_exists("refs/heads/" + branch);
+  auto branch_exists_res = git.show_ref_exists_checked("refs/heads/" + branch);
+  if (!branch_exists_res.has_value()) {
+    return err(ExitCode::check_failed, branch_exists_res.error().message);
+  }
+  bool const branch_exists = *branch_exists_res;
+  if (branch_exists && opts.base != "HEAD") {
+    return err(ExitCode::check_failed,
+               "branch '" + branch + "' already exists; remove it first or omit --base");
+  }
   auto add_res = branch_exists ? git.worktree_add(wt_dir, branch)
                                : git.worktree_add(wt_dir, branch, std::string_view(opts.base));
   if (!add_res.has_value()) {
     return err(ExitCode::check_failed, add_res.error().message);
   }
 
+  auto rollback = [&]() {
+    GitClient mg(runner, main_root);
+    (void)mg.worktree_remove(wt_dir, true);
+    if (!branch_exists && mg.show_ref_exists("refs/heads/" + branch)) {
+      (void)mg.branch_delete(branch, true);
+    }
+    (void)mg.worktree_prune();
+  };
+
   auto pwf_res = init_worktree_plan(runner, wt_dir, opts.slug, issue_info);
   if (!pwf_res.has_value()) {
+    rollback();
     return err(ExitCode::check_failed, pwf_res.error().message);
   }
 
   auto ml_res = write_mise_local(wt_dir, pwf_res->plan_id, issue_info);
   if (!ml_res.has_value()) {
+    rollback();
     return err(ExitCode::check_failed, ml_res.error().message);
   }
 
+  std::vector<std::string> const clean_mise_unset = {
+    "VIRTUAL_ENV",
+    "DOTFILES_DOCTOR_SCOPE",
+    "MISE_PROJECT_ROOT",
+    "MISE_CONFIG_ROOT",
+  };
   if (runner.find_in_path("mise").has_value()) {
     ProcessSpec trust_spec;
-    trust_spec.argv = {"mise", "trust", wt_dir.string()};
+    trust_spec.argv = {"mise", "trust", "--all"};
     trust_spec.cwd = wt_dir;
-    (void)runner.run(trust_spec);
+    trust_spec.unset_env = clean_mise_unset;
+    auto tres = runner.run(trust_spec);
+    if (tres.exit_code != 0) {
+      rollback();
+      return err(
+        ExitCode::check_failed,
+        "mise trust failed in " + wt_dir.string() + ": "
+          + util::truncate_for_error(tres.stderr_str.empty() ? tres.stdout_str : tres.stderr_str));
+    }
   }
 
   auto doc_res = run_plan_doctor(runner, wt_dir, pwf_res->plan_id);
   if (!doc_res.has_value()) {
+    rollback();
     return err(ExitCode::check_failed, doc_res.error().message);
   }
   if (!doc_res->empty()) {
@@ -504,7 +674,11 @@ auto run_worktree_new(ProcessRunner &runner, WorktreeNewOptions const &opts, std
   }
 
   auto cfg_res = load_repo_config(wt_dir);
-  std::string post_hook = cfg_res.has_value() ? cfg_res->worktree_post_hook : std::string{};
+  if (!cfg_res.has_value()) {
+    rollback();
+    return err(ExitCode::check_failed, cfg_res.error().message);
+  }
+  std::string post_hook = cfg_res->worktree_post_hook;
   if (post_hook.empty()) {
     if (auto disc = discover_mise_hook(runner, wt_dir, {"worktree:new:post", "worktree:post"});
         disc.has_value()) {
@@ -515,6 +689,7 @@ auto run_worktree_new(ProcessRunner &runner, WorktreeNewOptions const &opts, std
     ProcessSpec hook_spec;
     hook_spec.argv = {"sh", "-c", post_hook};
     hook_spec.cwd = wt_dir;
+    hook_spec.unset_env = clean_mise_unset;
     hook_spec.set_env = {{"MISE_YES", "1"},
                          {"SHIPKIT_WORKTREE", wt_dir.string()},
                          {"SHIPKIT_PLAN_ID", pwf_res->plan_id}};
@@ -522,15 +697,19 @@ auto run_worktree_new(ProcessRunner &runner, WorktreeNewOptions const &opts, std
     if (hres.exit_code != 0) {
       err_out << "warn: worktree:post hook failed in " << wt_dir.string() << '\n';
     }
-  } else if (runner.find_in_path("mise").has_value() && std::filesystem::exists(wt_dir / "uv.lock")
-             && std::filesystem::exists(wt_dir / "pyproject.toml")) {
-    ProcessSpec deps_spec;
-    deps_spec.argv = {"mise", "deps", "uv"};
-    deps_spec.cwd = wt_dir;
-    deps_spec.set_env = {{"MISE_YES", "1"}};
-    if (runner.run(deps_spec).exit_code != 0) {
-      err_out << "warn: mise deps uv failed in " << wt_dir.string()
-              << "; run it there before hk check\n";
+  } else {
+    std::error_code uvec;
+    if (runner.find_in_path("mise").has_value() && std::filesystem::exists(wt_dir / "uv.lock", uvec)
+        && !uvec && std::filesystem::exists(wt_dir / "pyproject.toml", uvec) && !uvec) {
+      ProcessSpec deps_spec;
+      deps_spec.argv = {"mise", "deps", "uv"};
+      deps_spec.cwd = wt_dir;
+      deps_spec.unset_env = clean_mise_unset;
+      deps_spec.set_env = {{"MISE_YES", "1"}};
+      if (runner.run(deps_spec).exit_code != 0) {
+        err_out << "warn: mise deps uv failed in " << wt_dir.string()
+                << "; run it there before hk check\n";
+      }
     }
   }
 
@@ -544,6 +723,7 @@ auto run_worktree_new(ProcessRunner &runner, WorktreeNewOptions const &opts, std
   auto verified = write_worktree_evidence(pwf_res->plan_dir / "worktree-evidence.json", wt_dir,
                                           branch, pwf_res->plan_id, issue_info);
   if (!verified.has_value()) {
+    rollback();
     return err(ExitCode::check_failed, verified.error().message);
   }
 
@@ -572,7 +752,15 @@ auto run_worktree_rm(ProcessRunner &runner, WorktreeRmOptions const &opts)
   if (!util::is_valid_slug(opts.slug)) {
     return err(ExitCode::check_failed, "invalid slug '" + opts.slug + "'");
   }
-  GitClient git(runner, opts.cwd);
+  std::filesystem::path cwd = opts.cwd;
+  if (cwd.empty()) {
+    std::error_code ec;
+    cwd = std::filesystem::current_path(ec);
+    if (ec) {
+      return err(ExitCode::check_failed, "cannot determine current working directory");
+    }
+  }
+  GitClient git(runner, cwd);
   auto main_res = git.main_root();
   if (!main_res.has_value()) {
     return err(ExitCode::check_failed, main_res.error().message);
@@ -587,12 +775,15 @@ auto run_worktree_rm(ProcessRunner &runner, WorktreeRmOptions const &opts)
   report.branch = branch;
 
   GitClient main_git(runner, main_root);
-  if (std::filesystem::is_directory(wt_dir)) {
+  std::error_code wt_ec;
+  if (std::filesystem::is_directory(wt_dir, wt_ec) && !wt_ec) {
     auto rm_res = main_git.worktree_remove(wt_dir, opts.force);
     if (!rm_res.has_value()) {
       return err(ExitCode::check_failed, rm_res.error().message);
     }
     report.removed_worktree = true;
+  } else {
+    (void)main_git.worktree_prune();
   }
   if (main_git.show_ref_exists("refs/heads/" + branch)) {
     auto del_res = main_git.branch_delete(branch, opts.force);
@@ -621,8 +812,14 @@ auto audit_worktrees(ProcessRunner &runner, std::filesystem::path const &repo,
     return std::unexpected(base_res.error());
   }
   BasesCache bases(git, std::move(*base_res));
+  if (auto init_res = bases.init(); !init_res.has_value()) {
+    return std::unexpected(init_res.error());
+  }
   auto remotes_res = git.remotes();
-  bool const has_remote = remotes_res.has_value() && !remotes_res->empty();
+  if (!remotes_res.has_value()) {
+    return std::unexpected(remotes_res.error());
+  }
+  bool const has_remote = !remotes_res->empty();
 
   std::unordered_map<std::string, WorktreeEntry const *> by_branch;
   for (auto const &t : *trees_res) {
@@ -656,8 +853,13 @@ auto audit_worktrees(ProcessRunner &runner, std::filesystem::path const &repo,
     if (t.branch.has_value() || t.bare || t.head.empty()) {
       continue;
     }
-    auto when = git.show_commit_unix(t.head).value_or(0);
-    rows.push_back(Row{std::nullopt, t.head, "", "", when, &t});
+    auto when_res = git.show_commit_unix(t.head);
+    if (!when_res.has_value()) {
+      if (when_res.error().code == ExitCode::timeout) {
+        return std::unexpected(when_res.error());
+      }
+    }
+    rows.push_back(Row{std::nullopt, t.head, "", "", when_res.value_or(0), &t});
   }
 
   std::vector<std::string> squash_candidates;
@@ -665,9 +867,20 @@ auto audit_worktrees(ProcessRunner &runner, std::filesystem::path const &repo,
     if (deadline_expired(deadline)) {
       return err(ExitCode::timeout, "TimeoutError: time budget used up");
     }
-    if ((!r.branch.has_value() || *r.branch != bases.name()) && !bases.in_mainline(r.tip)
-        && bases.merged_into(r.tip).empty()) {
-      squash_candidates.push_back(r.tip);
+    if (!r.branch.has_value() || *r.branch != bases.name()) {
+      auto ml_res = bases.in_mainline(r.tip);
+      if (!ml_res.has_value()) {
+        return std::unexpected(ml_res.error());
+      }
+      if (!*ml_res) {
+        auto mi_res = bases.merged_into(r.tip);
+        if (!mi_res.has_value()) {
+          return std::unexpected(mi_res.error());
+        }
+        if (mi_res->empty()) {
+          squash_candidates.push_back(r.tip);
+        }
+      }
     }
   }
   if (auto lp_res = bases.load_patches(squash_candidates); !lp_res.has_value()) {
@@ -686,11 +899,25 @@ auto audit_worktrees(ProcessRunner &runner, std::filesystem::path const &repo,
     bool const is_base = r.branch.has_value() && *r.branch == bases.name();
     int local_only = 0;
     if (has_remote) {
-      local_only = static_cast<int>(git.rev_list_count({r.tip, "--not", "--remotes"}).value_or(0));
+      auto cnt_res = git.rev_list_count({r.tip, "--not", "--remotes"});
+      if (!cnt_res.has_value()) {
+        if (cnt_res.error().code == ExitCode::timeout) {
+          return std::unexpected(cnt_res.error());
+        }
+      } else {
+        local_only = static_cast<int>(*cnt_res);
+      }
     } else if (!is_base && !bases.refs().empty()) {
       std::vector<std::string> args{r.tip, "--not"};
       args.insert(args.end(), bases.refs().begin(), bases.refs().end());
-      local_only = static_cast<int>(git.rev_list_count(std::move(args)).value_or(0));
+      auto cnt_res = git.rev_list_count(std::move(args));
+      if (!cnt_res.has_value()) {
+        if (cnt_res.error().code == ExitCode::timeout) {
+          return std::unexpected(cnt_res.error());
+        }
+      } else {
+        local_only = static_cast<int>(*cnt_res);
+      }
     }
 
     std::string status;
@@ -699,17 +926,33 @@ auto audit_worktrees(ProcessRunner &runner, std::filesystem::path const &repo,
     std::string merged_into;
 
     if (!is_base) {
-      if (bases.in_mainline(r.tip)) {
+      auto ml_res = bases.in_mainline(r.tip);
+      if (!ml_res.has_value()) {
+        return std::unexpected(ml_res.error());
+      }
+      if (*ml_res) {
         status = "no-commits";
         detail = "tip is a commit of the base's own history";
-      } else if (auto const &m = bases.merged_into(r.tip); !m.empty()) {
-        status = "merged";
-        detail = "merged into " + m;
-        merged_into = m;
-      } else if (auto sq = bases.squash_merged(r.tip); !sq.empty()) {
-        status = "squash-merged";
-        detail = std::move(sq);
-        out_local_only = local_only;
+      } else {
+        auto mi_res = bases.merged_into(r.tip);
+        if (!mi_res.has_value()) {
+          return std::unexpected(mi_res.error());
+        }
+        if (!mi_res->empty()) {
+          status = "merged";
+          detail = "merged into " + *mi_res;
+          merged_into = *mi_res;
+        } else {
+          auto sq_res = bases.squash_merged(r.tip);
+          if (!sq_res.has_value()) {
+            return std::unexpected(sq_res.error());
+          }
+          if (!sq_res->empty()) {
+            status = "squash-merged";
+            detail = std::move(*sq_res);
+            out_local_only = local_only;
+          }
+        }
       }
     }
     if (status.empty()) {
@@ -722,10 +965,14 @@ auto audit_worktrees(ProcessRunner &runner, std::filesystem::path const &repo,
         detail = std::to_string(local_only) + " commit(s) on no remote";
         out_local_only = local_only;
       } else if (!r.upstream.empty() && !r.track.empty()) {
-        auto behind = git.rev_list_count({r.tip + ".." + r.upstream}).value_or(0);
-        if (behind > 0) {
+        auto beh_res = git.rev_list_count({r.tip + ".." + r.upstream});
+        if (!beh_res.has_value()) {
+          if (beh_res.error().code == ExitCode::timeout) {
+            return std::unexpected(beh_res.error());
+          }
+        } else if (*beh_res > 0) {
           status = "behind";
-          detail = std::to_string(behind) + " commit(s) behind " + r.upstream;
+          detail = std::to_string(*beh_res) + " commit(s) behind " + r.upstream;
         }
       }
     }
@@ -750,6 +997,9 @@ auto audit_worktrees(ProcessRunner &runner, std::filesystem::path const &repo,
     entry.local_only = out_local_only;
     entry.age_days = std::max(0.0, static_cast<double>(now_sec - r.when) / kDaySeconds);
     entries.push_back(std::move(entry));
+  }
+  if (deadline_expired(deadline)) {
+    return err(ExitCode::timeout, "TimeoutError: time budget used up");
   }
   return entries;
 }
@@ -795,17 +1045,50 @@ auto prune_merged_worktrees(ProcessRunner &runner, std::filesystem::path const &
     if (entry.worktree.has_value()) {
       auto const planning = *entry.worktree / ".planning";
       std::error_code ec;
-      if (std::filesystem::is_directory(planning, ec)) {
-        for (auto const &p : std::filesystem::directory_iterator(planning, ec)) {
-          if (p.is_directory(ec)) {
-            auto dst = main_root / ".planning" / p.path().filename();
-            std::filesystem::create_directories(dst.parent_path(), ec);
-            std::filesystem::copy(p.path(), dst,
-                                  std::filesystem::copy_options::recursive
-                                    | std::filesystem::copy_options::overwrite_existing,
-                                  ec);
+      bool const has_planning = std::filesystem::is_directory(planning, ec);
+      if (ec && ec != std::errc::no_such_file_or_directory) {
+        report.failed.push_back(label + ": cannot inspect .planning: " + ec.message());
+        continue;
+      }
+      bool preserve_failed = false;
+      if (has_planning) {
+        std::filesystem::directory_iterator it(planning, ec);
+        if (ec) {
+          report.failed.push_back(label + ": cannot iterate .planning: " + ec.message());
+          preserve_failed = true;
+        } else {
+          for (auto const &p : it) {
+            bool const is_dir = p.is_directory(ec);
+            if (ec) {
+              report.failed.push_back(label + ": cannot inspect .planning entry: " + ec.message());
+              preserve_failed = true;
+              break;
+            }
+            if (is_dir) {
+              auto dst = main_root / ".planning" / p.path().filename();
+              std::filesystem::create_directories(dst.parent_path(), ec);
+              if (ec) {
+                report.failed.push_back(label + ": cannot create " + dst.parent_path().string()
+                                        + ": " + ec.message());
+                preserve_failed = true;
+                break;
+              }
+              std::filesystem::copy(p.path(), dst,
+                                    std::filesystem::copy_options::recursive
+                                      | std::filesystem::copy_options::overwrite_existing,
+                                    ec);
+              if (ec) {
+                report.failed.push_back(label + ": cannot preserve " + p.path().string() + ": "
+                                        + ec.message());
+                preserve_failed = true;
+                break;
+              }
+            }
           }
         }
+      }
+      if (preserve_failed) {
+        continue;
       }
       auto rm_res = main_git.worktree_remove(*entry.worktree, false);
       if (!rm_res.has_value()) {
@@ -827,18 +1110,28 @@ auto prune_merged_worktrees(ProcessRunner &runner, std::filesystem::path const &
   return report;
 }
 
-auto run_worktree_audit_doctor(ProcessRunner &runner, std::filesystem::path const &repo,
-                               double stale_days, double budget_s, std::ostream &out) -> int {
-  if (budget_s <= 0.0) {
-    out << "worktree-stale: skipped (TimeoutError: time budget used up)\n";
+auto collect_audit_doctor(ProcessRunner &runner, std::filesystem::path const &repo,
+                          double stale_days, double budget_s, std::ostream &out,
+                          WorktreeAuditReport *report_out) -> int {
+  if (!std::isfinite(budget_s) || budget_s <= 0.0) {
+    std::string msg = "worktree-stale: skipped (TimeoutError: time budget used up)";
+    out << msg << '\n';
+    if (report_out != nullptr) {
+      report_out->doctor_summary = msg;
+    }
     return 0;
   }
+  double const clamped_s = std::min(budget_s, 86400.0);
   auto const dur = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-    std::chrono::duration<double>(budget_s));
+    std::chrono::duration<double>(clamped_s));
   auto const deadline = std::chrono::steady_clock::now() + dur;
   auto entries_res = audit_worktrees(runner, repo, std::nullopt, false, deadline);
   if (!entries_res.has_value()) {
-    out << "worktree-stale: skipped (" << entries_res.error().message << ")\n";
+    std::string msg = "worktree-stale: skipped (" + entries_res.error().message + ")";
+    out << msg << '\n';
+    if (report_out != nullptr) {
+      report_out->doctor_summary = msg;
+    }
     return 0;
   }
   std::vector<WorktreeAuditEntry> stale;
@@ -850,27 +1143,57 @@ auto run_worktree_audit_doctor(ProcessRunner &runner, std::filesystem::path cons
   for (auto const &e : stale) {
     std::string where = e.worktree.has_value() ? (" (worktree " + e.worktree->string() + ")") : "";
     std::string gone = (e.status == "upstream-gone") ? (" (" + e.detail + ")") : "";
-    out << "WARNING worktree-stale: " << entry_label(e) << where << ": " << e.local_only
-        << " commit(s) on no remote" << gone << ", last commit " << static_cast<int>(e.age_days)
-        << "d ago; push it or delete it\n";
+    std::string wline = "WARNING worktree-stale: " + entry_label(e) + where + ": "
+                        + std::to_string(e.local_only) + " commit(s) on no remote" + gone
+                        + ", last commit " + std::to_string(static_cast<int>(e.age_days))
+                        + "d ago; push it or delete it";
+    out << wline << '\n';
+    if (report_out != nullptr) {
+      report_out->doctor_warnings.push_back(wline);
+    }
   }
-  out << std::format(
-    "worktree-stale: {} unpushed branch(es) older than {:g} days (of {} branches/worktrees); details: mise run worktree:audit\n",
+  std::string summary = std::format(
+    "worktree-stale: {} unpushed branch(es) older than {:g} days (of {} branches/worktrees); details: mise run worktree:audit",
     stale.size(), stale_days, entries_res->size());
+  out << summary << '\n';
+  if (report_out != nullptr) {
+    report_out->doctor_summary = summary;
+  }
   return 0;
+}
+
+auto run_worktree_audit_doctor(ProcessRunner &runner, std::filesystem::path const &repo,
+                               double stale_days, double budget_s, std::ostream &out) -> int {
+  return collect_audit_doctor(runner, repo, stale_days, budget_s, out, nullptr);
 }
 
 auto run_worktree_audit(ProcessRunner &runner, WorktreeAuditOptions const &opts, std::ostream &out,
                         std::ostream &err_out) -> Result<WorktreeAuditReport> {
-  auto const repo = util::normalize_path(opts.repo);
+  std::filesystem::path raw_repo = opts.repo;
+  if (raw_repo.empty()) {
+    std::error_code ec;
+    raw_repo = std::filesystem::current_path(ec);
+    if (ec) {
+      return err(ExitCode::timeout, "cannot determine current working directory");
+    }
+  }
+  auto const repo = util::normalize_path(raw_repo);
+  if (opts.doctor && opts.prune_merged) {
+    return err(ExitCode::timeout, "--doctor cannot be combined with --prune-merged");
+  }
   if (opts.prune_merged && opts.base.has_value() && !opts.base->empty()) {
     return err(
       ExitCode::timeout,
       "--base cannot be combined with --prune-merged (pruning always verifies against origin/<default>, else the local default)");
   }
   if (opts.doctor) {
-    (void)run_worktree_audit_doctor(runner, repo, opts.stale_days, opts.budget_s, out);
-    return WorktreeAuditReport{};
+    WorktreeAuditReport report;
+    GitClient git(runner, repo);
+    if (auto mr = git.main_root(); mr.has_value()) {
+      report.main_root = *mr;
+    }
+    (void)collect_audit_doctor(runner, repo, opts.stale_days, opts.budget_s, out, &report);
+    return report;
   }
   auto entries_res = audit_worktrees(runner, repo, opts.base, true);
   if (!entries_res.has_value()) {
@@ -908,13 +1231,17 @@ auto run_worktree_audit(ProcessRunner &runner, WorktreeAuditOptions const &opts,
   if (!opts.prune_merged) {
     if (counts["merged"] > 0) {
       out
-        << "nothing deleted; --prune-merged removes only clean, learn-reviewed wt/* worktrees merged into origin/main (other merged branches are report-only: needs owner approval)\n";
+        << "nothing deleted; --prune-merged removes only clean, learn-reviewed wt/* worktrees merged into the default branch (other merged branches are report-only: needs owner approval)\n";
     }
     return report;
   }
 
-  auto prune_res =
-    prune_merged_worktrees(runner, repo, report.entries, std::filesystem::current_path());
+  std::error_code cwd_ec;
+  auto caller_cwd = std::filesystem::current_path(cwd_ec);
+  if (cwd_ec) {
+    caller_cwd = repo;
+  }
+  auto prune_res = prune_merged_worktrees(runner, repo, report.entries, caller_cwd);
   if (!prune_res.has_value()) {
     return std::unexpected(prune_res.error());
   }

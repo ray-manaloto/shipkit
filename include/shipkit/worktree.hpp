@@ -16,7 +16,7 @@ struct WorktreeNewOptions {
   std::string slug;
   std::string base = "HEAD";
   std::optional<int> issue;
-  std::filesystem::path cwd = std::filesystem::current_path();
+  std::filesystem::path cwd;
 };
 
 struct WorktreeNewReport {
@@ -30,7 +30,7 @@ struct WorktreeNewReport {
 struct WorktreeRmOptions {
   std::string slug;
   bool force = false;
-  std::filesystem::path cwd = std::filesystem::current_path();
+  std::filesystem::path cwd;
 };
 
 struct WorktreeRmReport {
@@ -61,7 +61,7 @@ struct WorktreePruneReport {
 };
 
 struct WorktreeAuditOptions {
-  std::filesystem::path repo = std::filesystem::current_path();
+  std::filesystem::path repo;
   std::optional<std::string> base;
   bool prune_merged = false;
   bool doctor = false;
@@ -73,6 +73,8 @@ struct WorktreeAuditReport {
   std::filesystem::path main_root;
   std::vector<WorktreeAuditEntry> entries;
   std::optional<WorktreePruneReport> prune;
+  std::vector<std::string> doctor_warnings;
+  std::string doctor_summary;
 };
 
 [[nodiscard]] auto run_worktree_new(ProcessRunner &runner, WorktreeNewOptions const &opts,

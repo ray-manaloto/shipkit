@@ -53,6 +53,10 @@ public:
   [[nodiscard]] auto ok(std::vector<std::string> args,
                         std::optional<std::filesystem::path> override_cwd = std::nullopt) const
     -> bool;
+  [[nodiscard]] auto
+  ok_checked(std::vector<std::string> args,
+             std::optional<std::filesystem::path> override_cwd = std::nullopt) const
+    -> Result<bool>;
 
   [[nodiscard]] auto toplevel() const -> Result<std::filesystem::path>;
   [[nodiscard]] auto common_dir() const -> Result<std::filesystem::path>;
@@ -63,13 +67,20 @@ public:
   [[nodiscard]] auto list_worktrees() const -> Result<std::vector<WorktreeEntry>>;
   [[nodiscard]] auto remotes() const -> Result<std::vector<std::string>>;
   [[nodiscard]] auto show_ref_exists(std::string_view ref) const -> bool;
+  [[nodiscard]] auto show_ref_exists_checked(std::string_view ref) const -> Result<bool>;
   [[nodiscard]] auto rev_parse(std::string_view rev) const -> Result<std::string>;
   [[nodiscard]] auto is_ancestor(std::string_view ancestor, std::string_view descendant) const
     -> bool;
+  [[nodiscard]] auto is_ancestor_checked(std::string_view ancestor,
+                                         std::string_view descendant) const -> Result<bool>;
   [[nodiscard]] auto merge_base(std::string_view a, std::string_view b) const
     -> std::optional<std::string>;
+  [[nodiscard]] auto merge_base_checked(std::string_view a, std::string_view b) const
+    -> Result<std::optional<std::string>>;
   [[nodiscard]] auto merge_base_octopus(std::vector<std::string> const &refs) const
     -> std::optional<std::string>;
+  [[nodiscard]] auto merge_base_octopus_checked(std::vector<std::string> const &refs) const
+    -> Result<std::optional<std::string>>;
   [[nodiscard]] auto rev_list_first_parent(std::string_view ref) const
     -> Result<std::vector<std::string>>;
   [[nodiscard]] auto rev_list_count(std::vector<std::string> args) const -> Result<std::int64_t>;
@@ -79,6 +90,9 @@ public:
   [[nodiscard]] auto show_commit_unix(std::string_view rev) const -> Result<std::int64_t>;
   [[nodiscard]] auto show_file_at_commit(std::string_view rev, std::string_view path) const
     -> std::optional<std::string>;
+  [[nodiscard]] auto show_file_at_commit_checked(std::string_view rev, std::string_view path) const
+    -> Result<std::optional<std::string>>;
+  [[nodiscard]] auto worktree_prune() const -> Result<void>;
   [[nodiscard]] auto log_oneline(std::string_view range) const -> Result<std::string>;
   [[nodiscard]] auto pull_ff_only(std::string_view remote, std::string_view branch) const
     -> Result<void>;

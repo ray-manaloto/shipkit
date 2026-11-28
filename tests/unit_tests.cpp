@@ -1,3 +1,6 @@
+#include <unistd.h>
+
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -43,6 +46,9 @@ struct ScopedEnv {
     }
   }
 
+  ScopedEnv(ScopedEnv const &) = delete;
+  ScopedEnv &operator=(ScopedEnv const &) = delete;
+
   ~ScopedEnv() {
     if (old_val.has_value()) {
       ::setenv(key.c_str(), old_val->c_str(), 1);
@@ -56,11 +62,17 @@ struct TempDir {
   std::filesystem::path path;
 
   explicit TempDir(std::string_view prefix) {
+    static std::atomic<std::uint64_t> seq{0};
     auto now = std::chrono::steady_clock::now().time_since_epoch().count();
-    path =
-      std::filesystem::temp_directory_path() / (std::string(prefix) + "-" + std::to_string(now));
+    auto id = seq.fetch_add(1, std::memory_order_relaxed);
+    path = std::filesystem::temp_directory_path()
+           / (std::string(prefix) + "-" + std::to_string(::getpid()) + "-" + std::to_string(now)
+              + "-" + std::to_string(id));
     std::filesystem::create_directories(path);
   }
+
+  TempDir(TempDir const &) = delete;
+  TempDir &operator=(TempDir const &) = delete;
 
   ~TempDir() {
     std::error_code ec;
@@ -176,12 +188,51 @@ GITHUB_ISSUE = "#42"
     expect(shipkit::read_mise_local_plan_id(tmp.path) == "2026-11-28-shipkit");
   };
 
+  "config bracketed arrays, unknown keys, redaction, and path utils"_test = [] {
+    TempDir tmp("shipkit-cfg-edge");
+    write_file(tmp.path / ".shipkit.toml", R"(
+[ship]
+required_checks = [
+  "lint # with hash and ] bracket",
+  "tests", # trailing comment
+]
+)");
+    auto ok_cfg = shipkit::load_repo_config(tmp.path);
+    expect(ok_cfg.has_value()) << (ok_cfg.has_value() ? "" : ok_cfg.error().message);
+    expect(ok_cfg->required_checks.size() == std::size_t{2});
+    expect(ok_cfg->required_checks[0] == "lint # with hash and ] bracket");
+    expect(ok_cfg->required_checks[1] == "tests");
+
+    write_file(tmp.path / ".shipkit.toml", "[ship]\nunknown_key = true\n");
+    auto bad_key = shipkit::load_repo_config(tmp.path);
+    expect(!bad_key.has_value());
+
+    write_file(tmp.path / ".shipkit.toml", "[unknown_section]\nfoo = 1\n");
+    auto bad_sec = shipkit::load_repo_config(tmp.path);
+    expect(!bad_sec.has_value());
+
+    std::string fake_ghp = std::string("ghp") + "_1234567890abcdefghijklmnop";
+    std::string url = "https://x-access-token:" + fake_ghp + "@github.com/org/repo.git";
+    auto redacted = shipkit::util::redact_secrets(url);
+    expect(redacted.find(fake_ghp) == std::string::npos);
+
+    expect(!shipkit::util::is_inside("", "/tmp/a"));
+    expect(!shipkit::util::is_inside("/tmp/ab", "/tmp/a"));
+    expect(!shipkit::util::is_safe_single_name(".."));
+    expect(!shipkit::util::is_safe_single_name("a/b"));
+    expect(shipkit::util::is_safe_single_name("plan-1"));
+  };
+
   "learn ledger timestamps and outcomes"_test = [] {
     auto ts0 = shipkit::parse_iso8601_utc_ns("1970-01-01T00:00:00Z");
     expect(ts0.has_value() && *ts0 == 0);
 
     auto ts1 = shipkit::parse_iso8601_utc_ns("2026-11-28T20:00:00.123456789Z");
     expect(ts1.has_value() && *ts1 > 1'700'000'000'000'000'000LL);
+
+    expect(!shipkit::parse_iso8601_utc_ns("2026-11-28T20:00:00").has_value());
+    expect(!shipkit::parse_iso8601_utc_ns("2026-11-28T20:00:00+25:00").has_value());
+    expect(!shipkit::parse_iso8601_utc_ns("2026-11-28T20:00:00.Z").has_value());
 
     TempDir tmp("shipkit-learn");
     auto ledger = tmp.path / "reviews.jsonl";
@@ -190,11 +241,28 @@ GITHUB_ISSUE = "#42"
 {"plan_id":"p1","outcome":"no_new_proposals","timestamp_unix_ns":1700000000000000000}
 {"worktree_slug":"slug-x","outcome":"applied","timestamp_unix_ns":1800000000000000000}
 )");
-    expect(shipkit::has_review_for_plan(ledger, "p1"));
-    expect(!shipkit::has_review_for_plan(ledger, "p2"));
-    expect(shipkit::has_review_for_land(ledger, "p1", "other", "1970-01-01T00:00:00Z"));
-    expect(!shipkit::has_review_for_land(ledger, "p1", "other", "2026-11-28T00:00:00Z"));
-    expect(shipkit::has_review_for_land(ledger, "", "slug-x", "1970-01-01T00:00:00Z"));
+    auto p1 = shipkit::has_review_for_plan(ledger, "p1");
+    expect(p1.has_value() && *p1);
+    auto p2 = shipkit::has_review_for_plan(ledger, "p2");
+    expect(p2.has_value() && !*p2);
+    auto l1 = shipkit::has_review_for_land(ledger, "p1", "other", "1970-01-01T00:00:00Z");
+    expect(l1.has_value() && *l1);
+    auto l2 = shipkit::has_review_for_land(ledger, "p1", "other", "2026-11-28T00:00:00Z");
+    expect(l2.has_value() && !*l2);
+    auto l3 = shipkit::has_review_for_land(ledger, "", "slug-x", "1970-01-01T00:00:00Z");
+    expect(l3.has_value() && *l3);
+
+    auto bad_ledger = tmp.path / "bad.jsonl";
+    write_file(bad_ledger, "{not-valid-json\n");
+    expect(!shipkit::has_review_for_plan(bad_ledger, "p1").has_value());
+
+    auto missing_ts_ledger = tmp.path / "missing_ts.jsonl";
+    write_file(missing_ts_ledger, "{\"plan_id\":\"p1\",\"outcome\":\"applied\"}\n");
+    auto missing_ts_land =
+      shipkit::has_review_for_land(missing_ts_ledger, "p1", "", "1970-01-01T00:00:00Z");
+    expect(missing_ts_land.has_value() && !*missing_ts_land);
+    auto missing_ts_plan = shipkit::has_review_for_plan(missing_ts_ledger, "p1");
+    expect(missing_ts_plan.has_value() && *missing_ts_plan);
   };
 
   "pwf task_plan rewrite and timestamp format"_test = [] {
@@ -222,11 +290,17 @@ GITHUB_ISSUE = "#42"
   "github workflow job extraction and 403 ruleset fallback"_test = [] {
     auto jobs = shipkit::extract_workflow_job_names(R"(
 name: CI
+on:
+  workflow_dispatch:
+permissions:
+  checks: read
 jobs:
   lint-and-test:
     name: "Lint, Gates, and Tests"
     steps:
       - name: Checkout
+        with:
+          name: false-positive-step
   plain_job:
     runs-on: ubuntu-24.04
 )");
@@ -237,15 +311,16 @@ jobs:
 
     ScopedEnv no_sleep("SHIPKIT_NO_SLEEP", "1");
     MockRunner runner;
-    runner.handler = [](shipkit::ProcessSpec const &spec) {
-      if (spec.argv.size() >= 3 && spec.argv[0] == "gh" && spec.argv[1] == "api"
-          && spec.argv[2].find("/rules/branches/") != std::string::npos) {
-        return shipkit::ProcessResult{1, "", "gh: Upgrade to GitHub Pro (HTTP 403)", false};
+    std::string rules_err = "gh: Upgrade to GitHub Pro (HTTP 403)";
+    runner.handler = [&](shipkit::ProcessSpec const &spec) {
+      if (spec.argv.size() >= 4 && spec.argv[0] == "gh" && spec.argv[1] == "api"
+          && spec.argv[4].find("/rules/branches/") != std::string::npos) {
+        return shipkit::ProcessResult{1, "", rules_err, false};
       }
       return shipkit::ProcessResult{1, "", "unexpected", false};
     };
     shipkit::GitHubClient gh(runner, std::filesystem::current_path());
-    auto declared = gh.read_required_checks("owner/priv", "main", {"hk check --all"});
+    auto declared = gh.read_required_checks("owner/priv", "release/v1", {"hk check --all"});
     expect(declared.has_value());
     expect(declared->source == shipkit::RequiredChecks::Source::repo_declared);
     expect(declared->checks.size() == std::size_t{1} && declared->checks[0] == "hk check --all");
@@ -254,6 +329,10 @@ jobs:
     expect(fallback.has_value());
     expect(fallback->source == shipkit::RequiredChecks::Source::head_check_runs);
     expect(fallback->checks.empty());
+
+    rules_err = "gh: Not Found (HTTP 404)";
+    auto not_found = gh.read_required_checks("owner/priv", "main", {"hk check --all"});
+    expect(!not_found.has_value() && not_found.error().code == shipkit::ExitCode::refused);
   };
 
   "herdr tidy planning and apply rules"_test = [] {
@@ -277,15 +356,23 @@ jobs:
       mk("k", "claude-code", "done", gone_wt.string(), "keep-tab"),
       mk("me", "claude-code", "done", gone_wt.string(), "self"),
       mk("rem", "claude-code", "done", "/opt/elsewhere/wt", "remote"),
+      mk("pc/t7", "claude-code", "done", gone_wt.string(), "remote-addr"),
     };
     auto sweep = shipkit::plan_herdr_tidy(terms, std::nullopt, {"keep-tab"}, "me");
     expect(sweep.size() == std::size_t{1} && sweep[0].terminal.address == "a");
+
+    {
+      ScopedEnv no_home("HOME", std::nullopt);
+      auto empty_sweep = shipkit::plan_herdr_tidy(terms, std::nullopt, {}, "me");
+      expect(empty_sweep.empty());
+    }
 
     auto cwd_plan = shipkit::plan_herdr_tidy(
       {
         mk("in", "claude-code", "done", live_wt.string(), "in"),
         mk("sub", "codex", "idle", (live_wt / "sub").string(), "sub"),
         mk("sib", "claude-code", "done", (tmp.path / "live-wt2").string(), "sib"),
+        mk("pc/t8", "claude-code", "done", live_wt.string(), "remote-in-cwd"),
       },
       live_wt, {}, "");
     expect(cwd_plan.size() == std::size_t{2});
@@ -340,8 +427,9 @@ jobs:
     commit_file(runner, wt_merged, "merged.txt");
     write_file(wt_merged / ".planning" / "plan-merged" / "task_plan.md", "# plan\n");
     write_file(wt_merged / "mise.local.toml", "[env]\nPLAN_ID = \"plan-merged\"\n");
-    write_file(tmp.path / "state" / "agy-learn" / "reviews.jsonl",
-               "{\"plan_id\":\"plan-merged\",\"outcome\":\"applied\"}\n");
+    write_file(
+      tmp.path / "state" / "agy-learn" / "reviews.jsonl",
+      "{\"plan_id\":\"plan-merged\",\"outcome\":\"applied\",\"timestamp_unix_ns\":1800000000000000000}\n");
 
     (void)git_cmd(runner, main_repo,
                   {"worktree", "add", "-q", "-b", "wt/dirty", wt_dirty.string()});
@@ -370,6 +458,10 @@ jobs:
     auto bad_res = shipkit::run_worktree_audit(runner, bad_opts, out, err_out);
     expect(!bad_res.has_value() && bad_res.error().code == shipkit::ExitCode::timeout);
 
+    auto bad_combo =
+      shipkit::run_worktree_audit(runner, {main_repo, std::nullopt, true, true, 3.0}, out, err_out);
+    expect(!bad_combo.has_value() && bad_combo.error().code == shipkit::ExitCode::timeout);
+
     auto prune_res = shipkit::run_worktree_audit(
       runner, {main_repo, std::nullopt, true, false, 3.0}, out, err_out);
     expect(prune_res.has_value()) << (prune_res.has_value() ? "" : prune_res.error().message);
@@ -384,6 +476,11 @@ jobs:
     expect(doc_rc == 0);
     expect(doc_out.str().find("worktree-stale: skipped (TimeoutError: time budget used up)")
            != std::string::npos);
+
+    auto doc_rep = shipkit::run_worktree_audit(runner, {main_repo, std::nullopt, false, true, 3.0},
+                                               out, err_out);
+    expect(doc_rep.has_value()) << (doc_rep.has_value() ? "" : doc_rep.error().message);
+    expect(!doc_rep->doctor_summary.empty());
   };
 
   "pr land refuses main checkout"_test = [] {
@@ -548,8 +645,9 @@ jobs:
     auto blocked = shipkit::run_pr_land(runner, land_opts, out, err_out);
     expect(!blocked.has_value() && blocked.error().code == shipkit::ExitCode::refused);
 
-    write_file(tmp.path / "state" / "agy-learn" / "reviews.jsonl",
-               "{\"plan_id\":\"plan-feat\",\"outcome\":\"no_new_proposals\"}\n");
+    write_file(
+      tmp.path / "state" / "agy-learn" / "reviews.jsonl",
+      "{\"plan_id\":\"plan-feat\",\"outcome\":\"no_new_proposals\",\"timestamp_unix_ns\":1900000000000000000}\n");
     auto landed = shipkit::run_pr_land(runner, land_opts, out, err_out);
     expect(landed.has_value()) << (landed.has_value() ? "" : landed.error().message);
     expect(!std::filesystem::exists(feature));

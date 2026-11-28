@@ -9,10 +9,13 @@
 
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -24,6 +27,25 @@ extern char **environ;
 
 namespace shipkit {
 namespace {
+
+auto ensure_sigpipe_ignored() -> void {
+  static std::once_flag flag;
+  std::call_once(flag, [] { (void)::signal(SIGPIPE, SIG_IGN); });
+}
+
+auto absolutize_exe(std::filesystem::path const &p, std::optional<std::filesystem::path> const &cwd)
+  -> std::filesystem::path {
+  std::error_code ec;
+  if (p.is_absolute()) {
+    return p;
+  }
+  if (cwd.has_value()) {
+    auto abs = std::filesystem::absolute(*cwd / p, ec);
+    return ec ? (*cwd / p).lexically_normal() : abs.lexically_normal();
+  }
+  auto abs = std::filesystem::absolute(p, ec);
+  return ec ? p.lexically_normal() : abs.lexically_normal();
+}
 
 auto set_nonblock(int fd) -> void {
   int flags = ::fcntl(fd, F_GETFL, 0);
@@ -128,7 +150,21 @@ auto SystemProcessRunner::run(ProcessSpec const &spec) -> ProcessResult {
     return res;
   }
 
-  auto resolved_exe = find_in_path(spec.argv[0]);
+  ensure_sigpipe_ignored();
+
+  std::optional<std::filesystem::path> resolved_exe;
+  if (spec.argv[0].find('/') != std::string::npos) {
+    std::filesystem::path raw_exe{spec.argv[0]};
+    auto cand = absolutize_exe(raw_exe, spec.cwd);
+    if (is_executable_file(cand)) {
+      resolved_exe = std::move(cand);
+    }
+  } else {
+    resolved_exe = find_in_path(spec.argv[0]);
+    if (resolved_exe.has_value() && resolved_exe->is_relative()) {
+      resolved_exe = absolutize_exe(*resolved_exe, std::nullopt);
+    }
+  }
   if (!resolved_exe.has_value()) {
     res.exit_code = 127;
     res.stderr_str = "command not found: " + spec.argv[0];
@@ -195,6 +231,22 @@ auto SystemProcessRunner::run(ProcessSpec const &spec) -> ProcessResult {
         ::_exit(126);
       }
     }
+    auto ensure_above_stderr = [](int &fd) -> bool {
+      if (fd < 0 || fd > STDERR_FILENO) {
+        return true;
+      }
+      int nfd = ::fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+      if (nfd < 0) {
+        return false;
+      }
+      ::close(fd);
+      fd = nfd;
+      return true;
+    };
+    if (!ensure_above_stderr(in_pipe[0]) || !ensure_above_stderr(out_pipe[1])
+        || (!spec.merge_stderr_to_stdout && !ensure_above_stderr(err_pipe[1]))) {
+      ::_exit(126);
+    }
     if (::dup2(in_pipe[0], STDIN_FILENO) < 0 || ::dup2(out_pipe[1], STDOUT_FILENO) < 0) {
       ::_exit(126);
     }
@@ -202,12 +254,12 @@ auto SystemProcessRunner::run(ProcessSpec const &spec) -> ProcessResult {
     if (::dup2(err_target, STDERR_FILENO) < 0) {
       ::_exit(126);
     }
-    close_if_open(in_pipe[0]);
-    close_if_open(in_pipe[1]);
-    close_if_open(out_pipe[0]);
-    close_if_open(out_pipe[1]);
-    close_if_open(err_pipe[0]);
-    close_if_open(err_pipe[1]);
+    for (int *fdp :
+         {&in_pipe[0], &in_pipe[1], &out_pipe[0], &out_pipe[1], &err_pipe[0], &err_pipe[1]}) {
+      if (*fdp > STDERR_FILENO) {
+        close_if_open(*fdp);
+      }
+    }
     ::execve(exe_path.c_str(), argvp.data(), envp.data());
     ::_exit(127);
   }
@@ -221,6 +273,9 @@ auto SystemProcessRunner::run(ProcessSpec const &spec) -> ProcessResult {
     close_if_open(in_pipe[1]);
   } else {
     set_nonblock(in_pipe[1]);
+#ifdef F_SETNOSIGPIPE
+    (void)::fcntl(in_pipe[1], F_SETNOSIGPIPE, 1);
+#endif
   }
   set_nonblock(out_pipe[0]);
   if (err_pipe[0] >= 0) {
@@ -230,7 +285,32 @@ auto SystemProcessRunner::run(ProcessSpec const &spec) -> ProcessResult {
   std::size_t stdin_offset = 0;
   auto const start_tp = std::chrono::steady_clock::now();
   bool reaped = false;
+  bool echild = false;
   int wait_status = 0;
+
+  auto reap_nohang = [&]() {
+    if (reaped) {
+      return;
+    }
+    while (true) {
+      pid_t w = ::waitpid(pid, &wait_status, WNOHANG);
+      if (w == pid) {
+        reaped = true;
+        return;
+      }
+      if (w == 0) {
+        return;
+      }
+      if (errno == EINTR) {
+        continue;
+      }
+      if (errno == ECHILD) {
+        reaped = true;
+        echild = true;
+      }
+      return;
+    }
+  };
 
   auto drain_fd = [&](int &fd, std::string &dst, bool is_err) {
     if (fd < 0) {
@@ -264,30 +344,41 @@ auto SystemProcessRunner::run(ProcessSpec const &spec) -> ProcessResult {
   };
 
   while (in_pipe[1] >= 0 || out_pipe[0] >= 0 || err_pipe[0] >= 0 || !reaped) {
-    if (!reaped) {
-      pid_t w = ::waitpid(pid, &wait_status, WNOHANG);
-      if (w == pid) {
-        reaped = true;
-      }
-    }
+    reap_nohang();
 
-    if (spec.timeout.has_value() && !res.timed_out) {
+    if (spec.timeout.has_value() && !res.timed_out && !reaped) {
       auto elapsed = std::chrono::steady_clock::now() - start_tp;
       if (elapsed >= *spec.timeout) {
         res.timed_out = true;
         (void)::kill(-pid, SIGTERM);
         auto term_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
         while (!reaped && std::chrono::steady_clock::now() < term_deadline) {
-          if (::waitpid(pid, &wait_status, WNOHANG) == pid) {
-            reaped = true;
+          drain_fd(out_pipe[0], res.stdout_str, false);
+          drain_fd(err_pipe[0], res.stderr_str, true);
+          reap_nohang();
+          if (reaped) {
             break;
           }
           std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         if (!reaped) {
           (void)::kill(-pid, SIGKILL);
-          (void)::waitpid(pid, &wait_status, 0);
-          reaped = true;
+          while (true) {
+            pid_t w = ::waitpid(pid, &wait_status, 0);
+            if (w == pid) {
+              reaped = true;
+              break;
+            }
+            if (w < 0 && errno == EINTR) {
+              continue;
+            }
+            if (w < 0 && errno == ECHILD) {
+              reaped = true;
+              echild = true;
+              break;
+            }
+            break;
+          }
         }
         drain_fd(out_pipe[0], res.stdout_str, false);
         drain_fd(err_pipe[0], res.stderr_str, true);
@@ -300,8 +391,8 @@ auto SystemProcessRunner::run(ProcessSpec const &spec) -> ProcessResult {
 
     if (in_pipe[1] < 0 && out_pipe[0] < 0 && err_pipe[0] < 0) {
       if (!reaped) {
-        if (::waitpid(pid, &wait_status, WNOHANG) == pid) {
-          reaped = true;
+        reap_nohang();
+        if (reaped) {
           break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -329,7 +420,7 @@ auto SystemProcessRunner::run(ProcessSpec const &spec) -> ProcessResult {
     }
 
     int poll_ms = 50;
-    if (spec.timeout.has_value()) {
+    if (spec.timeout.has_value() && !reaped) {
       auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
                    *spec.timeout - (std::chrono::steady_clock::now() - start_tp))
                    .count();
@@ -341,12 +432,18 @@ auto SystemProcessRunner::run(ProcessSpec const &spec) -> ProcessResult {
     }
 
     int prc = ::poll(pfds, nfds, poll_ms);
-    if (prc < 0 && errno == EINTR) {
-      continue;
+    if (prc < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      close_if_open(in_pipe[1]);
+      close_if_open(out_pipe[0]);
+      close_if_open(err_pipe[0]);
+      break;
     }
 
-    if (idx_in >= 0 && (pfds[idx_in].revents & (POLLOUT | POLLERR | POLLHUP)) != 0) {
-      if ((pfds[idx_in].revents & (POLLERR | POLLHUP)) != 0) {
+    if (idx_in >= 0 && (pfds[idx_in].revents & (POLLOUT | POLLERR | POLLHUP | POLLNVAL)) != 0) {
+      if ((pfds[idx_in].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
         close_if_open(in_pipe[1]);
       } else {
         while (stdin_offset < spec.stdin_data.size()) {
@@ -354,6 +451,8 @@ auto SystemProcessRunner::run(ProcessSpec const &spec) -> ProcessResult {
                               spec.stdin_data.size() - stdin_offset);
           if (n > 0) {
             stdin_offset += static_cast<std::size_t>(n);
+          } else if (n < 0 && errno == EINTR) {
+            continue;
           } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             break;
           } else {
@@ -366,10 +465,10 @@ auto SystemProcessRunner::run(ProcessSpec const &spec) -> ProcessResult {
         }
       }
     }
-    if (idx_out >= 0 && (pfds[idx_out].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+    if (idx_out >= 0 && (pfds[idx_out].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0) {
       drain_fd(out_pipe[0], res.stdout_str, false);
     }
-    if (idx_err >= 0 && (pfds[idx_err].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+    if (idx_err >= 0 && (pfds[idx_err].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0) {
       drain_fd(err_pipe[0], res.stderr_str, true);
     }
   }
@@ -381,6 +480,8 @@ auto SystemProcessRunner::run(ProcessSpec const &spec) -> ProcessResult {
 
   if (res.timed_out) {
     res.exit_code = 124;
+  } else if (echild) {
+    res.exit_code = -1;
   } else if (WIFEXITED(wait_status)) {
     res.exit_code = WEXITSTATUS(wait_status);
   } else if (WIFSIGNALED(wait_status)) {
@@ -421,12 +522,16 @@ auto parse_duration_seconds(std::string_view spec) -> Result<std::chrono::second
   if (num_part.empty()) {
     return err(ExitCode::refused, "invalid duration '" + std::string(trimmed) + "'");
   }
-  std::int64_t val = 0;
   for (char ch : num_part) {
     if (std::isdigit(static_cast<unsigned char>(ch)) == 0) {
       return err(ExitCode::refused, "invalid duration '" + std::string(trimmed) + "'");
     }
-    val = val * 10 + (ch - '0');
+  }
+  std::int64_t val = 0;
+  auto [ptr, ec] = std::from_chars(num_part.data(), num_part.data() + num_part.size(), val);
+  if (ec != std::errc{} || ptr != num_part.data() + num_part.size() || val < 0
+      || val > std::numeric_limits<std::int64_t>::max() / mult) {
+    return err(ExitCode::refused, "duration out of range: '" + std::string(trimmed) + "'");
   }
   return std::chrono::seconds{val * mult};
 }

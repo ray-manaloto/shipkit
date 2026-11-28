@@ -11,6 +11,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "shipkit/learn.hpp"
 #include "shipkit/util.hpp"
 
 namespace shipkit {
@@ -75,7 +76,7 @@ struct GhWorkflowItemJson {
 };
 
 struct GhWorkflowsPageJson {
-  std::vector<GhWorkflowItemJson> workflows;
+  std::optional<std::vector<GhWorkflowItemJson>> workflows;
 };
 
 struct GhCheckRunItemJson {
@@ -85,7 +86,7 @@ struct GhCheckRunItemJson {
 };
 
 struct GhCheckRunsPageJson {
-  std::vector<GhCheckRunItemJson> check_runs;
+  std::optional<std::vector<GhCheckRunItemJson>> check_runs;
 };
 
 struct GhPrCommentJson {
@@ -120,11 +121,83 @@ auto retry_sleep_seconds() -> int {
   return 5;
 }
 
-auto is_http_403_or_404(std::string_view stderr_text) -> bool {
+auto is_http_403_rulesets_denied(std::string_view stderr_text) -> bool {
   return stderr_text.find("HTTP 403") != std::string_view::npos
          || stderr_text.find("403 Forbidden") != std::string_view::npos
-         || stderr_text.find("HTTP 404") != std::string_view::npos
          || stderr_text.find("Upgrade to GitHub Pro") != std::string_view::npos;
+}
+
+auto is_permanent_gh_error(int exit_code, std::string_view msg) -> bool {
+  if (exit_code == 126 || exit_code == 127 || exit_code == 4) {
+    return true;
+  }
+  return msg.find("HTTP 400") != std::string_view::npos
+         || msg.find("HTTP 401") != std::string_view::npos
+         || msg.find("HTTP 403") != std::string_view::npos
+         || msg.find("HTTP 404") != std::string_view::npos
+         || msg.find("HTTP 422") != std::string_view::npos
+         || msg.find("403 Forbidden") != std::string_view::npos
+         || msg.find("Could not resolve") != std::string_view::npos
+         || msg.find("not found") != std::string_view::npos
+         || msg.find("already exists") != std::string_view::npos
+         || msg.find("not logged into any GitHub hosts") != std::string_view::npos;
+}
+
+auto percent_encode_component(std::string_view s) -> std::string {
+  static constexpr char kHex[] = "0123456789ABCDEF";
+  std::string out;
+  out.reserve(s.size());
+  for (char raw : s) {
+    auto c = static_cast<unsigned char>(raw);
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+        || c == '_' || c == '.' || c == '~') {
+      out.push_back(static_cast<char>(c));
+    } else {
+      out.push_back('%');
+      out.push_back(kHex[(c >> 4) & 0x0F]);
+      out.push_back(kHex[c & 0x0F]);
+    }
+  }
+  return out;
+}
+
+auto strip_yaml_comment(std::string_view line) -> std::string_view {
+  bool in_double = false;
+  bool in_single = false;
+  bool escaped = false;
+  for (std::size_t i = 0; i < line.size(); ++i) {
+    char ch = line[i];
+    if (in_double) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch == '\\') {
+        escaped = true;
+      } else if (ch == '"') {
+        in_double = false;
+      }
+    } else if (in_single) {
+      if (ch == '\'') {
+        in_single = false;
+      }
+    } else {
+      if (ch == '"') {
+        in_double = true;
+      } else if (ch == '\'') {
+        in_single = true;
+      } else if (ch == '#') {
+        return line.substr(0, i);
+      }
+    }
+  }
+  return line;
+}
+
+auto leading_spaces(std::string_view line) -> std::size_t {
+  std::size_t n = 0;
+  while (n < line.size() && line[n] == ' ') {
+    ++n;
+  }
+  return n;
 }
 
 auto is_valid_github_login(std::string_view login) -> bool {
@@ -216,29 +289,42 @@ auto GitHubClient::gh_once(std::vector<std::string> args) const -> Result<std::s
   spec.cwd = cwd_;
   spec.timeout = std::chrono::seconds{60};
   auto res = runner_.run(spec);
+  if (res.timed_out) {
+    std::string sub =
+      args.size() >= 2 ? (args[0] + " " + args[1]) : (args.empty() ? "gh" : args[0]);
+    return err(ExitCode::api_unavailable, "gh " + sub + " timed out");
+  }
   if (res.exit_code != 0) {
     std::string sub =
       args.size() >= 2 ? (args[0] + " " + args[1]) : (args.empty() ? "gh" : args[0]);
-    std::string detail =
-      util::truncate_for_error(res.stderr_str.empty() ? res.stdout_str : res.stderr_str);
-    return err(ExitCode::api_unavailable, "gh " + sub + " failed: " + detail);
+    std::string const &raw_err = res.stderr_str.empty() ? res.stdout_str : res.stderr_str;
+    std::string detail = util::truncate_for_error(raw_err);
+    ExitCode code =
+      is_permanent_gh_error(res.exit_code, raw_err) ? ExitCode::refused : ExitCode::api_unavailable;
+    return err(code, "gh " + sub + " failed: " + detail);
   }
   return res.stdout_str;
 }
 
 auto GitHubClient::gh_retry(std::vector<std::string> args) const -> Result<std::string> {
   int const sleep_base = retry_sleep_seconds();
+  std::string last_err;
   for (int attempt = 1; attempt <= 3; ++attempt) {
     auto res = gh_once(args);
     if (res.has_value()) {
       return res;
     }
+    if (res.error().code == ExitCode::refused) {
+      return std::unexpected(res.error());
+    }
+    last_err = res.error().message;
     if (attempt < 3 && sleep_base > 0) {
       std::this_thread::sleep_for(std::chrono::seconds{attempt * sleep_base});
     }
   }
   std::string sub = args.size() >= 2 ? (args[0] + " " + args[1]) : (args.empty() ? "gh" : args[0]);
-  return err(ExitCode::api_unavailable, "gh " + sub + " failed 3 times; GitHub API unavailable");
+  return err(ExitCode::api_unavailable,
+             "gh " + sub + " failed 3 times; GitHub API unavailable (" + last_err + ")");
 }
 
 auto GitHubClient::detect_repo() const -> Result<RepoInfo> {
@@ -296,8 +382,8 @@ auto GitHubClient::find_open_pr(std::string_view repo, std::string_view branch) 
 
 auto GitHubClient::find_merged_pr(std::string_view repo, std::string_view branch) const
   -> Result<std::optional<int>> {
-  auto out = gh_once({"pr", "list", "-R", std::string(repo), "--head", std::string(branch),
-                      "--state", "merged", "--json", "number"});
+  auto out = gh_retry({"pr", "list", "-R", std::string(repo), "--head", std::string(branch),
+                       "--state", "merged", "--json", "number"});
   if (!out.has_value()) {
     return std::unexpected(out.error());
   }
@@ -319,7 +405,7 @@ auto GitHubClient::create_pr(std::string_view repo, std::string_view base, std::
                           "--head", std::string(branch), "--title", std::string(title),
                           "--body-file", body_file.string()});
   if (!created.has_value()) {
-    return err(ExitCode::refused, created.error().message);
+    return std::unexpected(created.error());
   }
   auto pr = find_open_pr(repo, branch);
   if (!pr.has_value()) {
@@ -354,10 +440,16 @@ auto GitHubClient::view_pr(std::string_view repo, int pr_number) const -> Result
   if (parsed.mergeCommit.has_value() && parsed.mergeCommit->oid.has_value()) {
     info.merge_commit_oid = *parsed.mergeCommit->oid;
   }
-  if (!parsed.commits.empty() && parsed.commits[0].committedDate.has_value()) {
-    info.first_commit_at = *parsed.commits[0].committedDate;
-  } else {
-    info.first_commit_at = "1970-01-01T00:00:00Z";
+  std::optional<std::int64_t> min_ns;
+  for (auto const &c : parsed.commits) {
+    if (!c.committedDate.has_value()) {
+      continue;
+    }
+    auto ns = parse_iso8601_utc_ns(*c.committedDate);
+    if (ns.has_value() && (!min_ns.has_value() || *ns < *min_ns)) {
+      min_ns = *ns;
+      info.first_commit_at = *c.committedDate;
+    }
   }
   if (parsed.autoMergeRequest.has_value() && !parsed.autoMergeRequest->str.empty()
       && parsed.autoMergeRequest->str != "null") {
@@ -369,8 +461,8 @@ auto GitHubClient::view_pr(std::string_view repo, int pr_number) const -> Result
 auto GitHubClient::view_issue(int issue_number) const -> Result<IssueInfo> {
   auto out = gh_once({"issue", "view", std::to_string(issue_number), "--json", "number,title,url"});
   if (!out.has_value()) {
-    return err(ExitCode::refused, "failed to fetch GitHub issue #" + std::to_string(issue_number)
-                                    + ": " + out.error().message);
+    return err(out.error().code, "failed to fetch GitHub issue #" + std::to_string(issue_number)
+                                   + ": " + out.error().message);
   }
   detail::GhIssueViewJson parsed;
   constexpr glz::opts kOpts{.error_on_unknown_keys = false};
@@ -393,24 +485,30 @@ auto GitHubClient::read_required_checks(std::string_view repo, std::string_view 
                                         std::vector<std::string> const &declared_checks) const
   -> Result<RequiredChecks> {
   std::string endpoint =
-    "repos/" + std::string(repo) + "/rules/branches/" + std::string(base_branch);
+    "repos/" + std::string(repo) + "/rules/branches/" + percent_encode_component(base_branch);
   int const sleep_base = retry_sleep_seconds();
   bool rules_inaccessible = false;
   std::string rules_stdout;
 
   for (int attempt = 1; attempt <= 3; ++attempt) {
     ProcessSpec spec;
-    spec.argv = {"gh", "api", endpoint};
+    spec.argv = {"gh", "api", "--paginate", "--slurp", endpoint};
     spec.cwd = cwd_;
     spec.timeout = std::chrono::seconds{60};
     auto res = runner_.run(spec);
-    if (res.exit_code == 0) {
+    if (res.exit_code == 0 && !res.timed_out) {
       rules_stdout = std::move(res.stdout_str);
       break;
     }
-    if (is_http_403_or_404(res.stderr_str) || is_http_403_or_404(res.stdout_str)) {
+    if (is_http_403_rulesets_denied(res.stderr_str)
+        || is_http_403_rulesets_denied(res.stdout_str)) {
       rules_inaccessible = true;
       break;
+    }
+    std::string const &raw_err = res.stderr_str.empty() ? res.stdout_str : res.stderr_str;
+    if (!res.timed_out && is_permanent_gh_error(res.exit_code, raw_err)) {
+      return err(ExitCode::refused,
+                 "gh api " + endpoint + " failed: " + util::truncate_for_error(raw_err));
     }
     if (attempt == 3) {
       return err(ExitCode::api_unavailable,
@@ -421,13 +519,23 @@ auto GitHubClient::read_required_checks(std::string_view repo, std::string_view 
     }
   }
 
-  if (!rules_inaccessible && !rules_stdout.empty()) {
-    std::vector<detail::GhBranchRuleJson> rules;
+  if (!rules_inaccessible) {
+    if (util::trim(rules_stdout).empty()) {
+      return err(ExitCode::api_unavailable, "empty JSON from " + endpoint);
+    }
     constexpr glz::opts kOpts{.error_on_unknown_keys = false};
-    if (!glz::read<kOpts>(rules, rules_stdout)) {
-      std::vector<std::string> contexts;
-      std::unordered_set<std::string> seen;
-      for (auto const &r : rules) {
+    std::vector<std::vector<detail::GhBranchRuleJson>> nested;
+    if (glz::read<kOpts>(nested, rules_stdout)) {
+      std::vector<detail::GhBranchRuleJson> flat;
+      if (glz::read<kOpts>(flat, rules_stdout)) {
+        return err(ExitCode::api_unavailable, "invalid JSON from " + endpoint);
+      }
+      nested.push_back(std::move(flat));
+    }
+    std::vector<std::string> contexts;
+    std::unordered_set<std::string> seen;
+    for (auto const &page : nested) {
+      for (auto const &r : page) {
         if (r.type != "required_status_checks" || !r.parameters.has_value()) {
           continue;
         }
@@ -437,9 +545,9 @@ auto GitHubClient::read_required_checks(std::string_view repo, std::string_view 
           }
         }
       }
-      if (!contexts.empty()) {
-        return RequiredChecks{RequiredChecks::Source::rulesets, std::move(contexts)};
-      }
+    }
+    if (!contexts.empty()) {
+      return RequiredChecks{RequiredChecks::Source::rulesets, std::move(contexts)};
     }
   }
 
@@ -451,34 +559,78 @@ auto GitHubClient::read_required_checks(std::string_view repo, std::string_view 
 
 auto extract_workflow_job_names(std::string_view yaml_text) -> std::vector<std::string> {
   std::vector<std::string> names;
-  for (auto const &line : util::split_lines(yaml_text)) {
-    std::string_view sv = line;
-    // Job-level indented `name: ...` (step names start with `- `).
-    if (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) {
-      auto trimmed = util::trim(sv);
-      if (trimmed.starts_with("name:")) {
-        auto val = strip_yaml_quotes(trimmed.substr(5));
-        if (!val.empty()) {
-          names.emplace_back(val);
+  bool in_jobs = false;
+  std::optional<std::size_t> job_indent;
+  std::optional<std::size_t> job_prop_indent;
+  bool in_job_steps = false;
+
+  for (auto const &raw_line : util::split_lines(yaml_text)) {
+    std::string_view no_comment = strip_yaml_comment(raw_line);
+    if (util::trim(no_comment).empty()) {
+      continue;
+    }
+    std::size_t const indent = leading_spaces(no_comment);
+    std::string_view trimmed = util::trim(no_comment);
+
+    if (indent == 0) {
+      in_jobs = (trimmed == "jobs:");
+      job_indent.reset();
+      job_prop_indent.reset();
+      in_job_steps = false;
+      continue;
+    }
+    if (!in_jobs) {
+      continue;
+    }
+    if (!job_indent.has_value()) {
+      if (trimmed.front() == '-') {
+        continue;
+      }
+      job_indent = indent;
+    }
+    if (indent < *job_indent) {
+      in_jobs = false;
+      job_indent.reset();
+      job_prop_indent.reset();
+      in_job_steps = false;
+      continue;
+    }
+    if (indent == *job_indent && trimmed.back() == ':' && trimmed.front() != '-') {
+      auto key = util::trim(trimmed.substr(0, trimmed.size() - 1));
+      bool valid_key = !key.empty();
+      for (char ch : key) {
+        auto uc = static_cast<unsigned char>(ch);
+        if (std::isalnum(uc) == 0 && ch != '_' && ch != '-') {
+          valid_key = false;
+          break;
         }
       }
+      if (valid_key) {
+        names.emplace_back(key);
+        job_prop_indent.reset();
+        in_job_steps = false;
+      }
+      continue;
     }
-    // Bare two-space job key: `  job_id:`
-    if (sv.size() > 3 && sv[0] == ' ' && sv[1] == ' ' && sv[2] != ' ' && sv[2] != '-') {
-      auto trimmed_right = util::trim(sv.substr(2));
-      if (!trimmed_right.empty() && trimmed_right.back() == ':') {
-        auto key = trimmed_right.substr(0, trimmed_right.size() - 1);
-        bool valid_key = !key.empty();
-        for (char ch : key) {
-          auto uc = static_cast<unsigned char>(ch);
-          if (std::isalnum(uc) == 0 && ch != '_' && ch != '-') {
-            valid_key = false;
-            break;
+    if (indent > *job_indent) {
+      if (!job_prop_indent.has_value() || indent < *job_prop_indent) {
+        job_prop_indent = indent;
+        in_job_steps = false;
+      }
+      if (indent == *job_prop_indent) {
+        if (trimmed.starts_with("steps:")) {
+          in_job_steps = true;
+        } else {
+          in_job_steps = false;
+          if (trimmed.starts_with("name:")) {
+            auto val = strip_yaml_quotes(trimmed.substr(5));
+            if (!val.empty()) {
+              names.emplace_back(val);
+            }
           }
         }
-        if (valid_key) {
-          names.emplace_back(key);
-        }
+      } else if (in_job_steps) {
+        continue;
       }
     }
   }
@@ -497,24 +649,35 @@ auto GitHubClient::find_disabled_workflow_blockers(std::string_view repo, GitCli
   if (!out.has_value()) {
     return std::unexpected(out.error());
   }
+  if (util::trim(*out).empty()) {
+    return err(ExitCode::api_unavailable, "empty JSON from actions/workflows");
+  }
   constexpr glz::opts kOpts{.error_on_unknown_keys = false};
   std::vector<detail::GhWorkflowsPageJson> pages;
   if (glz::read<kOpts>(pages, *out)) {
     detail::GhWorkflowsPageJson single;
-    if (glz::read<kOpts>(single, *out)) {
+    if (glz::read<kOpts>(single, *out) || !single.workflows.has_value()) {
       return err(ExitCode::api_unavailable, "invalid JSON from actions/workflows");
     }
     pages.push_back(std::move(single));
   }
+  for (auto const &page : pages) {
+    if (!page.workflows.has_value()) {
+      return err(ExitCode::api_unavailable, "missing workflows array from actions/workflows");
+    }
+  }
 
   std::vector<std::string> blockers;
   for (auto const &page : pages) {
-    for (auto const &wf : page.workflows) {
+    for (auto const &wf : *page.workflows) {
       if (wf.state != "disabled_manually" && wf.state != "disabled_inactivity") {
         continue;
       }
-      auto yaml = git.show_file_at_commit(head_sha, wf.path).value_or(std::string{});
-      auto jobs = extract_workflow_job_names(yaml);
+      auto yaml_res = git.show_file_at_commit_checked(head_sha, wf.path);
+      if (!yaml_res.has_value()) {
+        return std::unexpected(yaml_res.error());
+      }
+      auto jobs = extract_workflow_job_names(yaml_res->value_or(std::string{}));
       for (auto const &ctx : required) {
         bool matches = (ctx == wf.name);
         if (!matches) {
@@ -543,18 +706,26 @@ auto GitHubClient::fetch_check_runs(std::string_view repo, std::string_view head
   if (!out.has_value()) {
     return std::unexpected(out.error());
   }
+  if (util::trim(*out).empty()) {
+    return err(ExitCode::api_unavailable, "empty JSON from check-runs");
+  }
   constexpr glz::opts kOpts{.error_on_unknown_keys = false};
   std::vector<detail::GhCheckRunsPageJson> pages;
   if (glz::read<kOpts>(pages, *out)) {
     detail::GhCheckRunsPageJson single;
-    if (glz::read<kOpts>(single, *out)) {
+    if (glz::read<kOpts>(single, *out) || !single.check_runs.has_value()) {
       return err(ExitCode::api_unavailable, "invalid JSON from check-runs");
     }
     pages.push_back(std::move(single));
   }
+  for (auto const &page : pages) {
+    if (!page.check_runs.has_value()) {
+      return err(ExitCode::api_unavailable, "missing check_runs array from check-runs");
+    }
+  }
   std::vector<CheckRun> runs;
   for (auto const &page : pages) {
-    for (auto const &cr : page.check_runs) {
+    for (auto const &cr : *page.check_runs) {
       runs.push_back(CheckRun{cr.name, cr.status, cr.conclusion.value_or("")});
     }
   }

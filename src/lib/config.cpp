@@ -59,7 +59,11 @@ auto parse_toml_string(std::string_view raw) -> std::optional<std::string> {
     return std::nullopt;
   }
   if (s.front() == '\'' && s.back() == '\'') {
-    return std::string(s.substr(1, s.size() - 2));
+    auto inner = s.substr(1, s.size() - 2);
+    if (inner.find('\'') != std::string_view::npos) {
+      return std::nullopt;
+    }
+    return std::string(inner);
   }
   if (s.front() == '"' && s.back() == '"') {
     std::string out;
@@ -68,6 +72,10 @@ auto parse_toml_string(std::string_view raw) -> std::optional<std::string> {
       char ch = s[i];
       if (escaped) {
         switch (ch) {
+        case '\\':
+        case '"':
+          out.push_back(ch);
+          break;
         case 'n':
           out.push_back('\n');
           break;
@@ -77,20 +85,66 @@ auto parse_toml_string(std::string_view raw) -> std::optional<std::string> {
         case 'r':
           out.push_back('\r');
           break;
-        default:
-          out.push_back(ch);
+        case 'b':
+          out.push_back('\b');
           break;
+        case 'f':
+          out.push_back('\f');
+          break;
+        default:
+          return std::nullopt;
         }
         escaped = false;
       } else if (ch == '\\') {
         escaped = true;
+      } else if (ch == '"') {
+        return std::nullopt;
       } else {
         out.push_back(ch);
       }
     }
+    if (escaped) {
+      return std::nullopt;
+    }
     return out;
   }
   return std::nullopt;
+}
+
+auto array_brackets_balanced(std::string_view buf) -> bool {
+  int depth = 0;
+  bool in_double = false;
+  bool in_single = false;
+  bool escaped = false;
+  for (char ch : buf) {
+    if (in_double) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch == '\\') {
+        escaped = true;
+      } else if (ch == '"') {
+        in_double = false;
+      }
+    } else if (in_single) {
+      if (ch == '\'') {
+        in_single = false;
+      }
+    } else {
+      if (ch == '"') {
+        in_double = true;
+      } else if (ch == '\'') {
+        in_single = true;
+      } else if (ch == '[') {
+        ++depth;
+      } else if (ch == ']') {
+        --depth;
+        if (depth <= 0) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
 }
 
 auto parse_toml_string_array(std::string_view raw) -> std::optional<std::vector<std::string>> {
@@ -151,11 +205,6 @@ auto read_file_text(std::filesystem::path const &p) -> std::optional<std::string
   return oss.str();
 }
 
-struct MiseTaskEntry {
-  std::string name;
-  std::string source;
-};
-
 } // namespace
 
 auto split_declared_checks(std::string_view raw) -> std::vector<std::string> {
@@ -180,8 +229,17 @@ auto split_declared_checks(std::string_view raw) -> std::vector<std::string> {
 auto load_repo_config(std::filesystem::path const &repo_root) -> Result<ShipConfig> {
   ShipConfig cfg;
   auto const path = repo_root / ".shipkit.toml";
-  if (!std::filesystem::exists(path)) {
+  std::error_code fs_ec;
+  auto sym_st = std::filesystem::symlink_status(path, fs_ec);
+  if (sym_st.type() == std::filesystem::file_type::not_found) {
     return cfg;
+  }
+  if (fs_ec) {
+    return err(ExitCode::refused, "cannot inspect " + path.string() + ": " + fs_ec.message());
+  }
+  auto tgt_st = std::filesystem::status(path, fs_ec);
+  if (fs_ec || !std::filesystem::is_regular_file(tgt_st)) {
+    return err(ExitCode::refused, path.string() + " is not a readable regular file");
   }
   auto raw = read_file_text(path);
   if (!raw.has_value()) {
@@ -197,6 +255,10 @@ auto load_repo_config(std::filesystem::path const &repo_root) -> Result<ShipConf
     }
     if (clean.front() == '[' && clean.back() == ']') {
       section = std::string(util::trim(clean.substr(1, clean.size() - 2)));
+      if (section != "ship" && section != "hooks") {
+        return err(ExitCode::refused, path.string() + ":" + std::to_string(idx + 1)
+                                        + ": unknown section [" + section + "]");
+      }
       continue;
     }
     auto eq = clean.find('=');
@@ -207,7 +269,7 @@ auto load_repo_config(std::filesystem::path const &repo_root) -> Result<ShipConf
     auto key = util::trim(clean.substr(0, eq));
     std::string val_buf{util::trim(clean.substr(eq + 1))};
     if (!val_buf.empty() && val_buf.front() == '[') {
-      while (val_buf.find(']') == std::string::npos && idx + 1 < lines.size()) {
+      while (!array_brackets_balanced(val_buf) && idx + 1 < lines.size()) {
         ++idx;
         val_buf.push_back(' ');
         val_buf.append(util::trim(strip_toml_comment(lines[idx])));
@@ -255,6 +317,9 @@ auto load_repo_config(std::filesystem::path const &repo_root) -> Result<ShipConf
           return err(ExitCode::refused, path.string() + ": invalid integer for max_waits");
         }
         cfg.max_waits = n;
+      } else {
+        return err(ExitCode::refused, path.string() + ":" + std::to_string(idx + 1)
+                                        + ": unknown key [ship]." + std::string(key));
       }
     } else if (section == "hooks") {
       auto s = parse_toml_string(val_buf);
@@ -268,7 +333,13 @@ auto load_repo_config(std::filesystem::path const &repo_root) -> Result<ShipConf
         cfg.land_post_hook = std::move(*s);
       } else if (key == "worktree_post") {
         cfg.worktree_post_hook = std::move(*s);
+      } else {
+        return err(ExitCode::refused, path.string() + ":" + std::to_string(idx + 1)
+                                        + ": unknown key [hooks]." + std::string(key));
       }
+    } else {
+      return err(ExitCode::refused, path.string() + ":" + std::to_string(idx + 1)
+                                      + ": top-level key outside [ship] or [hooks]");
     }
   }
   return cfg;
@@ -283,6 +354,7 @@ auto discover_mise_hook(ProcessRunner &runner, std::filesystem::path const &repo
   ProcessSpec spec;
   spec.argv = {"mise", "tasks", "ls", "--local", "--json"};
   spec.cwd = repo_root;
+  spec.unset_env = {"MISE_PROJECT_ROOT", "MISE_CONFIG_ROOT"};
   spec.timeout = std::chrono::seconds{15};
   auto res = runner.run(spec);
   if (res.exit_code != 0) {
@@ -296,10 +368,14 @@ auto discover_mise_hook(ProcessRunner &runner, std::filesystem::path const &repo
   auto const root_norm = util::normalize_path(repo_root);
   for (auto cand : candidates) {
     for (auto const &t : tasks) {
-      if (t.name != cand) {
+      if (t.name != cand || t.source.empty()) {
         continue;
       }
-      if (!t.source.empty() && !util::is_inside(std::filesystem::path(t.source), root_norm)) {
+      std::filesystem::path src_path{t.source};
+      if (src_path.is_relative()) {
+        src_path = repo_root / src_path;
+      }
+      if (!util::is_inside(src_path, root_norm)) {
         continue;
       }
       return "mise run -q " + std::string(cand);
@@ -313,9 +389,17 @@ auto read_mise_local_plan_id(std::filesystem::path const &worktree_root) -> std:
   if (!raw.has_value()) {
     return "";
   }
+  std::string section;
   for (auto const &line : util::split_lines(*raw)) {
     auto clean = util::trim(strip_toml_comment(line));
     if (clean.empty()) {
+      continue;
+    }
+    if (clean.front() == '[' && clean.back() == ']') {
+      section = std::string(util::trim(clean.substr(1, clean.size() - 2)));
+      continue;
+    }
+    if (!section.empty() && section != "env") {
       continue;
     }
     auto eq = clean.find('=');

@@ -36,7 +36,15 @@ auto list_planning_subdirs(std::filesystem::path const &wt_path) -> std::vector<
 
 auto run_pr_land(ProcessRunner &runner, PrLandOptions const &opts, std::ostream &out,
                  std::ostream &err_out) -> Result<PrLandReport> {
-  GitClient git(runner, opts.cwd);
+  std::filesystem::path cwd = opts.cwd;
+  if (cwd.empty()) {
+    std::error_code ec;
+    cwd = std::filesystem::current_path(ec);
+    if (ec) {
+      return err(ExitCode::refused, "cannot determine current working directory");
+    }
+  }
+  GitClient git(runner, cwd);
   auto branch_res = git.current_branch();
   if (!branch_res.has_value()) {
     return err(ExitCode::refused, branch_res.error().message);
@@ -136,6 +144,9 @@ auto run_pr_land(ProcessRunner &runner, PrLandOptions const &opts, std::ostream 
   if (plan_id.empty()) {
     plan_id = util::getenv_opt("PLAN_ID").value_or("");
   }
+  if (!plan_id.empty() && !util::is_safe_single_name(plan_id)) {
+    return err(ExitCode::refused, "invalid PLAN_ID '" + plan_id + "'");
+  }
   if (plan_id.empty()) {
     if (auto subdirs = list_planning_subdirs(wt_path); !subdirs.empty()) {
       return err(ExitCode::refused, "PLAN_ID is unknown (no mise.local.toml) but .planning/ holds: "
@@ -144,7 +155,17 @@ auto run_pr_land(ProcessRunner &runner, PrLandOptions const &opts, std::ostream 
     }
   }
   if (!opts.skip_learn_check) {
-    if (!has_review_for_land(reviews_ledger_path(), plan_id, slug, pr.first_commit_at)) {
+    if (pr.first_commit_at.empty()) {
+      return err(
+        ExitCode::refused,
+        "PR #" + std::to_string(pr_number)
+          + " returned no commit timestamp; cannot verify post-task-learn review freshness");
+    }
+    auto rev_res = has_review_for_land(reviews_ledger_path(), plan_id, slug, pr.first_commit_at);
+    if (!rev_res.has_value()) {
+      return std::unexpected(rev_res.error());
+    }
+    if (!*rev_res) {
       return err(
         ExitCode::refused,
         "no post-task-learn review recorded for " + slug + " (PLAN_ID "
@@ -171,8 +192,11 @@ auto run_pr_land(ProcessRunner &runner, PrLandOptions const &opts, std::ostream 
     return err(ExitCode::refused, "main checkout has uncommitted tracked changes");
   }
   if (auto pull_res = main_git.pull_ff_only("origin", base_branch); !pull_res.has_value()) {
-    return err(ExitCode::refused, "could not fast-forward " + main_root.string() + " to origin/"
-                                    + base_branch + " (diverged local " + base_branch + "?)");
+    if (pull_res.error().code == ExitCode::timeout) {
+      return std::unexpected(pull_res.error());
+    }
+    return err(pull_res.error().code, "could not fast-forward " + main_root.string() + " to origin/"
+                                        + base_branch + ": " + pull_res.error().message);
   }
   auto main_head = main_git.rev_parse("HEAD");
   if (!main_head.has_value()) {
@@ -192,7 +216,11 @@ auto run_pr_land(ProcessRunner &runner, PrLandOptions const &opts, std::ostream 
                                     + " after the pull. Local commits absent from origin/"
                                     + base_branch + ":\n" + *ahead);
   }
-  if (!main_git.is_ancestor(pr.merge_commit_oid, "HEAD")) {
+  auto and_res = main_git.is_ancestor_checked(pr.merge_commit_oid, "HEAD");
+  if (!and_res.has_value()) {
+    return std::unexpected(and_res.error());
+  }
+  if (!*and_res) {
     return err(ExitCode::refused, "merge commit "
                                     + pr.merge_commit_oid.substr(
                                       0, std::min<std::size_t>(7, pr.merge_commit_oid.size()))
@@ -215,6 +243,11 @@ auto run_pr_land(ProcessRunner &runner, PrLandOptions const &opts, std::ostream 
 
   // 3a. Optional repo-specific land:post hook (clean env, warn-only).
   auto main_cfg = load_repo_config(main_root);
+  if (!main_cfg.has_value()) {
+    std::string w = "pr:land: WARNING: invalid main .shipkit.toml: " + main_cfg.error().message;
+    err_out << w << '\n';
+    report.warnings.push_back(std::move(w));
+  }
   std::string land_post = main_cfg.has_value() ? main_cfg->land_post_hook : std::string{};
   if (land_post.empty()) {
     if (auto disc = discover_mise_hook(runner, main_root, {"pr:land:post", "land:post"});
@@ -241,7 +274,7 @@ auto run_pr_land(ProcessRunner &runner, PrLandOptions const &opts, std::ostream 
       {"SHIPKIT_MERGE_COMMIT", pr.merge_commit_oid},
     };
     hook_spec.timeout = std::chrono::seconds{600};
-    hook_spec.stream_output = true;
+    hook_spec.stream_output = opts.stream_output;
     auto hres = runner.run(hook_spec);
     if (hres.exit_code != 0) {
       std::string w = "pr:land: WARNING: land:post hook failed (rc "
@@ -252,37 +285,42 @@ auto run_pr_land(ProcessRunner &runner, PrLandOptions const &opts, std::ostream 
   }
 
   // 4. Preserve git-ignored plan files, then remove the worktree and branch.
-  if (!plan_id.empty() && std::filesystem::is_directory(wt_path / ".planning" / plan_id)) {
+  auto const norm_wt_path = util::normalize_path(wt_path);
+  {
     std::error_code ec;
-    auto dst_dir = main_root / ".planning" / plan_id;
-    std::filesystem::create_directories(main_root / ".planning", ec);
-    if (ec) {
-      return err(ExitCode::refused, "could not create " + (main_root / ".planning").string()
-                                      + "; worktree left in place");
+    auto const plan_src = wt_path / ".planning" / plan_id;
+    if (!plan_id.empty() && std::filesystem::is_directory(plan_src, ec) && !ec) {
+      auto dst_dir = main_root / ".planning" / plan_id;
+      std::filesystem::create_directories(main_root / ".planning", ec);
+      if (ec) {
+        return err(ExitCode::refused, "could not create " + (main_root / ".planning").string()
+                                        + "; worktree left in place");
+      }
+      std::filesystem::copy(plan_src, dst_dir,
+                            std::filesystem::copy_options::recursive
+                              | std::filesystem::copy_options::overwrite_existing,
+                            ec);
+      if (ec) {
+        return err(ExitCode::refused, "could not copy .planning/" + plan_id + " to "
+                                        + dst_dir.string() + "; worktree left in place");
+      }
+      report.kept_plan_dir = dst_dir;
+      out << "pr:land: kept plan files in " << dst_dir.string() << '\n';
+    } else if (ec && ec != std::errc::no_such_file_or_directory) {
+      return err(ExitCode::refused, "cannot inspect " + plan_src.string() + ": " + ec.message());
     }
-    std::filesystem::copy(wt_path / ".planning" / plan_id, dst_dir,
-                          std::filesystem::copy_options::recursive
-                            | std::filesystem::copy_options::overwrite_existing,
-                          ec);
-    if (ec) {
-      return err(ExitCode::refused, "could not copy .planning/" + plan_id + " to "
-                                      + dst_dir.string() + "; worktree left in place");
-    }
-    report.kept_plan_dir = dst_dir;
-    out << "pr:land: kept plan files in " << dst_dir.string() << '\n';
   }
 
   std::error_code cwd_ec;
   auto const proc_cwd = std::filesystem::current_path(cwd_ec);
   if (!cwd_ec) {
     auto const norm_proc = util::normalize_path(proc_cwd);
-    auto const norm_wt = util::normalize_path(wt_path);
-    auto const norm_proc_str = norm_proc.string();
-    auto const norm_wt_str = norm_wt.string();
-    if (norm_proc == norm_wt
-        || (!norm_wt_str.empty() && norm_wt_str != "/"
-            && norm_proc_str.starts_with(norm_wt_str + "/"))) {
+    if (util::is_inside(norm_proc, norm_wt_path)) {
       std::filesystem::current_path(main_root, cwd_ec);
+      if (cwd_ec) {
+        return err(ExitCode::refused,
+                   "could not chdir to " + main_root.string() + " before removing worktree");
+      }
     }
   }
   if (auto rm_wt = main_git.worktree_remove(wt_path, false); !rm_wt.has_value()) {
@@ -299,7 +337,7 @@ auto run_pr_land(ProcessRunner &runner, PrLandOptions const &opts, std::ostream 
   if (!opts.no_herdr_tidy && runner.find_in_path("hc").has_value()) {
     HerdrTidyOptions tidy_opts;
     tidy_opts.apply = true;
-    tidy_opts.cwd = wt_path;
+    tidy_opts.cwd = norm_wt_path;
     auto tidy_res = run_herdr_tidy(runner, tidy_opts, out, err_out);
     if (!tidy_res.has_value()) {
       std::string w =

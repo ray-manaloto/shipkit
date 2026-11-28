@@ -20,7 +20,7 @@ struct HcTerminalJson {
 };
 
 struct HcLsObjectJson {
-  std::vector<HcTerminalJson> terminals;
+  std::optional<std::vector<HcTerminalJson>> terminals;
 };
 
 } // namespace detail
@@ -44,19 +44,21 @@ auto list_terminals(ProcessRunner &runner) -> Result<std::vector<HerdrTerminal>>
   spec.argv = {"hc", "ls", "--json"};
   spec.timeout = std::chrono::seconds{30};
   auto res = runner.run(spec);
-  if (res.exit_code != 0) {
+  if (res.timed_out || res.exit_code != 0) {
     return err(ExitCode::timeout, "hc ls failed (rc " + std::to_string(res.exit_code)
                                     + "): " + util::truncate_for_error(res.stderr_str, 200));
   }
-  std::string raw = res.stdout_str.empty() ? "[]" : res.stdout_str;
+  if (util::trim(res.stdout_str).empty()) {
+    return err(ExitCode::timeout, "empty output from hc ls --json");
+  }
   constexpr glz::opts kOpts{.error_on_unknown_keys = false};
   std::vector<detail::HcTerminalJson> items;
-  if (glz::read<kOpts>(items, raw)) {
+  if (glz::read<kOpts>(items, res.stdout_str)) {
     detail::HcLsObjectJson obj;
-    if (glz::read<kOpts>(obj, raw)) {
+    if (glz::read<kOpts>(obj, res.stdout_str) || !obj.terminals.has_value()) {
       return err(ExitCode::timeout, "cannot parse hc ls --json output");
     }
-    items = std::move(obj.terminals);
+    items = std::move(*obj.terminals);
   }
   std::vector<HerdrTerminal> out;
   out.reserve(items.size());
@@ -106,11 +108,15 @@ auto plan_herdr_tidy(std::vector<HerdrTerminal> const &terms,
                      std::function<bool(std::filesystem::path const &)> const &exists_fn)
   -> std::vector<HerdrTidyCandidate> {
   std::unordered_set<std::string> keep_set(keep.begin(), keep.end());
-  auto const home_raw = util::getenv_opt("HOME").value_or("/");
-  auto const home = util::normalize_path(std::filesystem::path(home_raw));
+  std::optional<std::filesystem::path> home;
+  if (auto const home_raw = util::getenv_opt("HOME"); home_raw.has_value()) {
+    home = util::normalize_path(std::filesystem::path(*home_raw));
+  }
   std::optional<std::filesystem::path> root;
-  if (cwd.has_value()) {
+  if (cwd.has_value() && !cwd->empty()) {
     root = util::normalize_path(*cwd);
+  } else if (!home.has_value()) {
+    return {};
   }
   auto check_exists = [&](std::filesystem::path const &p) -> bool {
     if (exists_fn) {
@@ -122,14 +128,16 @@ auto plan_herdr_tidy(std::vector<HerdrTerminal> const &terms,
 
   std::vector<HerdrTidyCandidate> out;
   for (auto const &term : terms) {
-    if (term.address.empty() || term.cwd.empty()) {
+    if (term.address.empty() || term.address.find('/') != std::string::npos
+        || term.address.find(':') != std::string::npos || term.cwd.empty()) {
       continue;
     }
     std::filesystem::path folder{term.cwd};
     if (!folder.is_absolute() || !is_managed_agent(term.agent)) {
       continue;
     }
-    if (term.address == me_id || keep_set.contains(tab_name_from_where(term.where))) {
+    if (term.address == me_id || keep_set.contains(term.address)
+        || keep_set.contains(tab_name_from_where(term.where))) {
       continue;
     }
     auto const norm = util::normalize_path(folder);
@@ -137,7 +145,8 @@ auto plan_herdr_tidy(std::vector<HerdrTerminal> const &terms,
       if (is_finished_status(term.status) && util::is_inside(norm, *root)) {
         out.push_back(HerdrTidyCandidate{term, "in landed worktree " + root->filename().string()});
       }
-    } else if (term.status == "done" && util::is_inside(norm, home) && !check_exists(norm)) {
+    } else if (home.has_value() && term.status == "done" && util::is_inside(norm, *home)
+               && !check_exists(norm)) {
       out.push_back(HerdrTidyCandidate{term, "folder is gone"});
     }
   }
@@ -146,13 +155,31 @@ auto plan_herdr_tidy(std::vector<HerdrTerminal> const &terms,
 
 auto run_herdr_tidy(ProcessRunner &runner, HerdrTidyOptions const &opts, std::ostream &out,
                     std::ostream &err_out) -> Result<HerdrTidyReport> {
+  if (opts.cwd.has_value() && opts.cwd->empty()) {
+    return err(ExitCode::refused, "empty --cwd path");
+  }
+  if (!opts.cwd.has_value() && !util::getenv_opt("HOME").has_value()) {
+    return err(ExitCode::refused, "HOME is unset; refusing sweep");
+  }
   auto terms_res = list_terminals(runner);
   if (!terms_res.has_value()) {
-    err_out << "herdr:tidy: cannot list terminals: " << terms_res.error().message << '\n';
     return std::unexpected(terms_res.error());
   }
-  std::string me =
-    opts.me_id.empty() ? util::getenv_opt("HC_TERMINAL_ID").value_or("") : opts.me_id;
+  std::string me = opts.me_id;
+  if (me.empty()) {
+    me = util::getenv_opt("HC_TERMINAL_ID").value_or("");
+  }
+  if (me.empty()) {
+    me = util::getenv_opt("HERDR_TERMINAL").value_or("");
+  }
+  std::vector<std::string> keep = opts.keep;
+  if (auto h_term = util::getenv_opt("HERDR_TERMINAL"); h_term.has_value()) {
+    keep.push_back(*h_term);
+  }
+  if (auto h_tab = util::getenv_opt("HERDR_TAB"); h_tab.has_value()) {
+    keep.push_back(*h_tab);
+    keep.push_back(tab_name_from_where(*h_tab));
+  }
   std::optional<std::filesystem::path> abs_cwd;
   if (opts.cwd.has_value()) {
     std::error_code ec;
@@ -163,7 +190,7 @@ auto run_herdr_tidy(ProcessRunner &runner, HerdrTidyOptions const &opts, std::os
   }
 
   HerdrTidyReport report;
-  report.planned = plan_herdr_tidy(*terms_res, abs_cwd, opts.keep, me);
+  report.planned = plan_herdr_tidy(*terms_res, abs_cwd, keep, me);
   if (report.planned.empty()) {
     out << "herdr:tidy: no finished agent tabs to close\n";
     return report;

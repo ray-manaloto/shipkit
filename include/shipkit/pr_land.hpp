@@ -17,7 +17,8 @@ struct PrLandOptions {
   std::optional<std::string> base_branch;
   bool no_herdr_tidy = false;
   bool no_audit_warn = false;
-  std::filesystem::path cwd = std::filesystem::current_path();
+  std::filesystem::path cwd;
+  bool stream_output = true;
 };
 
 struct PrLandReport {

@@ -26,9 +26,10 @@ auto is_check_passing(std::string_view conclusion, bool allow_skipped) -> bool {
 }
 
 auto run_local_gates(ProcessRunner &runner, std::filesystem::path const &repo_root,
-                     ShipConfig const &cfg, PrShipOptions const &opts, std::string_view repo_name,
-                     std::string_view branch, std::string_view base_branch,
-                     std::string_view head_sha) -> Result<void> {
+                     ShipConfig const &cfg, PrShipOptions const &opts,
+                     std::optional<std::filesystem::path> const &resolved_body_file,
+                     std::string_view repo_name, std::string_view branch,
+                     std::string_view base_branch, std::string_view head_sha) -> Result<void> {
   std::string hook = cfg.ship_gates_hook;
   if (hook.empty()) {
     if (auto disc = discover_mise_hook(runner, repo_root, {"pr:ship:gates", "ship:gates"});
@@ -36,9 +37,14 @@ auto run_local_gates(ProcessRunner &runner, std::filesystem::path const &repo_ro
       hook = *disc;
     }
   }
-  if (hook.empty() && std::filesystem::exists(repo_root / "hk.pkl")
-      && runner.find_in_path("hk").has_value()) {
-    hook = "hk check --all";
+  if (hook.empty()) {
+    std::error_code ec;
+    if (std::filesystem::exists(repo_root / "hk.pkl", ec)) {
+      if (!runner.find_in_path("hk").has_value()) {
+        return err(ExitCode::refused, "hk.pkl exists but hk is not on PATH");
+      }
+      hook = "hk check --all";
+    }
   }
   if (hook.empty()) {
     return {};
@@ -47,7 +53,7 @@ auto run_local_gates(ProcessRunner &runner, std::filesystem::path const &repo_ro
   ProcessSpec spec;
   spec.argv = {"sh", "-c", hook};
   spec.cwd = repo_root;
-  spec.stream_output = true;
+  spec.stream_output = opts.stream_output;
   spec.set_env = {
     {"SHIPKIT_REPO", std::string(repo_name)},
     {"SHIPKIT_BRANCH", std::string(branch)},
@@ -56,9 +62,13 @@ auto run_local_gates(ProcessRunner &runner, std::filesystem::path const &repo_ro
   };
   if (opts.title.has_value()) {
     spec.set_env.emplace_back("SHIPKIT_PR_TITLE", *opts.title);
+  } else {
+    spec.unset_env.emplace_back("SHIPKIT_PR_TITLE");
   }
-  if (opts.body_file.has_value()) {
-    spec.set_env.emplace_back("SHIPKIT_PR_BODY_FILE", opts.body_file->string());
+  if (resolved_body_file.has_value()) {
+    spec.set_env.emplace_back("SHIPKIT_PR_BODY_FILE", resolved_body_file->string());
+  } else {
+    spec.unset_env.emplace_back("SHIPKIT_PR_BODY_FILE");
   }
   auto res = runner.run(spec);
   if (res.exit_code != 0) {
@@ -72,7 +82,25 @@ auto run_local_gates(ProcessRunner &runner, std::filesystem::path const &repo_ro
 
 auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream &out,
                  std::ostream &err_out) -> Result<PrShipReport> {
-  GitClient git(runner, opts.cwd);
+  std::filesystem::path cwd = opts.cwd;
+  if (cwd.empty()) {
+    std::error_code ec;
+    cwd = std::filesystem::current_path(ec);
+    if (ec) {
+      return err(ExitCode::refused, "cannot determine current working directory");
+    }
+  }
+
+  std::optional<std::filesystem::path> resolved_body_file;
+  if (opts.body_file.has_value() && !opts.body_file->empty()) {
+    resolved_body_file = opts.body_file->is_relative() ? (cwd / *opts.body_file) : *opts.body_file;
+    std::error_code bec;
+    if (!std::filesystem::is_regular_file(*resolved_body_file, bec) || bec) {
+      return err(ExitCode::refused, "PR body file does not exist: " + resolved_body_file->string());
+    }
+  }
+
+  GitClient git(runner, cwd);
   auto top_res = git.toplevel();
   if (!top_res.has_value()) {
     return err(ExitCode::refused, top_res.error().message);
@@ -83,6 +111,16 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
     return std::unexpected(cfg_res.error());
   }
   auto const &cfg = *cfg_res;
+
+  std::string const wait_timeout =
+    opts.wait_timeout.value_or(!cfg.wait_timeout.empty() ? cfg.wait_timeout : std::string("10m"));
+  int const max_waits = opts.max_waits.value_or(cfg.max_waits);
+  if (max_waits < 0) {
+    return err(ExitCode::refused, "--max-waits must be non-negative");
+  }
+  if (auto dur = parse_duration_seconds(wait_timeout); !dur.has_value()) {
+    return std::unexpected(dur.error());
+  }
 
   // 1. Preflight: a clean wt/* branch, never main, allow_auto_merge=false.
   auto branch_res = git.current_branch();
@@ -131,8 +169,8 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
 
   // 2. Local gates on the exact head.
   if (!opts.skip_local_gates) {
-    auto gate_res = run_local_gates(runner, repo_root, cfg, opts, repo_res->name_with_owner, branch,
-                                    base_branch, *initial_head);
+    auto gate_res = run_local_gates(runner, repo_root, cfg, opts, resolved_body_file,
+                                    repo_res->name_with_owner, branch, base_branch, *initial_head);
     if (!gate_res.has_value()) {
       return std::unexpected(gate_res.error());
     }
@@ -143,6 +181,17 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
     return err(ExitCode::refused, head_res.error().message);
   }
   std::string const &head = *head_res;
+  if (head != *initial_head) {
+    return err(ExitCode::refused,
+               "HEAD changed during local gates; re-run pr:ship on clean commit");
+  }
+  auto post_status = git.status_porcelain(false);
+  if (!post_status.has_value()) {
+    return err(ExitCode::refused, post_status.error().message);
+  }
+  if (!util::trim(*post_status).empty()) {
+    return err(ExitCode::refused, "local gates left uncommitted tracked changes; commit or revert");
+  }
 
   // 3. Push and find or open the PR.
   auto push_res = git.push_head("origin", branch);
@@ -158,16 +207,12 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
   if (open_pr->has_value()) {
     pr_number = **open_pr;
   } else {
-    if (!opts.title.has_value() || opts.title->empty() || !opts.body_file.has_value()
-        || opts.body_file->empty()) {
+    if (!opts.title.has_value() || opts.title->empty() || !resolved_body_file.has_value()) {
       return err(ExitCode::refused,
                  "no open PR for " + branch + "; pass --title and --body-file to open one");
     }
-    if (!std::filesystem::is_regular_file(*opts.body_file)) {
-      return err(ExitCode::refused, "PR body file does not exist: " + opts.body_file->string());
-    }
-    auto created =
-      gh.create_pr(repo_res->name_with_owner, base_branch, branch, *opts.title, *opts.body_file);
+    auto created = gh.create_pr(repo_res->name_with_owner, base_branch, branch, *opts.title,
+                                *resolved_body_file);
     if (!created.has_value()) {
       return std::unexpected(created.error());
     }
@@ -177,6 +222,21 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
   auto pr_view = gh.view_pr(repo_res->name_with_owner, pr_number);
   if (!pr_view.has_value()) {
     return std::unexpected(pr_view.error());
+  }
+  if (pr_view->state != "OPEN") {
+    return err(ExitCode::refused,
+               "#" + std::to_string(pr_number) + " is " + pr_view->state + ", not OPEN");
+  }
+  if (pr_view->base_ref_name != base_branch) {
+    return err(ExitCode::refused, "#" + std::to_string(pr_number) + " targets "
+                                    + pr_view->base_ref_name + ", expected " + base_branch);
+  }
+  if (pr_view->head_ref_oid != head) {
+    return err(
+      ExitCode::refused,
+      "#" + std::to_string(pr_number) + " head is "
+        + pr_view->head_ref_oid.substr(0, std::min<std::size_t>(7, pr_view->head_ref_oid.size()))
+        + ", expected " + head.substr(0, std::min<std::size_t>(7, head.size())));
   }
   if (pr_view->auto_merge_enabled) {
     return err(ExitCode::refused, "auto-merge is set on #" + std::to_string(pr_number)
@@ -218,11 +278,6 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
   }
 
   bool const allow_skipped = opts.allow_skipped_checks || cfg.allow_skipped_checks;
-  std::string const wait_timeout = (opts.wait_timeout == "10m" && !cfg.wait_timeout.empty())
-                                     ? cfg.wait_timeout
-                                     : opts.wait_timeout;
-  int const max_waits =
-    (opts.max_waits == 12 && cfg.max_waits != 12) ? cfg.max_waits : opts.max_waits;
 
   std::string verdict;
   std::vector<std::string> failed;
@@ -309,7 +364,8 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
     if (rc != 0 && rc != 8) {
       err_out << "pr:ship: gh event listen exited " << rc
               << " (event streams unavailable?); falling back to a 60s re-read\n";
-      if (!util::getenv_opt("SHIPKIT_NO_SLEEP").has_value()) {
+      auto no_sleep = util::getenv_opt("SHIPKIT_NO_SLEEP");
+      if (!(no_sleep.has_value() && *no_sleep == "1")) {
         std::this_thread::sleep_for(std::chrono::seconds{60});
       }
     }
@@ -317,6 +373,13 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
     auto recheck = gh.view_pr(repo_res->name_with_owner, pr_number);
     if (!recheck.has_value()) {
       return std::unexpected(recheck.error());
+    }
+    if (recheck->state != "OPEN") {
+      return err(ExitCode::refused,
+                 "#" + std::to_string(pr_number) + " became " + recheck->state + " while waiting");
+    }
+    if (recheck->auto_merge_enabled) {
+      return err(ExitCode::refused, "auto-merge was enabled on #" + std::to_string(pr_number));
     }
     if (recheck->head_ref_oid != head) {
       return err(ExitCode::refused, "PR head moved off "

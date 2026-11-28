@@ -12,6 +12,7 @@
 #include "shipkit/pr_ship.hpp"
 #include "shipkit/process.hpp"
 #include "shipkit/types.hpp"
+#include "shipkit/util.hpp"
 #include "shipkit/worktree.hpp"
 
 namespace shipkit_cli {
@@ -54,7 +55,8 @@ auto split_csv(std::string_view raw) -> std::vector<std::string> {
   std::size_t start = 0;
   while (start <= raw.size()) {
     auto pos = raw.find(',', start);
-    auto tok = (pos == std::string_view::npos) ? raw.substr(start) : raw.substr(start, pos - start);
+    auto tok = shipkit::util::trim(
+      (pos == std::string_view::npos) ? raw.substr(start) : raw.substr(start, pos - start));
     if (!tok.empty()) {
       items.emplace_back(tok);
     }
@@ -64,6 +66,15 @@ auto split_csv(std::string_view raw) -> std::vector<std::string> {
     start = pos + 1;
   }
   return items;
+}
+
+auto has_json_flag(int argc, char **argv) -> bool {
+  for (int i = 1; i < argc; ++i) {
+    if (std::string_view(argv[i]) == "--json") {
+      return true;
+    }
+  }
+  return false;
 }
 
 } // namespace
@@ -84,6 +95,8 @@ auto main(int argc, char **argv) -> int {
   shipkit::PrShipOptions ship_opts;
   std::string ship_title;
   std::string ship_body_file;
+  std::string ship_wait_timeout = "10m";
+  int ship_max_waits = 12;
   std::string ship_author_email;
   std::string ship_base;
   std::string ship_required_csv;
@@ -94,11 +107,14 @@ auto main(int argc, char **argv) -> int {
   pr_ship->add_option("--body-file", ship_body_file,
                       "PR body file (used when no open PR exists yet)");
   pr_ship->add_flag("--skip-local-gates", ship_opts.skip_local_gates, "Skip local gates");
-  pr_ship
-    ->add_option("--wait-timeout", ship_opts.wait_timeout, "Timeout for each gh event listen wait")
-    ->default_val("10m");
-  pr_ship->add_option("--max-waits", ship_opts.max_waits, "Maximum event waits before giving up")
-    ->default_val(12);
+  auto *opt_ship_wt =
+    pr_ship
+      ->add_option("--wait-timeout", ship_wait_timeout, "Timeout for each gh event listen wait")
+      ->default_val("10m");
+  auto *opt_ship_mw =
+    pr_ship->add_option("--max-waits", ship_max_waits, "Maximum event waits before giving up")
+      ->default_val(12)
+      ->check(CLI::NonNegativeNumber);
   pr_ship->add_option("--required", ship_required_csv, "Comma-separated required check names");
   pr_ship->add_flag("--allow-skipped", ship_opts.allow_skipped_checks,
                     "Treat skipped and neutral check conclusions as passing");
@@ -112,8 +128,8 @@ auto main(int argc, char **argv) -> int {
   auto *pr_land = pr_cmd->add_subcommand(
     "land",
     "Verify merged PR and learn review, fast-forward base, remove worktree, run herdr tidy");
-  pr_land->add_option("--pr", land_pr_num,
-                      "PR number (default: merged PR for current wt/* branch)");
+  auto *opt_land_pr = pr_land->add_option("--pr", land_pr_num,
+                                          "PR number (default: merged PR for current wt/* branch)");
   pr_land->add_flag("--skip-learn-check", land_opts.skip_learn_check,
                     "Land without a recorded post-task-learn review (warns)");
   pr_land->add_option("--base", land_base, "Override base branch");
@@ -131,7 +147,8 @@ auto main(int argc, char **argv) -> int {
     "new", "Create a sibling git worktree with isolated planning-with-files PLAN_ID");
   wt_new->add_option("slug", wt_new_opts.slug, "Worktree and plan slug")->required();
   wt_new->add_option("--base", wt_new_opts.base, "Git ref to branch from")->default_val("HEAD");
-  wt_new->add_option("--issue", wt_new_issue, "GitHub issue number to link with this worktree");
+  auto *opt_wt_issue =
+    wt_new->add_option("--issue", wt_new_issue, "GitHub issue number to link with this worktree");
 
   shipkit::WorktreeRmOptions wt_rm_opts;
   auto *wt_rm =
@@ -166,10 +183,19 @@ auto main(int argc, char **argv) -> int {
   auto *herdr_tidy = herdr_cmd->add_subcommand(
     "tidy", "Close finished Herdr agent tabs whose worktree is gone (dry run unless --apply)");
   herdr_tidy->add_flag("--apply", tidy_opts.apply, "Close matching tabs (default: dry run)");
-  herdr_tidy->add_option("--cwd", tidy_cwd, "Scope to tabs in this landed worktree folder");
+  auto *opt_tidy_cwd =
+    herdr_tidy->add_option("--cwd", tidy_cwd, "Scope to tabs in this landed worktree folder");
   herdr_tidy->add_option("--keep", tidy_keep_csv, "Comma-separated tab names never to close");
 
-  CLI11_PARSE(app, argc, argv);
+  try {
+    app.parse(argc, argv);
+  } catch (CLI::ParseError const &e) {
+    int const rc = app.exit(e);
+    if (has_json_flag(argc, argv) && rc != 0) {
+      emit_json_err(shipkit::Error{shipkit::ExitCode::check_failed, e.what()});
+    }
+    return rc;
+  }
 
   shipkit::SystemProcessRunner runner;
   std::ostringstream sink;
@@ -177,11 +203,18 @@ auto main(int argc, char **argv) -> int {
   std::ostream &err_out = json_out ? static_cast<std::ostream &>(sink) : std::cerr;
 
   if (pr_ship->parsed()) {
+    ship_opts.stream_output = !json_out;
     if (!ship_title.empty()) {
       ship_opts.title = ship_title;
     }
     if (!ship_body_file.empty()) {
       ship_opts.body_file = ship_body_file;
+    }
+    if (opt_ship_wt->count() > 0) {
+      ship_opts.wait_timeout = ship_wait_timeout;
+    }
+    if (opt_ship_mw->count() > 0) {
+      ship_opts.max_waits = ship_max_waits;
     }
     if (!ship_author_email.empty()) {
       ship_opts.author_email = ship_author_email;
@@ -210,7 +243,8 @@ auto main(int argc, char **argv) -> int {
   }
 
   if (pr_land->parsed()) {
-    if (land_pr_num > 0) {
+    land_opts.stream_output = !json_out;
+    if (opt_land_pr->count() > 0) {
       land_opts.pr_number = land_pr_num;
     }
     if (!land_base.empty()) {
@@ -234,7 +268,7 @@ auto main(int argc, char **argv) -> int {
   }
 
   if (wt_new->parsed()) {
-    if (wt_new_issue > 0) {
+    if (opt_wt_issue->count() > 0) {
       wt_new_opts.issue = wt_new_issue;
     }
     auto res = shipkit::run_worktree_new(runner, wt_new_opts, out, err_out);
@@ -291,8 +325,8 @@ auto main(int argc, char **argv) -> int {
   }
 
   if (herdr_tidy->parsed()) {
-    if (!tidy_cwd.empty()) {
-      tidy_opts.cwd = tidy_cwd;
+    if (opt_tidy_cwd->count() > 0) {
+      tidy_opts.cwd = std::filesystem::path(tidy_cwd);
     }
     if (!tidy_keep_csv.empty()) {
       tidy_opts.keep = split_csv(tidy_keep_csv);
@@ -301,7 +335,7 @@ auto main(int argc, char **argv) -> int {
     if (!res.has_value()) {
       if (json_out) {
         emit_json_err(res.error());
-      } else if (res.error().code == shipkit::ExitCode::timeout) {
+      } else {
         std::cerr << "herdr:tidy: " << res.error().message << '\n';
       }
       return static_cast<int>(res.error().code);

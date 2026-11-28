@@ -59,17 +59,26 @@ namespace shipkit::util {
 }
 
 [[nodiscard]] inline auto normalize_path(std::filesystem::path const &p) -> std::filesystem::path {
+  auto strip_trailing = [](std::filesystem::path norm) {
+    while (norm.has_relative_path() && norm.filename().empty()) {
+      norm = norm.parent_path();
+    }
+    return norm;
+  };
   std::error_code ec;
   auto resolved = std::filesystem::weakly_canonical(p, ec);
   if (!ec) {
-    return resolved;
+    return strip_trailing(std::move(resolved));
   }
   auto abs = std::filesystem::absolute(p, ec);
-  return ec ? p.lexically_normal() : abs.lexically_normal();
+  return strip_trailing(ec ? p.lexically_normal() : abs.lexically_normal());
 }
 
 [[nodiscard]] inline auto is_inside(std::filesystem::path const &path,
                                     std::filesystem::path const &root) -> bool {
+  if (path.empty() || root.empty()) {
+    return false;
+  }
   auto const p_norm = normalize_path(path);
   auto const r_norm = normalize_path(root);
   if (p_norm == r_norm) {
@@ -85,13 +94,122 @@ namespace shipkit::util {
   return it_r == r_norm.end();
 }
 
+[[nodiscard]] inline auto redact_secrets(std::string_view s) -> std::string {
+  std::string out;
+  out.reserve(s.size());
+
+  auto is_tok_char = [](unsigned char c) { return std::isalnum(c) != 0 || c == '_'; };
+  auto is_auth_stop = [](unsigned char c) {
+    return std::isspace(c) != 0 || c == '/' || c == '?' || c == '#' || c == '\'' || c == '"';
+  };
+  auto iequals_at = [&](std::size_t pos, std::string_view lit) {
+    if (pos + lit.size() > s.size()) {
+      return false;
+    }
+    for (std::size_t k = 0; k < lit.size(); ++k) {
+      if (std::tolower(static_cast<unsigned char>(s[pos + k]))
+          != std::tolower(static_cast<unsigned char>(lit[k]))) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  constexpr std::string_view kTokenPrefixes[] = {
+    "github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+  };
+
+  std::size_t i = 0;
+  while (i < s.size()) {
+    // URL userinfo: scheme://userinfo@host
+    if (s.substr(i).starts_with("://")) {
+      out.append("://");
+      i += 3;
+      std::size_t end = i;
+      std::size_t at_pos = std::string_view::npos;
+      while (end < s.size() && !is_auth_stop(static_cast<unsigned char>(s[end]))) {
+        if (s[end] == '@') {
+          at_pos = end;
+        }
+        ++end;
+      }
+      if (at_pos != std::string_view::npos && at_pos > i) {
+        out.append("<redacted>@");
+        i = at_pos + 1;
+      }
+      continue;
+    }
+
+    // Authorization: header values
+    if (iequals_at(i, "authorization:")) {
+      out.append("Authorization: <redacted>");
+      i += std::string_view("authorization:").size();
+      while (i < s.size() && s[i] != '\n' && s[i] != '\r') {
+        ++i;
+      }
+      continue;
+    }
+
+    // Bearer <token>
+    if (iequals_at(i, "bearer ")
+        && (i == 0 || std::isspace(static_cast<unsigned char>(s[i - 1])) != 0 || s[i - 1] == ':')) {
+      out.append("Bearer <redacted>");
+      i += std::string_view("bearer ").size();
+      while (i < s.size() && s[i] == ' ') {
+        ++i;
+      }
+      while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i])) == 0 && s[i] != '"'
+             && s[i] != '\'') {
+        ++i;
+      }
+      continue;
+    }
+
+    // GitHub PAT prefixes
+    bool matched_prefix = false;
+    for (auto prefix : kTokenPrefixes) {
+      if (s.substr(i).starts_with(prefix) && i + prefix.size() < s.size()
+          && is_tok_char(static_cast<unsigned char>(s[i + prefix.size()]))) {
+        out.append("<redacted>");
+        i += prefix.size();
+        while (i < s.size() && is_tok_char(static_cast<unsigned char>(s[i]))) {
+          ++i;
+        }
+        matched_prefix = true;
+        break;
+      }
+    }
+    if (matched_prefix) {
+      continue;
+    }
+
+    out.push_back(s[i]);
+    ++i;
+  }
+  return out;
+}
+
 [[nodiscard]] inline auto truncate_for_error(std::string_view s, std::size_t max_len = 240)
   -> std::string {
-  auto const t = trim(s);
+  auto const safe = redact_secrets(s);
+  auto const t = trim(safe);
   if (t.size() <= max_len) {
     return std::string(t);
   }
   return std::string(t.substr(0, max_len)) + "...";
+}
+
+[[nodiscard]] inline auto is_safe_single_name(std::string_view name) -> bool {
+  if (name.empty() || name == "." || name == "..") {
+    return false;
+  }
+  for (char ch : name) {
+    auto uc = static_cast<unsigned char>(ch);
+    if (ch == '/' || ch == '\\' || uc < 0x20 || uc == 0x7f) {
+      return false;
+    }
+  }
+  return true;
 }
 
 [[nodiscard]] inline auto is_valid_slug(std::string_view slug) -> bool {

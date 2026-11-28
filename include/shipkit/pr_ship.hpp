@@ -16,13 +16,14 @@ struct PrShipOptions {
   std::optional<std::string> title;
   std::optional<std::filesystem::path> body_file;
   bool skip_local_gates = false;
-  std::string wait_timeout = "10m";
-  int max_waits = 12;
+  std::optional<std::string> wait_timeout;
+  std::optional<int> max_waits;
   std::vector<std::string> required_checks;
   bool allow_skipped_checks = false;
   std::optional<std::string> author_email;
   std::optional<std::string> base_branch;
-  std::filesystem::path cwd = std::filesystem::current_path();
+  std::filesystem::path cwd;
+  bool stream_output = true;
 };
 
 struct PrShipReport {

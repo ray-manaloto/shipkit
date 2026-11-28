@@ -48,7 +48,7 @@ jobs:
       - name: Validate and run hk checks
         run: |
           hk validate
-          hk check --all --skip-step private-paths
+          hk check --all
 
   build-linux-gcc16:
     name: Build & Test (Linux GCC 16)
@@ -78,8 +78,9 @@ jobs:
           cache_save: ${{ github.ref == 'refs/heads/main' }}
       - name: Build and test with GCC 16
         run: |
-          VCPKG_ROOT="$(mise where github:microsoft/vcpkg-tool)"
+          VCPKG_ROOT="$(mise exec -- printenv VCPKG_ROOT)"
           export VCPKG_ROOT
+          test -n "${VCPKG_ROOT}"
           cmake --workflow --preset linux-x64-gcc16-debug
 
   build-linux-gcc14-release:
@@ -111,10 +112,15 @@ jobs:
           fi
       - name: Build, test, and verify static stdlib linking
         run: |
-          VCPKG_ROOT="$(mise where github:microsoft/vcpkg-tool)"
+          VCPKG_ROOT="$(mise exec -- printenv VCPKG_ROOT)"
           export VCPKG_ROOT
+          test -n "${VCPKG_ROOT}"
           cmake --workflow --preset linux-x64-gcc14-release
           ldd build/linux-x64-gcc14-release/shipkit
+          if ldd build/linux-x64-gcc14-release/shipkit | grep -qE 'libstdc\+\+|libgcc_s'; then
+            echo "ERROR: shipkit dynamically links libstdc++ or libgcc_s" >&2
+            exit 1
+          fi
           ./build/linux-x64-gcc14-release/shipkit --version
 
   build-macos:
@@ -140,8 +146,13 @@ jobs:
           cache_save: ${{ github.ref == 'refs/heads/main' }}
       - name: Build, test, and verify AppleClang linking
         run: |
-          VCPKG_ROOT="$(mise where github:microsoft/vcpkg-tool)"
+          VCPKG_ROOT="$(mise exec -- printenv VCPKG_ROOT)"
           export VCPKG_ROOT
+          test -n "${VCPKG_ROOT}"
           cmake --workflow --preset appleclang-release
           otool -L build/appleclang-release/shipkit
+          if otool -L build/appleclang-release/shipkit | grep -qE '/opt/homebrew|/usr/local'; then
+            echo "ERROR: shipkit links Homebrew or /usr/local libraries" >&2
+            exit 1
+          fi
           ./build/appleclang-release/shipkit --version

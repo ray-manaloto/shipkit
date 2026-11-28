@@ -29,7 +29,12 @@ list(
   SHIPKIT_HARDENING
   SHIPKIT_STATIC_STDLIB
   SHIPKIT_PORT_BUILD
+  CMAKE_OSX_DEPLOYMENT_TARGET
 )
+
+if(CMAKE_HOST_APPLE AND NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
+  set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "Minimum macOS deployment target")
+endif()
 
 set(_shipkit_flags "")
 set(_shipkit_cxx_only "")
@@ -138,7 +143,7 @@ if(SHIPKIT_SANITIZER STREQUAL "asan")
   )
     list(APPEND _shipkit_flags -fno-sanitize=function)
   endif()
-  if(SHIPKIT_COMPILER MATCHES "^gcc")
+  if(SHIPKIT_COMPILER MATCHES "gcc")
     list(APPEND _shipkit_flags -fno-sanitize=null,nonnull-attribute,returns-nonnull-attribute)
   endif()
 elseif(SHIPKIT_SANITIZER STREQUAL "tsan")
@@ -151,7 +156,12 @@ elseif(NOT SHIPKIT_SANITIZER STREQUAL "none")
   message(FATAL_ERROR "Unsupported SHIPKIT_SANITIZER '${SHIPKIT_SANITIZER}'")
 endif()
 
-if(SHIPKIT_STATIC_STDLIB AND NOT CMAKE_HOST_APPLE AND NOT SHIPKIT_PORT_BUILD)
+if(
+  SHIPKIT_STATIC_STDLIB
+  AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+  AND NOT _shipkit_libcxx
+  AND NOT SHIPKIT_PORT_BUILD
+)
   list(APPEND _shipkit_link -static-libstdc++ -static-libgcc)
 endif()
 

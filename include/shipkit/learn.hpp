@@ -15,9 +15,9 @@ namespace shipkit {
 
 [[nodiscard]] auto has_review_for_land(std::filesystem::path const &ledger_path,
                                        std::string_view plan_id, std::string_view worktree_slug,
-                                       std::string_view first_commit_at) -> bool;
+                                       std::string_view first_commit_at) -> Result<bool>;
 
 [[nodiscard]] auto has_review_for_plan(std::filesystem::path const &ledger_path,
-                                       std::string_view plan_id) -> bool;
+                                       std::string_view plan_id) -> Result<bool>;
 
 } // namespace shipkit

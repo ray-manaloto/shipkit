@@ -14,11 +14,20 @@ auto git_unset_env() -> std::vector<std::string> {
   return {
     "GIT_DIR",
     "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
     "GIT_INDEX_FILE",
     "GIT_COMMON_DIR",
     "GIT_PREFIX",
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_GRAFT_FILE",
+    "GIT_SHALLOW_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_QUARANTINE_PATH",
   };
 }
 
@@ -73,7 +82,11 @@ auto GitClient::run_raw(std::vector<std::string> args, std::string stdin_data,
     auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
       *deadline_ - std::chrono::steady_clock::now());
     if (rem.count() <= 0) {
-      rem = std::chrono::milliseconds{1};
+      ProcessResult timed_out;
+      timed_out.exit_code = 124;
+      timed_out.stderr_str = "TimeoutError: time budget used up";
+      timed_out.timed_out = true;
+      return timed_out;
     }
     spec.timeout = rem;
   }
@@ -83,14 +96,14 @@ auto GitClient::run_raw(std::vector<std::string> args, std::string stdin_data,
 auto GitClient::git(std::vector<std::string> args, std::string stdin_data,
                     std::optional<std::filesystem::path> override_cwd) const
   -> Result<std::string> {
-  auto joined_args = util::join(args, " ");
+  auto joined_args = util::redact_secrets(util::join(args, " "));
   auto res = run_raw(std::move(args), std::move(stdin_data), std::move(override_cwd));
   if (res.timed_out) {
     return err(ExitCode::timeout, "TimeoutError: time budget used up");
   }
   if (res.exit_code != 0) {
     std::string detail = res.stderr_str.empty() ? ("exit " + std::to_string(res.exit_code))
-                                                : std::string(util::trim(res.stderr_str));
+                                                : util::redact_secrets(util::trim(res.stderr_str));
     return err(ExitCode::refused, "git " + joined_args + ": " + detail);
   }
   return std::string(util::trim(res.stdout_str));
@@ -98,7 +111,17 @@ auto GitClient::git(std::vector<std::string> args, std::string stdin_data,
 
 auto GitClient::ok(std::vector<std::string> args,
                    std::optional<std::filesystem::path> override_cwd) const -> bool {
-  return run_raw(std::move(args), {}, std::move(override_cwd)).exit_code == 0;
+  return ok_checked(std::move(args), std::move(override_cwd)).value_or(false);
+}
+
+auto GitClient::ok_checked(std::vector<std::string> args,
+                           std::optional<std::filesystem::path> override_cwd) const
+  -> Result<bool> {
+  auto res = run_raw(std::move(args), {}, std::move(override_cwd));
+  if (res.timed_out) {
+    return err(ExitCode::timeout, "TimeoutError: time budget used up");
+  }
+  return res.exit_code == 0;
 }
 
 auto GitClient::toplevel() const -> Result<std::filesystem::path> {
@@ -106,7 +129,7 @@ auto GitClient::toplevel() const -> Result<std::filesystem::path> {
   if (!out.has_value()) {
     return std::unexpected(out.error());
   }
-  return std::filesystem::path(*out);
+  return util::normalize_path(std::filesystem::path(*out));
 }
 
 auto GitClient::common_dir() const -> Result<std::filesystem::path> {
@@ -114,27 +137,42 @@ auto GitClient::common_dir() const -> Result<std::filesystem::path> {
   if (out.has_value()) {
     return util::normalize_path(std::filesystem::path(*out));
   }
+  if (out.error().code == ExitCode::timeout) {
+    return std::unexpected(out.error());
+  }
   auto rel = git({"rev-parse", "--git-common-dir"});
   if (!rel.has_value()) {
     return std::unexpected(rel.error());
   }
   std::filesystem::path p(*rel);
   if (p.is_relative()) {
-    auto top = toplevel();
-    if (!top.has_value()) {
-      return std::unexpected(top.error());
+    std::error_code ec;
+    auto base = repo_path_.empty() ? std::filesystem::current_path(ec) : repo_path_;
+    if (ec) {
+      return std::unexpected(
+        err(ExitCode::refused, "cannot resolve repository working directory").error());
     }
-    p = *top / p;
+    p = base / p;
   }
   return util::normalize_path(p);
 }
 
 auto GitClient::main_root() const -> Result<std::filesystem::path> {
+  auto trees = list_worktrees();
+  if (trees.has_value() && !trees->empty()) {
+    return util::normalize_path(trees->front().path);
+  }
+  if (!trees.has_value() && trees.error().code == ExitCode::timeout) {
+    return std::unexpected(trees.error());
+  }
   auto cd = common_dir();
   if (!cd.has_value()) {
     return std::unexpected(cd.error());
   }
-  return util::normalize_path(cd->parent_path());
+  if (cd->filename() == ".git") {
+    return util::normalize_path(cd->parent_path());
+  }
+  return *cd;
 }
 
 auto GitClient::current_branch() const -> Result<std::string> {
@@ -210,7 +248,11 @@ auto GitClient::remotes() const -> Result<std::vector<std::string>> {
 }
 
 auto GitClient::show_ref_exists(std::string_view ref) const -> bool {
-  return ok({"show-ref", "--verify", "--quiet", std::string(ref)});
+  return show_ref_exists_checked(ref).value_or(false);
+}
+
+auto GitClient::show_ref_exists_checked(std::string_view ref) const -> Result<bool> {
+  return ok_checked({"show-ref", "--verify", "--quiet", std::string(ref)});
 }
 
 auto GitClient::rev_parse(std::string_view rev) const -> Result<std::string> {
@@ -218,12 +260,26 @@ auto GitClient::rev_parse(std::string_view rev) const -> Result<std::string> {
 }
 
 auto GitClient::is_ancestor(std::string_view ancestor, std::string_view descendant) const -> bool {
-  return ok({"merge-base", "--is-ancestor", std::string(ancestor), std::string(descendant)});
+  return is_ancestor_checked(ancestor, descendant).value_or(false);
+}
+
+auto GitClient::is_ancestor_checked(std::string_view ancestor, std::string_view descendant) const
+  -> Result<bool> {
+  return ok_checked(
+    {"merge-base", "--is-ancestor", std::string(ancestor), std::string(descendant)});
 }
 
 auto GitClient::merge_base(std::string_view a, std::string_view b) const
   -> std::optional<std::string> {
+  return merge_base_checked(a, b).value_or(std::nullopt);
+}
+
+auto GitClient::merge_base_checked(std::string_view a, std::string_view b) const
+  -> Result<std::optional<std::string>> {
   auto res = run_raw({"merge-base", std::string(a), std::string(b)});
+  if (res.timed_out) {
+    return err(ExitCode::timeout, "TimeoutError: time budget used up");
+  }
   if (res.exit_code != 0) {
     return std::nullopt;
   }
@@ -236,6 +292,11 @@ auto GitClient::merge_base(std::string_view a, std::string_view b) const
 
 auto GitClient::merge_base_octopus(std::vector<std::string> const &refs) const
   -> std::optional<std::string> {
+  return merge_base_octopus_checked(refs).value_or(std::nullopt);
+}
+
+auto GitClient::merge_base_octopus_checked(std::vector<std::string> const &refs) const
+  -> Result<std::optional<std::string>> {
   if (refs.empty()) {
     return std::nullopt;
   }
@@ -245,6 +306,9 @@ auto GitClient::merge_base_octopus(std::vector<std::string> const &refs) const
   std::vector<std::string> args{"merge-base", "--octopus"};
   args.insert(args.end(), refs.begin(), refs.end());
   auto res = run_raw(std::move(args));
+  if (res.timed_out) {
+    return err(ExitCode::timeout, "TimeoutError: time budget used up");
+  }
   if (res.exit_code != 0) {
     return std::nullopt;
   }
@@ -277,7 +341,7 @@ auto GitClient::rev_list_count(std::vector<std::string> args) const -> Result<st
   }
   std::int64_t val = 0;
   auto [ptr, ec] = std::from_chars(out->data(), out->data() + out->size(), val);
-  if (ec != std::errc{}) {
+  if (ec != std::errc{} || ptr != out->data() + out->size()) {
     return err(ExitCode::refused, "invalid rev-list count: " + *out);
   }
   return val;
@@ -367,7 +431,15 @@ auto GitClient::show_commit_unix(std::string_view rev) const -> Result<std::int6
 
 auto GitClient::show_file_at_commit(std::string_view rev, std::string_view path) const
   -> std::optional<std::string> {
+  return show_file_at_commit_checked(rev, path).value_or(std::nullopt);
+}
+
+auto GitClient::show_file_at_commit_checked(std::string_view rev, std::string_view path) const
+  -> Result<std::optional<std::string>> {
   auto res = run_raw({"show", std::string(rev) + ":" + std::string(path)});
+  if (res.timed_out) {
+    return err(ExitCode::timeout, "TimeoutError: time budget used up");
+  }
   if (res.exit_code != 0) {
     return std::nullopt;
   }
@@ -390,10 +462,21 @@ auto GitClient::pull_ff_only(std::string_view remote, std::string_view branch) c
 
 auto GitClient::push_head(std::string_view remote, std::string_view branch) const -> Result<void> {
   auto res = run_raw({"push", std::string(remote), "HEAD:refs/heads/" + std::string(branch)});
+  if (res.timed_out) {
+    return err(ExitCode::timeout, "git push timed out");
+  }
   if (res.exit_code != 0) {
     return err(ExitCode::refused, "git push failed: "
                                     + util::truncate_for_error(
                                       res.stderr_str.empty() ? res.stdout_str : res.stderr_str));
+  }
+  return {};
+}
+
+auto GitClient::worktree_prune() const -> Result<void> {
+  auto out = git({"worktree", "prune"});
+  if (!out.has_value()) {
+    return std::unexpected(out.error());
   }
   return {};
 }
