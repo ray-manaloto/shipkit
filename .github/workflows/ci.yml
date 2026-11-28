@@ -59,7 +59,7 @@ jobs:
       contents: read
     steps:
       - name: Install build prerequisites
-        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl g++-16 gcc-16 git libatomic1 pkg-config tar unzip zip
+        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl g++ gcc g++-16 gcc-16 git libatomic1 pkg-config tar unzip zip
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
