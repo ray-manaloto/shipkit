@@ -1,0 +1,147 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  hk:
+    name: hk check
+    runs-on: ubuntu-26.04
+    container: ubuntu:26.10@sha256:29ac5e68db830ab61b7d77c1ffdb78c73f0631de88a5d77bf4399868f64f38dd
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Install system prerequisites
+        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl git libatomic1 python3
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Trust checkout for git and mise
+        env:
+          WORKSPACE: ${{ github.workspace }}
+        run: |
+          git config --global --add safe.directory "${WORKSPACE}"
+          echo "MISE_TRUSTED_CONFIG_PATHS=${WORKSPACE}" >> "${GITHUB_ENV}"
+      - name: Set up mise tools
+        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        with:
+          version: 2026.11.14
+          install_args: --locked
+          cache_save: ${{ github.ref == 'refs/heads/main' }}
+      - name: Validate and run hk checks
+        run: |
+          hk validate
+          hk check --all --skip-step private-paths
+
+  build-linux-gcc16:
+    name: Build & Test (Linux GCC 16)
+    runs-on: ubuntu-26.04
+    container: ubuntu:26.10@sha256:29ac5e68db830ab61b7d77c1ffdb78c73f0631de88a5d77bf4399868f64f38dd
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Install build prerequisites
+        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl g++-16 gcc-16 git libatomic1 pkg-config tar unzip zip
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Trust checkout for git and mise
+        env:
+          WORKSPACE: ${{ github.workspace }}
+        run: |
+          git config --global --add safe.directory "${WORKSPACE}"
+          echo "MISE_TRUSTED_CONFIG_PATHS=${WORKSPACE}" >> "${GITHUB_ENV}"
+      - name: Set up mise tools
+        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        with:
+          version: 2026.11.14
+          install_args: --locked
+          cache_save: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build and test with GCC 16
+        run: |
+          VCPKG_ROOT="$(mise where github:microsoft/vcpkg-tool)"
+          export VCPKG_ROOT
+          cmake --workflow --preset linux-x64-gcc16-debug
+
+  build-linux-gcc14-release:
+    name: Build & Test (Linux GCC 14 Release)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Trust checkout for mise
+        env:
+          WORKSPACE: ${{ github.workspace }}
+        run: echo "MISE_TRUSTED_CONFIG_PATHS=${WORKSPACE}" >> "${GITHUB_ENV}"
+      - name: Set up mise tools
+        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        with:
+          version: 2026.11.14
+          install_args: --locked
+          cache_save: ${{ github.ref == 'refs/heads/main' }}
+      - name: Ensure Linux build dependencies
+        run: |
+          if ! command -v g++-14 >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends g++-14 gcc-14 pkg-config zip unzip
+          fi
+      - name: Build, test, and verify static stdlib linking
+        run: |
+          VCPKG_ROOT="$(mise where github:microsoft/vcpkg-tool)"
+          export VCPKG_ROOT
+          cmake --workflow --preset linux-x64-gcc14-release
+          ldd build/linux-x64-gcc14-release/shipkit
+          ./build/linux-x64-gcc14-release/shipkit --version
+
+  build-macos:
+    name: Build & Test (macOS AppleClang)
+    runs-on: macos-26
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Trust checkout for mise
+        env:
+          WORKSPACE: ${{ github.workspace }}
+        run: echo "MISE_TRUSTED_CONFIG_PATHS=${WORKSPACE}" >> "${GITHUB_ENV}"
+      - name: Set up mise tools
+        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        with:
+          version: 2026.11.14
+          install_args: --locked
+          cache_save: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build, test, and verify AppleClang linking
+        run: |
+          VCPKG_ROOT="$(mise where github:microsoft/vcpkg-tool)"
+          export VCPKG_ROOT
+          cmake --workflow --preset appleclang-release
+          otool -L build/appleclang-release/shipkit
+          ./build/appleclang-release/shipkit --version

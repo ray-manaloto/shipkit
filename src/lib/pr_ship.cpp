@@ -1,0 +1,384 @@
+#include "shipkit/pr_ship.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <fstream>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include "shipkit/config.hpp"
+#include "shipkit/git.hpp"
+#include "shipkit/util.hpp"
+
+namespace shipkit {
+namespace {
+
+auto is_check_passing(std::string_view conclusion, bool allow_skipped) -> bool {
+  if (conclusion == "success") {
+    return true;
+  }
+  if (allow_skipped && (conclusion == "skipped" || conclusion == "neutral")) {
+    return true;
+  }
+  return false;
+}
+
+auto run_local_gates(ProcessRunner &runner, std::filesystem::path const &repo_root,
+                     ShipConfig const &cfg, PrShipOptions const &opts, std::string_view repo_name,
+                     std::string_view branch, std::string_view base_branch,
+                     std::string_view head_sha) -> Result<void> {
+  std::string hook = cfg.ship_gates_hook;
+  if (hook.empty()) {
+    if (auto disc = discover_mise_hook(runner, repo_root, {"pr:ship:gates", "ship:gates"});
+        disc.has_value()) {
+      hook = *disc;
+    }
+  }
+  if (hook.empty() && std::filesystem::exists(repo_root / "hk.pkl")
+      && runner.find_in_path("hk").has_value()) {
+    hook = "hk check --all";
+  }
+  if (hook.empty()) {
+    return {};
+  }
+
+  ProcessSpec spec;
+  spec.argv = {"sh", "-c", hook};
+  spec.cwd = repo_root;
+  spec.stream_output = true;
+  spec.set_env = {
+    {"SHIPKIT_REPO", std::string(repo_name)},
+    {"SHIPKIT_BRANCH", std::string(branch)},
+    {"SHIPKIT_BASE", std::string(base_branch)},
+    {"SHIPKIT_HEAD", std::string(head_sha)},
+  };
+  if (opts.title.has_value()) {
+    spec.set_env.emplace_back("SHIPKIT_PR_TITLE", *opts.title);
+  }
+  if (opts.body_file.has_value()) {
+    spec.set_env.emplace_back("SHIPKIT_PR_BODY_FILE", opts.body_file->string());
+  }
+  auto res = runner.run(spec);
+  if (res.exit_code != 0) {
+    return err(ExitCode::check_failed,
+               "local gates failed (exit " + std::to_string(res.exit_code) + ")");
+  }
+  return {};
+}
+
+} // namespace
+
+auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream &out,
+                 std::ostream &err_out) -> Result<PrShipReport> {
+  GitClient git(runner, opts.cwd);
+  auto top_res = git.toplevel();
+  if (!top_res.has_value()) {
+    return err(ExitCode::refused, top_res.error().message);
+  }
+  auto const &repo_root = *top_res;
+  auto cfg_res = load_repo_config(repo_root);
+  if (!cfg_res.has_value()) {
+    return std::unexpected(cfg_res.error());
+  }
+  auto const &cfg = *cfg_res;
+
+  // 1. Preflight: a clean wt/* branch, never main, allow_auto_merge=false.
+  auto branch_res = git.current_branch();
+  if (!branch_res.has_value()) {
+    return err(ExitCode::refused, branch_res.error().message);
+  }
+  std::string const &branch = *branch_res;
+  if (!branch.starts_with("wt/") || branch.size() <= 3) {
+    return err(ExitCode::refused, "branch '" + branch + "' is not a wt/* branch");
+  }
+  auto status_res = git.status_porcelain(false);
+  if (!status_res.has_value()) {
+    return err(ExitCode::refused, status_res.error().message);
+  }
+  if (!util::trim(*status_res).empty()) {
+    return err(ExitCode::refused, "uncommitted tracked changes; commit them first");
+  }
+
+  GitHubClient gh(runner, repo_root);
+  auto repo_res = gh.detect_repo();
+  if (!repo_res.has_value()) {
+    return std::unexpected(repo_res.error());
+  }
+  if (repo_res->allow_auto_merge) {
+    return err(ExitCode::refused, "repo allow_auto_merge is on; it would bypass the gates");
+  }
+
+  std::string base_branch = opts.base_branch.value_or(cfg.base_branch);
+  if (base_branch.empty()) {
+    base_branch = repo_res->default_branch.empty() ? "main" : repo_res->default_branch;
+  }
+
+  std::string author_email = opts.author_email.value_or(cfg.author_email);
+  if (author_email.empty()) {
+    auto email_res = gh.detect_noreply_email();
+    if (!email_res.has_value()) {
+      return std::unexpected(email_res.error());
+    }
+    author_email = *email_res;
+  }
+
+  auto initial_head = git.head_sha();
+  if (!initial_head.has_value()) {
+    return err(ExitCode::refused, initial_head.error().message);
+  }
+
+  // 2. Local gates on the exact head.
+  if (!opts.skip_local_gates) {
+    auto gate_res = run_local_gates(runner, repo_root, cfg, opts, repo_res->name_with_owner, branch,
+                                    base_branch, *initial_head);
+    if (!gate_res.has_value()) {
+      return std::unexpected(gate_res.error());
+    }
+  }
+
+  auto head_res = git.head_sha();
+  if (!head_res.has_value()) {
+    return err(ExitCode::refused, head_res.error().message);
+  }
+  std::string const &head = *head_res;
+
+  // 3. Push and find or open the PR.
+  auto push_res = git.push_head("origin", branch);
+  if (!push_res.has_value()) {
+    return std::unexpected(push_res.error());
+  }
+
+  auto open_pr = gh.find_open_pr(repo_res->name_with_owner, branch);
+  if (!open_pr.has_value()) {
+    return std::unexpected(open_pr.error());
+  }
+  int pr_number = 0;
+  if (open_pr->has_value()) {
+    pr_number = **open_pr;
+  } else {
+    if (!opts.title.has_value() || opts.title->empty() || !opts.body_file.has_value()
+        || opts.body_file->empty()) {
+      return err(ExitCode::refused,
+                 "no open PR for " + branch + "; pass --title and --body-file to open one");
+    }
+    if (!std::filesystem::is_regular_file(*opts.body_file)) {
+      return err(ExitCode::refused, "PR body file does not exist: " + opts.body_file->string());
+    }
+    auto created =
+      gh.create_pr(repo_res->name_with_owner, base_branch, branch, *opts.title, *opts.body_file);
+    if (!created.has_value()) {
+      return std::unexpected(created.error());
+    }
+    pr_number = *created;
+  }
+
+  auto pr_view = gh.view_pr(repo_res->name_with_owner, pr_number);
+  if (!pr_view.has_value()) {
+    return std::unexpected(pr_view.error());
+  }
+  if (pr_view->auto_merge_enabled) {
+    return err(ExitCode::refused, "auto-merge is set on #" + std::to_string(pr_number)
+                                    + "; disable it (gh pr merge --disable-auto)");
+  }
+  out << "pr:ship: #" << pr_number << " head "
+      << head.substr(0, std::min<std::size_t>(7, head.size())) << ' ' << pr_view->url << '\n';
+
+  // 4. Required checks resolution + HTTP 403 fallback.
+  std::vector<std::string> declared = opts.required_checks;
+  if (declared.empty()) {
+    if (auto env_req = util::getenv_opt("PR_SHIP_REQUIRED"); env_req.has_value()) {
+      declared = split_declared_checks(*env_req);
+    } else if (auto sk_req = util::getenv_opt("SHIPKIT_REQUIRED_CHECKS"); sk_req.has_value()) {
+      declared = split_declared_checks(*sk_req);
+    } else {
+      declared = cfg.required_checks;
+    }
+  }
+
+  auto req_res = gh.read_required_checks(repo_res->name_with_owner, base_branch, declared);
+  if (!req_res.has_value()) {
+    return std::unexpected(req_res.error());
+  }
+  auto const &req = *req_res;
+  out << "pr:ship: required checks source: " << source_label(req.source) << '\n';
+
+  if (!req.checks.empty()) {
+    auto blockers =
+      gh.find_disabled_workflow_blockers(repo_res->name_with_owner, git, head, req.checks);
+    if (!blockers.has_value()) {
+      return std::unexpected(blockers.error());
+    }
+    if (!blockers->empty()) {
+      return err(ExitCode::refused, "required check cannot start: " + util::join(*blockers, "; ")
+                                      + "; enable it (gh workflow enable <name> -R "
+                                      + repo_res->name_with_owner + ") and re-run pr:ship");
+    }
+  }
+
+  bool const allow_skipped = opts.allow_skipped_checks || cfg.allow_skipped_checks;
+  std::string const wait_timeout = (opts.wait_timeout == "10m" && !cfg.wait_timeout.empty())
+                                     ? cfg.wait_timeout
+                                     : opts.wait_timeout;
+  int const max_waits =
+    (opts.max_waits == 12 && cfg.max_waits != 12) ? cfg.max_waits : opts.max_waits;
+
+  std::string verdict;
+  std::vector<std::string> failed;
+  std::vector<std::string> not_started;
+
+  for (int i = 0; i <= max_waits; ++i) {
+    auto runs_res = gh.fetch_check_runs(repo_res->name_with_owner, head);
+    if (!runs_res.has_value()) {
+      return std::unexpected(runs_res.error());
+    }
+    auto const &runs = *runs_res;
+
+    // GitHub API lists newest runs first; keep the newest entry per check name.
+    std::unordered_map<std::string, CheckRun const *> newest_by_name;
+    std::vector<std::string> ordered_names;
+    for (auto const &cr : runs) {
+      if (newest_by_name.try_emplace(cr.name, &cr).second) {
+        ordered_names.push_back(cr.name);
+      }
+    }
+
+    std::size_t total = 0;
+    std::size_t done_n = 0;
+    failed.clear();
+    not_started.clear();
+
+    if (req.source == RequiredChecks::Source::head_check_runs) {
+      total = ordered_names.size();
+      if (total == 0) {
+        not_started.emplace_back("any check run on head");
+      } else {
+        for (auto const &name : ordered_names) {
+          auto const *cr = newest_by_name[name];
+          if (cr->status != "completed") {
+            continue;
+          }
+          ++done_n;
+          if (!is_check_passing(cr->conclusion, allow_skipped)) {
+            failed.push_back(name);
+          }
+        }
+      }
+    } else {
+      total = req.checks.size();
+      for (auto const &name : req.checks) {
+        auto it = newest_by_name.find(name);
+        if (it == newest_by_name.end()) {
+          not_started.push_back(name);
+          continue;
+        }
+        auto const *cr = it->second;
+        if (cr->status != "completed") {
+          continue;
+        }
+        ++done_n;
+        if (!is_check_passing(cr->conclusion, allow_skipped)) {
+          failed.push_back(name);
+        }
+      }
+    }
+
+    out << "pr:ship: required " << done_n << '/' << total << " complete";
+    if (!failed.empty()) {
+      out << ", failed: " << util::join(failed, "; ");
+    }
+    if (!not_started.empty()) {
+      out << ", no check run yet: " << util::join(not_started, "; ");
+    }
+    out << '\n';
+
+    if (!failed.empty()) {
+      verdict = "RED";
+      break;
+    }
+    if (total > 0 && done_n == total) {
+      verdict = "GREEN";
+      break;
+    }
+    if (i >= max_waits) {
+      break;
+    }
+
+    int rc = gh.listen_pr_events(pr_view->url, wait_timeout);
+    if (rc != 0 && rc != 8) {
+      err_out << "pr:ship: gh event listen exited " << rc
+              << " (event streams unavailable?); falling back to a 60s re-read\n";
+      if (!util::getenv_opt("SHIPKIT_NO_SLEEP").has_value()) {
+        std::this_thread::sleep_for(std::chrono::seconds{60});
+      }
+    }
+
+    auto recheck = gh.view_pr(repo_res->name_with_owner, pr_number);
+    if (!recheck.has_value()) {
+      return std::unexpected(recheck.error());
+    }
+    if (recheck->head_ref_oid != head) {
+      return err(ExitCode::refused, "PR head moved off "
+                                      + head.substr(0, std::min<std::size_t>(7, head.size()))
+                                      + "; re-run pr:ship");
+    }
+  }
+
+  // 5. Bot comment sweep (advisory).
+  out << "pr:ship: bot line comments on #" << pr_number << " (read each; fix real findings):\n";
+  std::vector<BotComment> bots;
+  auto bot_res = gh.fetch_bot_comments(repo_res->name_with_owner, pr_number);
+  if (!bot_res.has_value()) {
+    err_out << "pr:ship: WARNING: bot comment sweep failed; read the PR's comments manually\n";
+  } else {
+    bots = std::move(*bot_res);
+    for (auto const &c : bots) {
+      std::string short_sha = c.commit_id.substr(0, std::min<std::size_t>(7, c.commit_id.size()));
+      out << "  " << c.login << " @" << short_sha << ' ' << c.path << ':' << c.line << ' '
+          << c.html_url << '\n';
+    }
+  }
+
+  std::string ready_cmd = "gh pr merge " + std::to_string(pr_number) + " -R "
+                          + repo_res->name_with_owner + " --merge --match-head-commit " + head
+                          + " --author-email " + author_email;
+
+  PrShipReport report;
+  report.repo = repo_res->name_with_owner;
+  report.branch = branch;
+  report.base_branch = base_branch;
+  report.head_sha = head;
+  report.pr_number = pr_number;
+  report.pr_url = pr_view->url;
+  report.author_email = author_email;
+  report.required_source = std::string(source_label(req.source));
+  report.verdict = verdict.empty() ? "TIMEOUT" : verdict;
+  report.ready_command = ready_cmd;
+  report.bot_comments = std::move(bots);
+  report.failed_checks = failed;
+  report.not_started_checks = not_started;
+
+  if (verdict == "GREEN") {
+    out << "pr:ship: READY #" << pr_number << " at "
+        << head.substr(0, std::min<std::size_t>(7, head.size()))
+        << ". Re-run hk on this exact head, then merge with:\n";
+    out << "  " << ready_cmd << '\n';
+    out
+      << "pr:ship: after the merge: record the post-task-learn review, then run 'mise run pr:land' here (no owner prompt)\n";
+    return report;
+  }
+  if (verdict == "RED") {
+    return err(ExitCode::check_failed, "pr:ship: RED: fix, re-gate, commit, and re-run pr:ship");
+  }
+  if (!not_started.empty()) {
+    err_out << "pr:ship: NOT STARTED (no check run exists on "
+            << head.substr(0, std::min<std::size_t>(7, head.size()))
+            << ", not a failure): " << util::join(not_started, "; ")
+            << "; check that the workflow triggers on this PR and is enabled\n";
+  }
+  return err(ExitCode::timeout, "pr:ship: TIMEOUT after " + std::to_string(max_waits)
+                                  + " waits; re-run pr:ship to resume");
+}
+
+} // namespace shipkit

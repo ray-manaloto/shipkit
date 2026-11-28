@@ -1,0 +1,316 @@
+#include <CLI/CLI.hpp>
+#include <glaze/glaze.hpp>
+#include <iostream>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "shipkit/config.hpp"
+#include "shipkit/herdr_tidy.hpp"
+#include "shipkit/pr_land.hpp"
+#include "shipkit/pr_ship.hpp"
+#include "shipkit/process.hpp"
+#include "shipkit/types.hpp"
+#include "shipkit/worktree.hpp"
+
+namespace shipkit_cli {
+
+struct JsonErrorEnvelope {
+  bool ok = false;
+  int exit_code = 1;
+  std::string error;
+};
+
+template <typename T>
+struct JsonOkEnvelope {
+  bool ok = true;
+  T data;
+};
+
+template <typename T>
+void emit_json_ok(T const &payload) {
+  std::string out;
+  (void)glz::write<glz::opts{.prettify = true}>(JsonOkEnvelope<T>{true, payload}, out);
+  std::cout << out << '\n';
+}
+
+void emit_json_err(shipkit::Error const &e) {
+  std::string out;
+  (void)glz::write<glz::opts{.prettify = true}>(
+    JsonErrorEnvelope{false, static_cast<int>(e.code), e.message}, out);
+  std::cout << out << '\n';
+}
+
+} // namespace shipkit_cli
+
+namespace {
+
+using shipkit_cli::emit_json_err;
+using shipkit_cli::emit_json_ok;
+
+auto split_csv(std::string_view raw) -> std::vector<std::string> {
+  std::vector<std::string> items;
+  std::size_t start = 0;
+  while (start <= raw.size()) {
+    auto pos = raw.find(',', start);
+    auto tok = (pos == std::string_view::npos) ? raw.substr(start) : raw.substr(start, pos - start);
+    if (!tok.empty()) {
+      items.emplace_back(tok);
+    }
+    if (pos == std::string_view::npos) {
+      break;
+    }
+    start = pos + 1;
+  }
+  return items;
+}
+
+} // namespace
+
+auto main(int argc, char **argv) -> int {
+  CLI::App app{"shipkit: shared PR ship/land, worktree, and Herdr tidy workflow"};
+  app.require_subcommand(1);
+  app.fallthrough();
+
+  bool json_out = false;
+  app.add_flag("--json", json_out, "Emit machine-readable JSON output");
+  app.set_version_flag("--version,-V", std::string(shipkit::version()));
+
+  // pr group
+  auto *pr_cmd = app.add_subcommand("pr", "PR shipping and landing commands");
+  pr_cmd->require_subcommand(1);
+
+  shipkit::PrShipOptions ship_opts;
+  std::string ship_title;
+  std::string ship_body_file;
+  std::string ship_author_email;
+  std::string ship_base;
+  std::string ship_required_csv;
+  auto *pr_ship = pr_cmd->add_subcommand(
+    "ship",
+    "Run local gates, push wt/* branch, open/inspect PR, wait on events, sweep bots, report READY");
+  pr_ship->add_option("--title", ship_title, "PR title (used when no open PR exists yet)");
+  pr_ship->add_option("--body-file", ship_body_file,
+                      "PR body file (used when no open PR exists yet)");
+  pr_ship->add_flag("--skip-local-gates", ship_opts.skip_local_gates, "Skip local gates");
+  pr_ship
+    ->add_option("--wait-timeout", ship_opts.wait_timeout, "Timeout for each gh event listen wait")
+    ->default_val("10m");
+  pr_ship->add_option("--max-waits", ship_opts.max_waits, "Maximum event waits before giving up")
+    ->default_val(12);
+  pr_ship->add_option("--required", ship_required_csv, "Comma-separated required check names");
+  pr_ship->add_flag("--allow-skipped", ship_opts.allow_skipped_checks,
+                    "Treat skipped and neutral check conclusions as passing");
+  pr_ship->add_option("--author-email", ship_author_email,
+                      "Override noreply author email for merge hint");
+  pr_ship->add_option("--base", ship_base, "Override base branch");
+
+  shipkit::PrLandOptions land_opts;
+  int land_pr_num = 0;
+  std::string land_base;
+  auto *pr_land = pr_cmd->add_subcommand(
+    "land",
+    "Verify merged PR and learn review, fast-forward base, remove worktree, run herdr tidy");
+  pr_land->add_option("--pr", land_pr_num,
+                      "PR number (default: merged PR for current wt/* branch)");
+  pr_land->add_flag("--skip-learn-check", land_opts.skip_learn_check,
+                    "Land without a recorded post-task-learn review (warns)");
+  pr_land->add_option("--base", land_base, "Override base branch");
+  pr_land->add_flag("--no-herdr-tidy", land_opts.no_herdr_tidy, "Skip Herdr tab cleanup");
+  pr_land->add_flag("--no-audit-warn", land_opts.no_audit_warn,
+                    "Skip stale branch doctor warnings");
+
+  // worktree group
+  auto *wt_cmd = app.add_subcommand("worktree", "Sibling git worktree lifecycle and audit");
+  wt_cmd->require_subcommand(1);
+
+  shipkit::WorktreeNewOptions wt_new_opts;
+  int wt_new_issue = 0;
+  auto *wt_new = wt_cmd->add_subcommand(
+    "new", "Create a sibling git worktree with isolated planning-with-files PLAN_ID");
+  wt_new->add_option("slug", wt_new_opts.slug, "Worktree and plan slug")->required();
+  wt_new->add_option("--base", wt_new_opts.base, "Git ref to branch from")->default_val("HEAD");
+  wt_new->add_option("--issue", wt_new_issue, "GitHub issue number to link with this worktree");
+
+  shipkit::WorktreeRmOptions wt_rm_opts;
+  auto *wt_rm =
+    wt_cmd->add_subcommand("rm", "Remove a sibling git worktree and its wt/<slug> branch");
+  wt_rm->add_option("slug", wt_rm_opts.slug, "Worktree slug to remove")->required();
+  wt_rm->add_flag("--force", wt_rm_opts.force, "Force remove even if dirty or unmerged");
+
+  shipkit::WorktreeAuditOptions wt_audit_opts;
+  std::string wt_audit_repo;
+  std::string wt_audit_base;
+  auto *wt_audit = wt_cmd->add_subcommand(
+    "audit", "Classify every worktree and local branch (read-only unless --prune-merged)");
+  wt_audit->add_option("--repo", wt_audit_repo, "Repository to audit (default: current directory)");
+  wt_audit->add_option("--base", wt_audit_base, "Base ref for merge checks");
+  wt_audit->add_flag("--prune-merged", wt_audit_opts.prune_merged,
+                     "Remove merged, clean, learn-reviewed wt/* worktrees and branches");
+  wt_audit->add_flag("--doctor", wt_audit_opts.doctor, "Warn-only doctor output (always exits 0)");
+  wt_audit
+    ->add_option("--stale-days", wt_audit_opts.stale_days, "Age threshold for doctor warnings")
+    ->default_val(3.0);
+  wt_audit
+    ->add_option("--budget", wt_audit_opts.budget_s, "Wall-clock budget in seconds for --doctor")
+    ->default_val(45.0);
+
+  // herdr group
+  auto *herdr_cmd = app.add_subcommand("herdr", "Herdr workspace helper commands");
+  herdr_cmd->require_subcommand(1);
+
+  shipkit::HerdrTidyOptions tidy_opts;
+  std::string tidy_cwd;
+  std::string tidy_keep_csv;
+  auto *herdr_tidy = herdr_cmd->add_subcommand(
+    "tidy", "Close finished Herdr agent tabs whose worktree is gone (dry run unless --apply)");
+  herdr_tidy->add_flag("--apply", tidy_opts.apply, "Close matching tabs (default: dry run)");
+  herdr_tidy->add_option("--cwd", tidy_cwd, "Scope to tabs in this landed worktree folder");
+  herdr_tidy->add_option("--keep", tidy_keep_csv, "Comma-separated tab names never to close");
+
+  CLI11_PARSE(app, argc, argv);
+
+  shipkit::SystemProcessRunner runner;
+  std::ostringstream sink;
+  std::ostream &out = json_out ? static_cast<std::ostream &>(sink) : std::cout;
+  std::ostream &err_out = json_out ? static_cast<std::ostream &>(sink) : std::cerr;
+
+  if (pr_ship->parsed()) {
+    if (!ship_title.empty()) {
+      ship_opts.title = ship_title;
+    }
+    if (!ship_body_file.empty()) {
+      ship_opts.body_file = ship_body_file;
+    }
+    if (!ship_author_email.empty()) {
+      ship_opts.author_email = ship_author_email;
+    }
+    if (!ship_base.empty()) {
+      ship_opts.base_branch = ship_base;
+    }
+    if (!ship_required_csv.empty()) {
+      ship_opts.required_checks = shipkit::split_declared_checks(ship_required_csv);
+    }
+    auto res = shipkit::run_pr_ship(runner, ship_opts, out, err_out);
+    if (!res.has_value()) {
+      if (json_out) {
+        emit_json_err(res.error());
+      } else if (res.error().code == shipkit::ExitCode::refused) {
+        std::cerr << "pr:ship: REFUSED: " << res.error().message << '\n';
+      } else {
+        std::cerr << res.error().message << '\n';
+      }
+      return static_cast<int>(res.error().code);
+    }
+    if (json_out) {
+      emit_json_ok(*res);
+    }
+    return 0;
+  }
+
+  if (pr_land->parsed()) {
+    if (land_pr_num > 0) {
+      land_opts.pr_number = land_pr_num;
+    }
+    if (!land_base.empty()) {
+      land_opts.base_branch = land_base;
+    }
+    auto res = shipkit::run_pr_land(runner, land_opts, out, err_out);
+    if (!res.has_value()) {
+      if (json_out) {
+        emit_json_err(res.error());
+      } else if (res.error().code == shipkit::ExitCode::refused) {
+        std::cerr << "pr:land: REFUSED: " << res.error().message << '\n';
+      } else {
+        std::cerr << "pr:land: " << res.error().message << '\n';
+      }
+      return static_cast<int>(res.error().code);
+    }
+    if (json_out) {
+      emit_json_ok(*res);
+    }
+    return 0;
+  }
+
+  if (wt_new->parsed()) {
+    if (wt_new_issue > 0) {
+      wt_new_opts.issue = wt_new_issue;
+    }
+    auto res = shipkit::run_worktree_new(runner, wt_new_opts, out, err_out);
+    if (!res.has_value()) {
+      if (json_out) {
+        emit_json_err(res.error());
+      } else {
+        std::cerr << res.error().message << '\n';
+      }
+      return static_cast<int>(res.error().code);
+    }
+    if (json_out) {
+      emit_json_ok(*res);
+    }
+    return 0;
+  }
+
+  if (wt_rm->parsed()) {
+    auto res = shipkit::run_worktree_rm(runner, wt_rm_opts);
+    if (!res.has_value()) {
+      if (json_out) {
+        emit_json_err(res.error());
+      } else {
+        std::cerr << res.error().message << '\n';
+      }
+      return static_cast<int>(res.error().code);
+    }
+    if (json_out) {
+      emit_json_ok(*res);
+    }
+    return 0;
+  }
+
+  if (wt_audit->parsed()) {
+    if (!wt_audit_repo.empty()) {
+      wt_audit_opts.repo = wt_audit_repo;
+    }
+    if (!wt_audit_base.empty()) {
+      wt_audit_opts.base = wt_audit_base;
+    }
+    auto res = shipkit::run_worktree_audit(runner, wt_audit_opts, out, err_out);
+    if (!res.has_value()) {
+      if (json_out) {
+        emit_json_err(res.error());
+      } else {
+        std::cerr << "worktree:audit: " << res.error().message << '\n';
+      }
+      return static_cast<int>(res.error().code);
+    }
+    if (json_out) {
+      emit_json_ok(*res);
+    }
+    return 0;
+  }
+
+  if (herdr_tidy->parsed()) {
+    if (!tidy_cwd.empty()) {
+      tidy_opts.cwd = tidy_cwd;
+    }
+    if (!tidy_keep_csv.empty()) {
+      tidy_opts.keep = split_csv(tidy_keep_csv);
+    }
+    auto res = shipkit::run_herdr_tidy(runner, tidy_opts, out, err_out);
+    if (!res.has_value()) {
+      if (json_out) {
+        emit_json_err(res.error());
+      } else if (res.error().code == shipkit::ExitCode::timeout) {
+        std::cerr << "herdr:tidy: " << res.error().message << '\n';
+      }
+      return static_cast<int>(res.error().code);
+    }
+    if (json_out) {
+      emit_json_ok(*res);
+    }
+    return 0;
+  }
+
+  return 0;
+}

@@ -1,0 +1,2 @@
+linelength=120
+filter=-legal/copyright,-whitespace/indent_namespace,-whitespace/line_length,-build/include_order,-runtime/int,-runtime/references,-whitespace/braces,-whitespace/comments,-whitespace/indent,-build/include_what_you_use,-build/namespaces,-build/c++11,-build/c++17,-readability/alt_tokens

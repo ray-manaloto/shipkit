@@ -1,0 +1,37 @@
+# Build directories
+build/
+out/
+
+# CMake
+CMakeUserPresets.json
+CMakeFiles/
+CMakeCache.txt
+Testing/
+compile_commands.json
+
+# vcpkg
+vcpkg_installed/
+vcpkg-lock.json
+vcpkg_manual_installs.txt
+
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.pyc
+
+# IDE / editors / AI scratch
+.idea/
+.vs/
+.vscode/
+.claude/
+.planning/
+mise.local.toml
+*.swp
+*~
+.lycheecache
+.lycheecache/
+
+# Agent skills synced locally
+.agents/

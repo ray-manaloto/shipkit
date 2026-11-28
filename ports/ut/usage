@@ -1,0 +1,4 @@
+ut is header-only and provides the CMake target ut::ut:
+
+  find_package(ut CONFIG REQUIRED)
+  target_link_libraries(my_tests PRIVATE ut::ut)

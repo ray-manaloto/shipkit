@@ -1,0 +1,27 @@
+# shipkit
+
+Shared PR ship/land, `wt/*` worktree lifecycle, branch audit, and Herdr tab cleanup workflow as a C++26 library (`shipkit::shipkit`), CLI (`shipkit`), and Agent Skill (`skills/shipkit/SKILL.md`).
+
+## Install
+
+```sh
+mise use -g "github:ray-manaloto/shipkit@0.1.0"
+```
+
+## Subcommands
+
+- `shipkit pr ship` — run repo gates, push `wt/*`, open or inspect PR, wait via `gh event listen`, sweep bot comments, and print `READY` with the sanctioned merge command.
+- `shipkit pr land` — verify merged state and `post-task-learn` review, fast-forward base, run repo post-land hooks, preserve `.planning/<PLAN_ID>`, remove worktree and branch, and tidy finished Herdr agent tabs.
+- `shipkit worktree new <slug>` — create `<repo>-<slug>` on `wt/<slug>`, initialize `planning-with-files`, optionally link `--issue`, and pin `mise.local.toml`.
+- `shipkit worktree rm <slug>` — remove sibling `<repo>-<slug>` and delete `wt/<slug>`.
+- `shipkit worktree audit` — classify local branches/worktrees (`--prune-merged`, `--doctor`).
+- `shipkit herdr tidy` — list or close finished Herdr agent tabs whose worktree is gone.
+
+## Build and Test
+
+```sh
+cmake --workflow --preset appleclang-release
+cmake --workflow --preset gcc16-debug
+cmake --workflow --preset clang23-debug
+hk check --all
+```

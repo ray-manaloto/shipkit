@@ -1,0 +1,110 @@
+#pragma once
+
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "shipkit/git.hpp"
+#include "shipkit/process.hpp"
+#include "shipkit/types.hpp"
+
+namespace shipkit {
+
+struct RepoInfo {
+  std::string name_with_owner;
+  std::string default_branch;
+  bool allow_auto_merge = false;
+};
+
+struct RequiredChecks {
+  enum class Source {
+    rulesets,
+    repo_declared,
+    head_check_runs,
+  };
+
+  Source source = Source::rulesets;
+  std::vector<std::string> checks;
+};
+
+struct CheckRun {
+  std::string name;
+  std::string status;
+  std::string conclusion;
+};
+
+struct PrInfo {
+  int number = 0;
+  std::string state;
+  std::string url;
+  std::string head_ref_name;
+  std::string base_ref_name;
+  std::string head_ref_oid;
+  std::string merge_commit_oid;
+  std::string first_commit_at;
+  bool auto_merge_enabled = false;
+};
+
+struct BotComment {
+  std::string login;
+  std::string commit_id;
+  std::string path;
+  int line = 0;
+  std::string html_url;
+};
+
+struct IssueInfo {
+  int number = 0;
+  std::string title;
+  std::string url;
+};
+
+class GitHubClient {
+public:
+  GitHubClient(ProcessRunner &runner, std::filesystem::path cwd);
+
+  [[nodiscard]] auto gh_retry(std::vector<std::string> args) const -> Result<std::string>;
+  [[nodiscard]] auto gh_once(std::vector<std::string> args) const -> Result<std::string>;
+
+  [[nodiscard]] auto detect_repo() const -> Result<RepoInfo>;
+  [[nodiscard]] auto detect_noreply_email() const -> Result<std::string>;
+  [[nodiscard]] auto find_open_pr(std::string_view repo, std::string_view branch) const
+    -> Result<std::optional<int>>;
+  [[nodiscard]] auto find_merged_pr(std::string_view repo, std::string_view branch) const
+    -> Result<std::optional<int>>;
+  [[nodiscard]] auto create_pr(std::string_view repo, std::string_view base,
+                               std::string_view branch, std::string_view title,
+                               std::filesystem::path const &body_file) const -> Result<int>;
+  [[nodiscard]] auto view_pr(std::string_view repo, int pr_number) const -> Result<PrInfo>;
+  [[nodiscard]] auto view_issue(int issue_number) const -> Result<IssueInfo>;
+
+  [[nodiscard]] auto read_required_checks(std::string_view repo, std::string_view base_branch,
+                                          std::vector<std::string> const &declared_checks) const
+    -> Result<RequiredChecks>;
+
+  [[nodiscard]] auto find_disabled_workflow_blockers(std::string_view repo, GitClient const &git,
+                                                     std::string_view head_sha,
+                                                     std::vector<std::string> const &required) const
+    -> Result<std::vector<std::string>>;
+
+  [[nodiscard]] auto fetch_check_runs(std::string_view repo, std::string_view head_sha) const
+    -> Result<std::vector<CheckRun>>;
+
+  [[nodiscard]] auto listen_pr_events(std::string_view pr_url, std::string_view timeout) const
+    -> int;
+
+  [[nodiscard]] auto fetch_bot_comments(std::string_view repo, int pr_number) const
+    -> Result<std::vector<BotComment>>;
+
+private:
+  ProcessRunner &runner_;
+  std::filesystem::path cwd_;
+};
+
+[[nodiscard]] auto extract_workflow_job_names(std::string_view yaml_text)
+  -> std::vector<std::string>;
+[[nodiscard]] auto source_label(RequiredChecks::Source src) noexcept -> std::string_view;
+
+} // namespace shipkit

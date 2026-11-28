@@ -1,0 +1,145 @@
+// hk-config v1.2.0 — pinned to immutable commit SHA.
+amends
+  "https://raw.githubusercontent.com/ray-manaloto/hk-config/be984a17e01d35b1984f07238c1b299a03032e4a/presets.pkl"
+
+import
+  "https://raw.githubusercontent.com/ray-manaloto/hk-config/be984a17e01d35b1984f07238c1b299a03032e4a/helpers.pkl"
+import "package://github.com/jdx/hk/releases/download/v2.14.0/hk@2.14.0#/Builtins.pkl"
+
+recheck_after_fix = true
+
+env { ["GIT_OPTIONAL_LOCKS"] = "0" }
+
+local const buildExcludes = List("build/**", "vcpkg_installed/**", ".mise/**", "mise.lock")
+
+local const cxxGlob =
+  List(
+    "**/*.c",
+    "**/*.h",
+    "**/*.cpp",
+    "**/*.hpp",
+    "**/*.cc",
+    "**/*.hh",
+    "**/*.cxx",
+    "**/*.hxx",
+  )
+
+local const picked =
+  helpers.pick(new Listing {
+    "agnix"
+    "betterleaks"
+    "github-actions"
+    "hk"
+    "hygiene"
+    "mise"
+    "oxfmt"
+    "rumdl"
+    "shell"
+    "tombi"
+    "typos"
+  })
+
+local const betterleaksStep = picked["betterleaks"] as Step
+local const hygieneGroup = picked["hygiene"] as Group
+local const miseGroup = picked["mise"] as Group
+local const oxfmtStep = picked["oxfmt"] as Step
+local const rumdlGroup = picked["rumdl"] as Group
+local const tombiGroup = picked["tombi"] as Group
+local const typosStep = picked["typos"] as Step
+
+local const fastSteps: Mapping<String, Step | Group> = (picked) {
+  ["clang-format"] = (Builtins.clang_format) {
+    glob = cxxGlob
+    exclude = buildExcludes
+  }
+  ["cpp-lint"] = (Builtins.cpp_lint) {
+    glob = cxxGlob
+    exclude = buildExcludes
+    check = new CommandSpec { command = "cpplint --config=.cpplint {{files}}"; effect = "read" }
+  }
+  ["gersemi"] = new Step {
+    glob = List("**/CMakeLists.txt", "**/*.cmake")
+    exclude = buildExcludes + List("ports/**", "triplets/**")
+    batch = true
+    check = new CommandSpec { command = "gersemi --check {{files}}"; effect = "read" }
+    fix = new CommandSpec { command = "gersemi --in-place {{files}}"; effect = "write" }
+  }
+  ["betterleaks"] = (betterleaksStep) {
+    exclude = (betterleaksStep.exclude ?? List()) + buildExcludes
+  }
+  ["hygiene"] = (hygieneGroup) {
+    steps {
+      for (name, step in hygieneGroup.steps) {
+        [name] = (step as Step) {
+          exclude = ((step as Step).exclude ?? List()) + buildExcludes
+        }
+      }
+    }
+  }
+  ["oxfmt"] = (oxfmtStep) {
+    exclude = (oxfmtStep.exclude ?? List()) + List("**/*.yml", "**/*.yaml") + buildExcludes
+  }
+  ["rumdl"] = (rumdlGroup) {
+    steps {
+      ["rumdl"] = (rumdlGroup.steps["rumdl"] as Step) {
+        exclude = buildExcludes
+      }
+      ["rumdl-format"] = (rumdlGroup.steps["rumdl-format"] as Step) {
+        exclude = buildExcludes
+      }
+    }
+  }
+  ["mise"] = (miseGroup) {
+    steps {
+      ["mise-fmt"] = miseGroup.steps["mise-fmt"]
+      ["mise-tasks"] = (miseGroup.steps["mise-tasks"]) {
+        glob = List("mise.toml", "mise.*.toml")
+      }
+    }
+  }
+  ["tombi"] = (tombiGroup) {
+    steps {
+      ["tombi"] = (tombiGroup.steps["tombi"] as Step) {
+        exclude = buildExcludes
+      }
+      ["tombi-format"] = (tombiGroup.steps["tombi-format"] as Step) {
+        exclude =
+          ((tombiGroup.steps["tombi-format"] as Step).exclude ?? List())
+            + List("mise.toml", "mise.*.toml", ".typos.toml")
+            + buildExcludes
+      }
+    }
+  }
+  ["typos"] = (typosStep) {
+    exclude = (typosStep.exclude ?? List()) + buildExcludes + List("ports/**")
+  }
+  ["private-paths"] = new Step {
+    types = List("text")
+    exclude = buildExcludes
+    check = "rc=0; rg -n '/(Users|home)/[A-Za-z0-9._-]+/' {{files}} || rc=$?; test $rc -eq 1"
+  }
+}
+
+steps = fastSteps
+
+hooks {
+  ["pre-commit"] {
+    fix = true
+    stash = "git"
+    steps = fastSteps
+  }
+  ["commit-msg"] {
+    steps {
+      ["typos-msg"] = new Step {
+        check = "typos {{ commit_msg_file }}"
+      }
+    }
+  }
+  ["check"] {
+    steps = fastSteps
+  }
+  ["fix"] {
+    fix = true
+    steps = fastSteps
+  }
+}

@@ -1,0 +1,346 @@
+{
+  "version": 10,
+  "$comment": "shipkit presets: compiler x build type/sanitizer. Run e.g. cmake --workflow --preset gcc16-debug",
+  "configurePresets": [
+    {
+      "name": "sk-base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "toolchainFile": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+      "cacheVariables": {
+        "VCPKG_CHAINLOAD_TOOLCHAIN_FILE": "${sourceDir}/cmake/toolchains/shipkit.cmake",
+        "CMAKE_PROJECT_INCLUDE": "${sourceDir}/cmake/shipkit-check.cmake",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": true,
+        "shipkit_DEVELOPER_MODE": true,
+        "BUILD_TESTING": true
+      }
+    },
+    {
+      "name": "sk-macos",
+      "hidden": true,
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      }
+    },
+    {
+      "name": "sk-linux",
+      "hidden": true,
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "sk-debug",
+      "hidden": true,
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "SHIPKIT_SANITIZER": "none",
+        "SHIPKIT_HARDENING": "debug"
+      }
+    },
+    {
+      "name": "sk-release",
+      "hidden": true,
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "SHIPKIT_SANITIZER": "none",
+        "SHIPKIT_HARDENING": "none"
+      }
+    },
+    {
+      "name": "sk-asan",
+      "hidden": true,
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "SHIPKIT_SANITIZER": "asan",
+        "SHIPKIT_HARDENING": "debug"
+      }
+    },
+    {
+      "name": "gcc16-debug",
+      "displayName": "macOS GCC 16 debug",
+      "inherits": ["sk-macos", "sk-debug", "sk-base"],
+      "cacheVariables": {
+        "SHIPKIT_COMPILER": "gcc16",
+        "VCPKG_TARGET_TRIPLET": "arm64-osx-gcc16"
+      }
+    },
+    {
+      "name": "gcc16-release",
+      "displayName": "macOS GCC 16 release",
+      "inherits": ["sk-macos", "sk-release", "sk-base"],
+      "cacheVariables": {
+        "SHIPKIT_COMPILER": "gcc16",
+        "VCPKG_TARGET_TRIPLET": "arm64-osx-gcc16"
+      }
+    },
+    {
+      "name": "gcc16-asan",
+      "displayName": "macOS GCC 16 asan",
+      "inherits": ["sk-macos", "sk-asan", "sk-base"],
+      "cacheVariables": {
+        "SHIPKIT_COMPILER": "gcc16",
+        "VCPKG_TARGET_TRIPLET": "arm64-osx-gcc16-asan"
+      }
+    },
+    {
+      "name": "clang23-debug",
+      "displayName": "macOS Clang 23 debug",
+      "inherits": ["sk-macos", "sk-debug", "sk-base"],
+      "cacheVariables": {
+        "SHIPKIT_COMPILER": "clang23",
+        "VCPKG_TARGET_TRIPLET": "arm64-osx-clang23"
+      }
+    },
+    {
+      "name": "clang23-release",
+      "displayName": "macOS Clang 23 release",
+      "inherits": ["sk-macos", "sk-release", "sk-base"],
+      "cacheVariables": {
+        "SHIPKIT_COMPILER": "clang23",
+        "VCPKG_TARGET_TRIPLET": "arm64-osx-clang23"
+      }
+    },
+    {
+      "name": "clang23-asan",
+      "displayName": "macOS Clang 23 asan",
+      "inherits": ["sk-macos", "sk-asan", "sk-base"],
+      "cacheVariables": {
+        "SHIPKIT_COMPILER": "clang23",
+        "VCPKG_TARGET_TRIPLET": "arm64-osx-clang23-asan"
+      }
+    },
+    {
+      "name": "appleclang-debug",
+      "displayName": "macOS AppleClang debug",
+      "inherits": ["sk-macos", "sk-debug", "sk-base"],
+      "cacheVariables": {
+        "SHIPKIT_COMPILER": "appleclang",
+        "VCPKG_TARGET_TRIPLET": "arm64-osx-appleclang"
+      }
+    },
+    {
+      "name": "appleclang-release",
+      "displayName": "macOS AppleClang release",
+      "inherits": ["sk-macos", "sk-release", "sk-base"],
+      "cacheVariables": {
+        "SHIPKIT_COMPILER": "appleclang",
+        "VCPKG_TARGET_TRIPLET": "arm64-osx-appleclang"
+      }
+    },
+    {
+      "name": "linux-x64-gcc14-release",
+      "displayName": "Linux x64 GCC 14 release (static stdlib)",
+      "inherits": ["sk-linux", "sk-release", "sk-base"],
+      "cacheVariables": {
+        "SHIPKIT_COMPILER": "gcc14",
+        "SHIPKIT_STATIC_STDLIB": true,
+        "VCPKG_TARGET_TRIPLET": "x64-linux-gcc14"
+      }
+    },
+    {
+      "name": "linux-arm64-gcc14-release",
+      "displayName": "Linux arm64 GCC 14 release (static stdlib)",
+      "inherits": ["sk-linux", "sk-release", "sk-base"],
+      "cacheVariables": {
+        "SHIPKIT_COMPILER": "gcc14",
+        "SHIPKIT_STATIC_STDLIB": true,
+        "VCPKG_TARGET_TRIPLET": "arm64-linux-gcc14"
+      }
+    },
+    {
+      "name": "linux-x64-gcc16-debug",
+      "displayName": "Linux x64 GCC 16 debug",
+      "inherits": ["sk-linux", "sk-debug", "sk-base"],
+      "cacheVariables": {
+        "SHIPKIT_COMPILER": "gcc16",
+        "VCPKG_TARGET_TRIPLET": "x64-linux-gcc16"
+      }
+    },
+    {
+      "name": "linux-arm64-gcc16-debug",
+      "displayName": "Linux arm64 GCC 16 debug",
+      "inherits": ["sk-linux", "sk-debug", "sk-base"],
+      "cacheVariables": {
+        "SHIPKIT_COMPILER": "gcc16",
+        "VCPKG_TARGET_TRIPLET": "arm64-linux-gcc16"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "gcc16-debug", "configurePreset": "gcc16-debug" },
+    { "name": "gcc16-release", "configurePreset": "gcc16-release" },
+    { "name": "gcc16-asan", "configurePreset": "gcc16-asan" },
+    { "name": "clang23-debug", "configurePreset": "clang23-debug" },
+    { "name": "clang23-release", "configurePreset": "clang23-release" },
+    { "name": "clang23-asan", "configurePreset": "clang23-asan" },
+    { "name": "appleclang-debug", "configurePreset": "appleclang-debug" },
+    { "name": "appleclang-release", "configurePreset": "appleclang-release" },
+    { "name": "linux-x64-gcc14-release", "configurePreset": "linux-x64-gcc14-release" },
+    { "name": "linux-arm64-gcc14-release", "configurePreset": "linux-arm64-gcc14-release" },
+    { "name": "linux-x64-gcc16-debug", "configurePreset": "linux-x64-gcc16-debug" },
+    { "name": "linux-arm64-gcc16-debug", "configurePreset": "linux-arm64-gcc16-debug" }
+  ],
+  "testPresets": [
+    {
+      "name": "gcc16-debug",
+      "configurePreset": "gcc16-debug",
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" }
+    },
+    {
+      "name": "gcc16-release",
+      "configurePreset": "gcc16-release",
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" }
+    },
+    {
+      "name": "gcc16-asan",
+      "configurePreset": "gcc16-asan",
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" },
+      "environment": {
+        "ASAN_OPTIONS": "detect_leaks=0:abort_on_error=1",
+        "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"
+      }
+    },
+    {
+      "name": "clang23-debug",
+      "configurePreset": "clang23-debug",
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" }
+    },
+    {
+      "name": "clang23-release",
+      "configurePreset": "clang23-release",
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" }
+    },
+    {
+      "name": "clang23-asan",
+      "configurePreset": "clang23-asan",
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" },
+      "environment": {
+        "ASAN_OPTIONS": "detect_leaks=1:abort_on_error=1",
+        "LSAN_OPTIONS": "suppressions=${sourceDir}/cmake/lsan.supp",
+        "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"
+      }
+    },
+    {
+      "name": "appleclang-debug",
+      "configurePreset": "appleclang-debug",
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" }
+    },
+    {
+      "name": "appleclang-release",
+      "configurePreset": "appleclang-release",
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" }
+    },
+    {
+      "name": "linux-x64-gcc14-release",
+      "configurePreset": "linux-x64-gcc14-release",
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" }
+    },
+    {
+      "name": "linux-arm64-gcc14-release",
+      "configurePreset": "linux-arm64-gcc14-release",
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" }
+    },
+    {
+      "name": "linux-x64-gcc16-debug",
+      "configurePreset": "linux-x64-gcc16-debug",
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" }
+    },
+    {
+      "name": "linux-arm64-gcc16-debug",
+      "configurePreset": "linux-arm64-gcc16-debug",
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" }
+    }
+  ],
+  "workflowPresets": [
+    {
+      "name": "gcc16-debug",
+      "steps": [
+        { "type": "configure", "name": "gcc16-debug" },
+        { "type": "build", "name": "gcc16-debug" },
+        { "type": "test", "name": "gcc16-debug" }
+      ]
+    },
+    {
+      "name": "gcc16-asan",
+      "steps": [
+        { "type": "configure", "name": "gcc16-asan" },
+        { "type": "build", "name": "gcc16-asan" },
+        { "type": "test", "name": "gcc16-asan" }
+      ]
+    },
+    {
+      "name": "clang23-debug",
+      "steps": [
+        { "type": "configure", "name": "clang23-debug" },
+        { "type": "build", "name": "clang23-debug" },
+        { "type": "test", "name": "clang23-debug" }
+      ]
+    },
+    {
+      "name": "clang23-asan",
+      "steps": [
+        { "type": "configure", "name": "clang23-asan" },
+        { "type": "build", "name": "clang23-asan" },
+        { "type": "test", "name": "clang23-asan" }
+      ]
+    },
+    {
+      "name": "appleclang-release",
+      "steps": [
+        { "type": "configure", "name": "appleclang-release" },
+        { "type": "build", "name": "appleclang-release" },
+        { "type": "test", "name": "appleclang-release" }
+      ]
+    },
+    {
+      "name": "linux-x64-gcc14-release",
+      "steps": [
+        { "type": "configure", "name": "linux-x64-gcc14-release" },
+        { "type": "build", "name": "linux-x64-gcc14-release" },
+        { "type": "test", "name": "linux-x64-gcc14-release" }
+      ]
+    },
+    {
+      "name": "linux-arm64-gcc14-release",
+      "steps": [
+        { "type": "configure", "name": "linux-arm64-gcc14-release" },
+        { "type": "build", "name": "linux-arm64-gcc14-release" },
+        { "type": "test", "name": "linux-arm64-gcc14-release" }
+      ]
+    },
+    {
+      "name": "linux-x64-gcc16-debug",
+      "steps": [
+        { "type": "configure", "name": "linux-x64-gcc16-debug" },
+        { "type": "build", "name": "linux-x64-gcc16-debug" },
+        { "type": "test", "name": "linux-x64-gcc16-debug" }
+      ]
+    },
+    {
+      "name": "linux-arm64-gcc16-debug",
+      "steps": [
+        { "type": "configure", "name": "linux-arm64-gcc16-debug" },
+        { "type": "build", "name": "linux-arm64-gcc16-debug" },
+        { "type": "test", "name": "linux-arm64-gcc16-debug" }
+      ]
+    }
+  ]
+}

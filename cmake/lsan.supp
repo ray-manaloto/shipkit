@@ -1,0 +1,6 @@
+# LeakSanitizer suppressions for the clang runtimes (macOS).
+leak:libobjc
+leak:libdyld
+leak:_dyld_shared_cache_iterate_text
+leak:snprintf
+leak:_vfprintf

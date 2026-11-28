@@ -1,0 +1,61 @@
+#:schema https://mise.jdx.dev/schema/mise.json
+# ref: https://mise.jdx.dev/configuration.html
+
+min_version = "2026.11.14"
+
+[tools]
+betterleaks = "1.10.1"
+clang-format = "23.1.5"
+cmake = "4.5.1"
+ghalint = "1.6.0"
+"github:agent-sh/agnix" = "0.62.0"
+"github:microsoft/vcpkg-tool" = { version = "2026-10-29", additional_asset_patterns = [
+  "vcpkg-standalone-bundle.tar.gz",
+], rename_exe = "vcpkg", platforms = { macos-arm64 = { asset_pattern = "vcpkg-macos" }, linux-x64 = { asset_pattern = "vcpkg-glibc" }, linux-arm64 = { asset_pattern = "vcpkg-glibc-arm64" } } }
+hk = "2.14.0"
+jactionlint = "2.7.0"
+ninja = "1.13.2"
+oxfmt = "0.80.0"
+pinact = "5.0.2"
+"pipx:cpplint" = "2.0.2"
+pkl = "0.33.1"
+"pypi:gersemi" = { version = "0.29.2", python = "3.14.10" }
+python = "3.15.2"
+ripgrep = "16.0.0"
+rumdl = "0.3.8"
+shellcheck = "0.11.0"
+shfmt = "3.14.1"
+tombi = "1.11.3"
+typos = "1.52.2"
+uv = "0.13.10"
+zizmor = "1.33.1"
+
+[env]
+VCPKG_DISABLE_METRICS = "1"
+VCPKG_ROOT = { value = "{% if tools['github:microsoft/vcpkg-tool'] is defined %}{{ tools['github:microsoft/vcpkg-tool'].path }}{% endif %}", tools = true }
+
+[settings]
+lockfile = true
+lockfile_mode = "merge"
+lockfile_platforms = ["linux-arm64", "linux-x64", "macos-arm64"]
+minimum_release_age = "24h"
+
+[tasks.check]
+description = "Run all hk lint/hygiene checks"
+run = "hk check --all"
+
+[tasks.fix]
+description = "Apply hk formatters and fixers"
+run = "hk fix --all"
+
+[tasks."test:gcc16"]
+description = "Configure, build, and test with GCC 16 (macOS)"
+run = "cmake --workflow --preset gcc16-debug"
+
+[tasks."test:clang23"]
+description = "Configure, build, and test with Clang 23 (macOS)"
+run = "cmake --workflow --preset clang23-debug"
+
+[tasks."test:appleclang"]
+description = "Configure, build, and test with AppleClang (macOS)"
+run = "cmake --workflow --preset appleclang-release"

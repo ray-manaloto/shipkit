@@ -1,0 +1,57 @@
+#:tombi schema.strict = false
+
+[files]
+extend-exclude = [
+  "ports/**",
+  "build/**",
+  "vcpkg_installed/**",
+  ".mise/**",
+]
+
+[default]
+extend-ignore-re = ["`[0-9a-f]{7,40}`"]
+
+[default.extend-words]
+"shipkit" = "shipkit"
+"worktree" = "worktree"
+"worktrees" = "worktrees"
+"herdr" = "herdr"
+"mise" = "mise"
+"hk" = "hk"
+"vcpkg" = "vcpkg"
+"glaze" = "glaze"
+"ut" = "ut"
+"cpp26" = "cpp26"
+"c++26" = "c++26"
+"clang-format" = "clang-format"
+"cpplint" = "cpplint"
+"gersemi" = "gersemi"
+"betterleaks" = "betterleaks"
+"tombi" = "tombi"
+"rumdl" = "rumdl"
+"typos" = "typos"
+"jactionlint" = "jactionlint"
+"zizmor" = "zizmor"
+"agnix" = "agnix"
+"asan" = "asan"
+"ubsan" = "ubsan"
+"tsan" = "tsan"
+"pwf" = "pwf"
+"jsonl" = "jsonl"
+"noreply" = "noreply"
+"rulesets" = "rulesets"
+"stdout" = "stdout"
+"stderr" = "stderr"
+"porcelain" = "porcelain"
+"sortakool" = "sortakool"
+"ray-manaloto" = "ray-manaloto"
+"unpushed" = "unpushed"
+"unmerged" = "unmerged"
+"uncommitted" = "uncommitted"
+"untracked" = "untracked"
+"subcommand" = "subcommand"
+"subcommands" = "subcommands"
+"worktree-stale" = "worktree-stale"
+"precommit" = "precommit"
+"prepush" = "prepush"
+"commitmsg" = "commitmsg"
