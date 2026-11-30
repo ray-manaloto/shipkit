@@ -824,6 +824,7 @@ jobs:
   };
 
   "gh pr create stdout url supplies the PR number without re-listing"_test = [] {
+    ScopedEnv pin_host("GH_HOST", "github.com");
     MockRunner runner;
     runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
       auto joined = shipkit::util::join(spec.argv, " ");

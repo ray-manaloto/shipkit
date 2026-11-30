@@ -121,7 +121,7 @@ auto main(int argc, char **argv) -> int {
                         ->add_option("--head-wait", ship_head_wait,
                                      "Seconds to wait for the PR head to catch up after the push")
                         ->default_val(60)
-                        ->check(CLI::Range(1, 3600));
+                        ->check(CLI::Range(1, 600));
   pr_ship->add_option("--required", ship_required_csv, "Comma-separated required check names");
   pr_ship->add_flag("--allow-skipped", ship_opts.allow_skipped_checks,
                     "Treat skipped and neutral check conclusions as passing");

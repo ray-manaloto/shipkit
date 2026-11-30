@@ -475,9 +475,7 @@ auto SystemProcessRunner::run(ProcessSpec const &spec) -> ProcessResult {
     reap_nohang();
 
     if (cancel_requested) {
-      if (!reaped) {
-        terminate_child();
-      }
+      terminate_child();
       break;
     }
 
