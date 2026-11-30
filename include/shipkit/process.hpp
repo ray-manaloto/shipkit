@@ -21,6 +21,7 @@ struct ProcessSpec {
   std::vector<std::string> unset_env;
   std::vector<std::pair<std::string, std::string>> set_env;
   std::optional<std::chrono::milliseconds> timeout;
+  // With merge_stderr_to_stdout the child stderr arrives on stdout, so on_stderr_line never fires.
   bool merge_stderr_to_stdout = false;
   bool stream_output = false;
   // Called once per complete stderr line (a trailing partial line is flushed at EOF).

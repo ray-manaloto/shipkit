@@ -438,8 +438,10 @@ auto SystemProcessRunner::run(ProcessSpec const &spec) -> ProcessResult {
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
+    // A worker in the group may ignore SIGTERM after the leader exited: always
+    // finish the group off (ESRCH when it is already empty).
+    (void)::kill(-pid, SIGKILL);
     if (!reaped) {
-      (void)::kill(-pid, SIGKILL);
       while (true) {
         pid_t w = ::waitpid(pid, &wait_status, 0);
         if (w == pid) {
@@ -568,7 +570,11 @@ auto SystemProcessRunner::run(ProcessSpec const &spec) -> ProcessResult {
   }
 
   unregister_child(pid);
-  res.cancelled = cancel_requested;
+  close_if_open(in_pipe[1]);
+  close_if_open(out_pipe[0]);
+  close_if_open(err_pipe[0]);
+  // A timeout wins over a callback cancellation raised while tearing down.
+  res.cancelled = cancel_requested && !res.timed_out;
 
   if (spec.stream_output) {
     std::cout.flush();
@@ -593,6 +599,9 @@ void install_signal_forwarding() {
   struct sigaction sa{};
   sa.sa_handler = forward_signal_handler;
   sigemptyset(&sa.sa_mask);
+  for (int sig : {SIGINT, SIGTERM, SIGHUP}) {
+    sigaddset(&sa.sa_mask, sig);
+  }
   sa.sa_flags = 0;
   for (int sig : {SIGINT, SIGTERM, SIGHUP}) {
     (void)::sigaction(sig, &sa, nullptr);

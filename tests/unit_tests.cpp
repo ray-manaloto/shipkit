@@ -745,6 +745,9 @@ jobs:
     auto pidfile = tmp.path / "sleeper.pid";
     pid_t pid = ::fork();
     expect(pid >= 0);
+    if (pid < 0) {
+      return;
+    }
     if (pid == 0) {
       shipkit::install_signal_forwarding();
       shipkit::SystemProcessRunner runner;
@@ -868,6 +871,9 @@ jobs:
     shipkit::GitHubClient gh(runner, std::filesystem::temp_directory_path());
     auto bots = gh.fetch_bot_comments("ray-manaloto/demo", 7);
     expect(bots.has_value()) << (bots.has_value() ? "" : bots.error().message);
+    if (!bots.has_value()) {
+      return;
+    }
     expect(bots->size() == std::size_t{2});
     if (bots->size() == 2) {
       expect((*bots)[0].login == "coderabbitai[bot]" && !(*bots)[0].issue_comment);
@@ -987,7 +993,7 @@ jobs:
       auto start = std::chrono::steady_clock::now();
       auto res = run_case(sc, std::chrono::seconds{1});
       expect(!res.has_value() && res.error().code == shipkit::ExitCode::refused);
-      expect(!res.has_value() || res.error().message.find("head is aaaaaaa") != std::string::npos);
+      expect(!res.has_value() && res.error().message.find("head is aaaaaaa") != std::string::npos);
       expect(std::chrono::steady_clock::now() - start < std::chrono::seconds{10});
     }
     {
@@ -1164,7 +1170,8 @@ jobs:
       std::ostringstream err_out;
       auto res = ship(runner, out, err_out);
       expect(!res.has_value() && res.error().code == shipkit::ExitCode::refused);
-      expect(!res.has_value() || res.error().message.find("moved") != std::string::npos);
+      expect(!res.has_value() && res.error().message.find("moved") != std::string::npos);
+      expect(st.ls_remote_calls == 1);
       expect(st.listens == 0);
     }
     {

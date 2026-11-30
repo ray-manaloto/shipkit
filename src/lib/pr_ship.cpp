@@ -258,6 +258,11 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
       return std::unexpected(converged.error());
     }
     *pr_view = std::move(*converged);
+    if (pr_view->base_ref_name != base_branch) {
+      return err(ExitCode::refused, "#" + std::to_string(pr_number) + " was retargeted to "
+                                      + pr_view->base_ref_name + " while waiting, expected "
+                                      + base_branch);
+    }
   }
   if (pr_view->auto_merge_enabled) {
     return err(ExitCode::refused, "auto-merge is set on #" + std::to_string(pr_number)
