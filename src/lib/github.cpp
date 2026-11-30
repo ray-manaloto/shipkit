@@ -109,6 +109,76 @@ struct GhPrCommentJson {
 
 namespace {
 
+auto pr_number_from_create_output(std::string_view out, std::string_view repo)
+  -> std::optional<int> {
+  constexpr std::string_view kMarker = "/pull/";
+  auto const slash_repo = "/" + std::string(repo);
+  for (auto const &raw : util::split_lines(out)) {
+    std::string_view line = util::trim(raw);
+    auto pos = line.rfind(kMarker);
+    if (pos == std::string_view::npos || line.substr(0, 4) != "http") {
+      continue;
+    }
+    auto prefix = line.substr(0, pos);
+    if (!prefix.ends_with(slash_repo)) {
+      continue;
+    }
+    auto digits = line.substr(pos + kMarker.size());
+    int value = 0;
+    auto [ptr, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), value);
+    if (ec == std::errc{} && ptr == digits.data() + digits.size() && value > 0) {
+      return value;
+    }
+  }
+  return std::nullopt;
+}
+
+auto pr_view_args(std::string_view repo, int pr_number) -> std::vector<std::string> {
+  return {"pr",
+          "view",
+          std::to_string(pr_number),
+          "-R",
+          std::string(repo),
+          "--json",
+          "state,url,headRefName,baseRefName,headRefOid,mergeCommit,commits,autoMergeRequest"};
+}
+
+auto parse_pr_view_json(std::string const &json, std::string_view repo, int pr_number)
+  -> Result<PrInfo> {
+  detail::GhPrViewJson parsed;
+  constexpr glz::opts kOpts{.error_on_unknown_keys = false};
+  if (glz::read<kOpts>(parsed, json)) {
+    return err(ExitCode::api_unavailable, "invalid JSON from gh pr view");
+  }
+  PrInfo info;
+  info.number = pr_number;
+  info.state = std::move(parsed.state);
+  info.url = parsed.url.value_or("https://github.com/" + std::string(repo) + "/pull/"
+                                 + std::to_string(pr_number));
+  info.head_ref_name = std::move(parsed.headRefName);
+  info.base_ref_name = std::move(parsed.baseRefName);
+  info.head_ref_oid = std::move(parsed.headRefOid);
+  if (parsed.mergeCommit.has_value() && parsed.mergeCommit->oid.has_value()) {
+    info.merge_commit_oid = *parsed.mergeCommit->oid;
+  }
+  std::optional<std::int64_t> min_ns;
+  for (auto const &c : parsed.commits) {
+    if (!c.committedDate.has_value()) {
+      continue;
+    }
+    auto ns = parse_iso8601_utc_ns(*c.committedDate);
+    if (ns.has_value() && (!min_ns.has_value() || *ns < *min_ns)) {
+      min_ns = *ns;
+      info.first_commit_at = *c.committedDate;
+    }
+  }
+  if (parsed.autoMergeRequest.has_value() && !parsed.autoMergeRequest->str.empty()
+      && parsed.autoMergeRequest->str != "null") {
+    info.auto_merge_enabled = true;
+  }
+  return info;
+}
+
 auto retry_sleep_seconds() -> int {
   if (auto no_sleep = util::getenv_opt("SHIPKIT_NO_SLEEP");
       no_sleep.has_value() && *no_sleep == "1") {
@@ -418,6 +488,10 @@ auto GitHubClient::create_pr(std::string_view repo, std::string_view base, std::
   if (!created.has_value()) {
     return std::unexpected(created.error());
   }
+  // gh prints the new PR URL on stdout; trust it over find_open_pr, which lags on new PRs.
+  if (auto num = pr_number_from_create_output(*created, repo); num.has_value()) {
+    return *num;
+  }
   auto pr = find_open_pr(repo, branch);
   if (!pr.has_value()) {
     return std::unexpected(pr.error());
@@ -429,44 +503,142 @@ auto GitHubClient::create_pr(std::string_view repo, std::string_view base, std::
 }
 
 auto GitHubClient::view_pr(std::string_view repo, int pr_number) const -> Result<PrInfo> {
-  auto out =
-    gh_retry({"pr", "view", std::to_string(pr_number), "-R", std::string(repo), "--json",
-              "state,url,headRefName,baseRefName,headRefOid,mergeCommit,commits,autoMergeRequest"});
+  auto out = gh_retry(pr_view_args(repo, pr_number));
   if (!out.has_value()) {
     return std::unexpected(out.error());
   }
-  detail::GhPrViewJson parsed;
-  constexpr glz::opts kOpts{.error_on_unknown_keys = false};
-  if (glz::read<kOpts>(parsed, *out)) {
-    return err(ExitCode::api_unavailable, "invalid JSON from gh pr view");
+  return parse_pr_view_json(*out, repo, pr_number);
+}
+
+auto GitHubClient::view_pr_once(std::string_view repo, int pr_number) const -> Result<PrInfo> {
+  auto out = gh_once(pr_view_args(repo, pr_number));
+  if (!out.has_value()) {
+    return std::unexpected(out.error());
   }
-  PrInfo info;
-  info.number = pr_number;
-  info.state = std::move(parsed.state);
-  info.url = parsed.url.value_or("https://github.com/" + std::string(repo) + "/pull/"
-                                 + std::to_string(pr_number));
-  info.head_ref_name = std::move(parsed.headRefName);
-  info.base_ref_name = std::move(parsed.baseRefName);
-  info.head_ref_oid = std::move(parsed.headRefOid);
-  if (parsed.mergeCommit.has_value() && parsed.mergeCommit->oid.has_value()) {
-    info.merge_commit_oid = *parsed.mergeCommit->oid;
-  }
-  std::optional<std::int64_t> min_ns;
-  for (auto const &c : parsed.commits) {
-    if (!c.committedDate.has_value()) {
-      continue;
+  return parse_pr_view_json(*out, repo, pr_number);
+}
+
+auto GitHubClient::wait_for_pr_head(std::string_view repo, int pr_number, std::string_view pr_url,
+                                    std::string_view expected_head, std::string_view stale_head,
+                                    std::chrono::seconds budget, std::ostream &log) const
+  -> Result<PrInfo> {
+  using clock = std::chrono::steady_clock;
+  constexpr int kMaxListenSlices = 64;
+  constexpr int kMaxNoSleepReads = 8;
+  constexpr std::chrono::seconds kMaxSlice{15};
+  constexpr std::chrono::seconds kMaxBackoff{8};
+
+  auto const deadline = clock::now() + budget;
+  std::string const tag = "#" + std::to_string(pr_number);
+  auto const sha7 = [](std::string_view sha) {
+    return std::string(sha.substr(0, std::min<std::size_t>(7, sha.size())));
+  };
+  bool const no_sleep = [] {
+    auto v = util::getenv_opt("SHIPKIT_NO_SLEEP");
+    return v.has_value() && *v == "1";
+  }();
+
+  std::string last_head{stale_head};
+  std::string last_read_error;
+  std::optional<Result<PrInfo>> decided;
+
+  // nullopt keeps waiting; otherwise the wait is over (converged or failed closed).
+  auto judge = [&](Result<PrInfo> read) -> std::optional<Result<PrInfo>> {
+    if (!read.has_value()) {
+      last_read_error = read.error().message;
+      return std::nullopt;
     }
-    auto ns = parse_iso8601_utc_ns(*c.committedDate);
-    if (ns.has_value() && (!min_ns.has_value() || *ns < *min_ns)) {
-      min_ns = *ns;
-      info.first_commit_at = *c.committedDate;
+    last_head = read->head_ref_oid;
+    if (read->state != "OPEN") {
+      return err(ExitCode::refused,
+                 tag + " became " + read->state + " while waiting for head " + sha7(expected_head));
+    }
+    if (read->auto_merge_enabled) {
+      return err(ExitCode::refused, "auto-merge was enabled on " + tag);
+    }
+    if (read->head_ref_oid == expected_head) {
+      return std::move(*read);
+    }
+    if (read->head_ref_oid != stale_head) {
+      return err(ExitCode::refused, tag + " head moved to " + sha7(read->head_ref_oid)
+                                      + " while waiting for " + sha7(expected_head));
+    }
+    return std::nullopt;
+  };
+
+  bool stream_ok = true;
+  for (int slice_no = 0;
+       !decided.has_value() && stream_ok && slice_no < kMaxListenSlices && clock::now() < deadline;
+       ++slice_no) {
+    auto const remaining_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(deadline - clock::now());
+    auto const remaining_s = std::chrono::seconds{(remaining_ms.count() + 999) / 1000};
+    auto const slice = std::clamp(remaining_s, std::chrono::seconds{1}, kMaxSlice);
+
+    ProcessSpec spec;
+    spec.argv = {"gh",
+                 "event",
+                 "listen",
+                 "--resource",
+                 std::string(pr_url),
+                 "--event",
+                 std::string(kPrEventTypes),
+                 "--timeout",
+                 std::to_string(slice.count()) + "s"};
+    spec.cwd = cwd_;
+    spec.timeout = slice + std::chrono::seconds{10};
+    // Events before the stream attaches are never replayed, so read the PR once as soon
+    // as gh reports it is listening, then keep listening if it still lags.
+    spec.on_stderr_line = [&](std::string_view line) {
+      if (decided.has_value()) {
+        return false;
+      }
+      if (line.find("Listening for events") == std::string_view::npos) {
+        return true;
+      }
+      decided = judge(view_pr_once(repo, pr_number));
+      return !decided.has_value();
+    };
+    auto const res = runner_.run(spec);
+    if (decided.has_value()) {
+      break;
+    }
+    if (res.timed_out || (res.exit_code != 0 && res.exit_code != 8)) {
+      log << "pr:ship: gh event listen exited " << res.exit_code
+          << " (event streams unavailable?); falling back to bounded backoff re-reads\n";
+      stream_ok = false;
+      break;
+    }
+    decided = judge(view_pr_once(repo, pr_number));
+  }
+
+  if (!decided.has_value() && !stream_ok) {
+    auto delay = std::chrono::seconds{1};
+    for (int reads = 0;
+         !decided.has_value() && clock::now() < deadline && (!no_sleep || reads < kMaxNoSleepReads);
+         ++reads) {
+      decided = judge(view_pr_once(repo, pr_number));
+      if (decided.has_value() || no_sleep) {
+        continue;
+      }
+      auto const left = deadline - clock::now();
+      if (left <= clock::duration::zero()) {
+        break;
+      }
+      std::this_thread::sleep_for(std::min<clock::duration>(delay, left));
+      delay = std::min(delay * 2, kMaxBackoff);
     }
   }
-  if (parsed.autoMergeRequest.has_value() && !parsed.autoMergeRequest->str.empty()
-      && parsed.autoMergeRequest->str != "null") {
-    info.auto_merge_enabled = true;
+
+  if (decided.has_value()) {
+    return std::move(*decided);
   }
-  return info;
+  std::string msg = tag + " head is " + sha7(last_head) + ", expected " + sha7(expected_head)
+                    + " after waiting " + std::to_string(budget.count()) + "s";
+  if (!last_read_error.empty()) {
+    msg += "; last read error: " + last_read_error;
+  }
+  return err(ExitCode::refused, std::move(msg));
 }
 
 auto GitHubClient::view_issue(int issue_number) const -> Result<IssueInfo> {
@@ -753,7 +925,7 @@ auto GitHubClient::listen_pr_events(std::string_view pr_url, std::string_view ti
     "--resource",
     std::string(pr_url),
     "--event",
-    "com.github.pull_request.check_suite.status.changed.v1,com.github.pull_request.head.changed.v1,com.github.pull_request.state.changed.v1",
+    std::string(kPrEventTypes),
     "--timeout",
     std::string(timeout),
   };
@@ -767,34 +939,39 @@ auto GitHubClient::listen_pr_events(std::string_view pr_url, std::string_view ti
 
 auto GitHubClient::fetch_bot_comments(std::string_view repo, int pr_number) const
   -> Result<std::vector<BotComment>> {
-  auto out = gh_once({"api", "--paginate", "--slurp",
-                      "repos/" + std::string(repo) + "/pulls/" + std::to_string(pr_number)
-                        + "/comments?per_page=100"});
-  if (!out.has_value()) {
-    return std::unexpected(out.error());
-  }
-  constexpr glz::opts kOpts{.error_on_unknown_keys = false};
-  std::vector<std::vector<detail::GhPrCommentJson>> nested;
-  if (glz::read<kOpts>(nested, *out)) {
-    std::vector<detail::GhPrCommentJson> flat;
-    if (glz::read<kOpts>(flat, *out)) {
-      return err(ExitCode::api_unavailable, "invalid JSON from pull comments");
-    }
-    nested.push_back(std::move(flat));
-  }
   std::vector<BotComment> bots;
-  for (auto const &page : nested) {
-    for (auto const &c : page) {
-      if (!c.user.has_value() || c.user->type != "Bot") {
-        continue;
+  // Inline review comments, then conversation (issue) comments such as the
+  // "Advisory OpenAI review" posted by github-actions[bot].
+  for (bool const issue_comments : {false, true}) {
+    auto out = gh_once({"api", "--paginate", "--slurp",
+                        "repos/" + std::string(repo) + (issue_comments ? "/issues/" : "/pulls/")
+                          + std::to_string(pr_number) + "/comments?per_page=100"});
+    if (!out.has_value()) {
+      return std::unexpected(out.error());
+    }
+    constexpr glz::opts kOpts{.error_on_unknown_keys = false};
+    std::vector<std::vector<detail::GhPrCommentJson>> nested;
+    if (glz::read<kOpts>(nested, *out)) {
+      std::vector<detail::GhPrCommentJson> flat;
+      if (glz::read<kOpts>(flat, *out)) {
+        return err(ExitCode::api_unavailable, "invalid JSON from pull comments");
       }
-      BotComment b;
-      b.login = c.user->login;
-      b.commit_id = c.commit_id.value_or("");
-      b.path = c.path.value_or("");
-      b.line = c.line.value_or(c.original_line.value_or(0));
-      b.html_url = c.html_url.value_or("");
-      bots.push_back(std::move(b));
+      nested.push_back(std::move(flat));
+    }
+    for (auto const &page : nested) {
+      for (auto const &c : page) {
+        if (!c.user.has_value() || c.user->type != "Bot") {
+          continue;
+        }
+        BotComment b;
+        b.login = c.user->login;
+        b.commit_id = c.commit_id.value_or("");
+        b.path = c.path.value_or("");
+        b.line = c.line.value_or(c.original_line.value_or(0));
+        b.html_url = c.html_url.value_or("");
+        b.issue_comment = issue_comments;
+        bots.push_back(std::move(b));
+      }
     }
   }
   return bots;

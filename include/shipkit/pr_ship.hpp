@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <filesystem>
 #include <optional>
 #include <ostream>
@@ -22,6 +23,7 @@ struct PrShipOptions {
   bool allow_skipped_checks = false;
   std::optional<std::string> author_email;
   std::optional<std::string> base_branch;
+  std::optional<std::chrono::seconds> head_wait;
   std::filesystem::path cwd;
   bool stream_output = true;
 };

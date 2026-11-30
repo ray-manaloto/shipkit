@@ -80,6 +80,7 @@ auto has_json_flag(int argc, char **argv) -> bool {
 } // namespace
 
 auto main(int argc, char **argv) -> int {
+  shipkit::install_signal_forwarding();
   CLI::App app{"shipkit: shared PR ship/land, worktree, and Herdr tidy workflow"};
   app.require_subcommand(1);
   app.fallthrough();

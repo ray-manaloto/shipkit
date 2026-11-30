@@ -92,6 +92,9 @@ public:
     -> std::optional<std::string>;
   [[nodiscard]] auto show_file_at_commit_checked(std::string_view rev, std::string_view path) const
     -> Result<std::optional<std::string>>;
+  // Value of `git ls-remote <remote> <ref>` for the exact ref, or nullopt when absent.
+  [[nodiscard]] auto ls_remote_ref(std::string_view remote, std::string_view ref) const
+    -> Result<std::optional<std::string>>;
   [[nodiscard]] auto worktree_prune() const -> Result<void>;
   [[nodiscard]] auto log_oneline(std::string_view range) const -> Result<std::string>;
   [[nodiscard]] auto pull_ff_only(std::string_view remote, std::string_view branch) const

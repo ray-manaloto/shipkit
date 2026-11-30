@@ -1,7 +1,9 @@
 #pragma once
 
+#include <chrono>
 #include <filesystem>
 #include <optional>
+#include <ostream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -11,6 +13,13 @@
 #include "shipkit/types.hpp"
 
 namespace shipkit {
+
+// One event triple shared by the CI wait and the post-push head wait so that
+// `gh event subscription create` reuses a single subscription per PR.
+inline constexpr std::string_view kPrEventTypes =
+  "com.github.pull_request.check_suite.status.changed.v1,"
+  "com.github.pull_request.head.changed.v1,"
+  "com.github.pull_request.state.changed.v1";
 
 struct RepoInfo {
   std::string name_with_owner;
@@ -53,6 +62,7 @@ struct BotComment {
   std::string path;
   int line = 0;
   std::string html_url;
+  bool issue_comment = false;
 };
 
 struct IssueInfo {
@@ -78,6 +88,14 @@ public:
                                std::string_view branch, std::string_view title,
                                std::filesystem::path const &body_file) const -> Result<int>;
   [[nodiscard]] auto view_pr(std::string_view repo, int pr_number) const -> Result<PrInfo>;
+  // Single bounded `gh pr view` without gh_retry (safe to call from an event callback).
+  [[nodiscard]] auto view_pr_once(std::string_view repo, int pr_number) const -> Result<PrInfo>;
+  // Wait until the PR head equals `expected_head` after a push. `stale_head` is the head the
+  // PR reported before waiting; any other head, a non-OPEN state or auto-merge fails fast.
+  [[nodiscard]] auto wait_for_pr_head(std::string_view repo, int pr_number, std::string_view pr_url,
+                                      std::string_view expected_head, std::string_view stale_head,
+                                      std::chrono::seconds budget, std::ostream &log) const
+    -> Result<PrInfo>;
   [[nodiscard]] auto view_issue(int issue_number) const -> Result<IssueInfo>;
 
   [[nodiscard]] auto read_required_checks(std::string_view repo, std::string_view base_branch,

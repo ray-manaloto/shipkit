@@ -15,6 +15,10 @@
 namespace shipkit {
 namespace {
 
+auto short_sha(std::string_view sha) -> std::string {
+  return std::string(sha.substr(0, std::min<std::size_t>(7, sha.size())));
+}
+
 auto is_check_passing(std::string_view conclusion, bool allow_skipped) -> bool {
   if (conclusion == "success") {
     return true;
@@ -232,11 +236,28 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
                                     + pr_view->base_ref_name + ", expected " + base_branch);
   }
   if (pr_view->head_ref_oid != head) {
-    return err(
-      ExitCode::refused,
-      "#" + std::to_string(pr_number) + " head is "
-        + pr_view->head_ref_oid.substr(0, std::min<std::size_t>(7, pr_view->head_ref_oid.size()))
-        + ", expected " + head.substr(0, std::min<std::size_t>(7, head.size())));
+    // GitHub's PR head can lag the push. First prove origin still has our commit (else someone
+    // else moved the branch and waiting is pointless), then wait on events for the PR to catch up.
+    auto remote_tip = git.ls_remote_ref("origin", "refs/heads/" + branch);
+    if (!remote_tip.has_value()) {
+      return std::unexpected(remote_tip.error());
+    }
+    if (!remote_tip->has_value() || **remote_tip != head) {
+      return err(ExitCode::refused,
+                 "origin/" + branch + " is "
+                   + (remote_tip->has_value() ? short_sha(**remote_tip) : std::string("missing"))
+                   + ", expected " + short_sha(head)
+                   + "; the branch moved after the push (another pusher?), re-run pr:ship");
+    }
+    out << "pr:ship: #" << pr_number << " head is " << short_sha(pr_view->head_ref_oid)
+        << ", pushed " << short_sha(head) << "; waiting for GitHub (gh event listen)\n";
+    auto converged = gh.wait_for_pr_head(
+      repo_res->name_with_owner, pr_number, pr_view->url, head, pr_view->head_ref_oid,
+      opts.head_wait.value_or(std::chrono::seconds{60}), err_out);
+    if (!converged.has_value()) {
+      return std::unexpected(converged.error());
+    }
+    *pr_view = std::move(*converged);
   }
   if (pr_view->auto_merge_enabled) {
     return err(ExitCode::refused, "auto-merge is set on #" + std::to_string(pr_number)
@@ -389,7 +410,7 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
   }
 
   // 5. Bot comment sweep (advisory).
-  out << "pr:ship: bot line comments on #" << pr_number << " (read each; fix real findings):\n";
+  out << "pr:ship: bot comments on #" << pr_number << " (read each; fix real findings):\n";
   std::vector<BotComment> bots;
   auto bot_res = gh.fetch_bot_comments(repo_res->name_with_owner, pr_number);
   if (!bot_res.has_value()) {
@@ -397,9 +418,12 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
   } else {
     bots = std::move(*bot_res);
     for (auto const &c : bots) {
-      std::string short_sha = c.commit_id.substr(0, std::min<std::size_t>(7, c.commit_id.size()));
-      out << "  " << c.login << " @" << short_sha << ' ' << c.path << ':' << c.line << ' '
-          << c.html_url << '\n';
+      if (c.issue_comment) {
+        out << "  " << c.login << " issue-comment " << c.html_url << '\n';
+        continue;
+      }
+      out << "  " << c.login << " @" << short_sha(c.commit_id) << ' ' << c.path << ':' << c.line
+          << ' ' << c.html_url << '\n';
     }
   }
 
