@@ -1,6 +1,11 @@
+#include <signal.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
+
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -695,6 +700,573 @@ jobs:
     expect(!fail.has_value());
     expect(fail.error().code == shipkit::ExitCode::refused);
     expect(runner.recorded.size() == std::size_t{1});
+  };
+
+  "process stderr line callback cancels the child cleanly"_test = [] {
+    shipkit::SystemProcessRunner runner;
+    shipkit::ProcessSpec spec;
+    spec.argv = {"sh", "-c", "echo noise >&2; echo Listening for events. >&2; sleep 30"};
+    spec.timeout = std::chrono::seconds{20};
+    std::vector<std::string> lines;
+    spec.on_stderr_line = [&](std::string_view line) {
+      lines.emplace_back(line);
+      return line.find("Listening for events") == std::string_view::npos;
+    };
+    auto start = std::chrono::steady_clock::now();
+    auto res = runner.run(spec);
+    auto elapsed = std::chrono::steady_clock::now() - start;
+    expect(res.cancelled);
+    expect(!res.timed_out);
+    expect(res.exit_code != 0);
+    expect(elapsed < std::chrono::seconds{10});
+    expect(lines.size() == std::size_t{2});
+    expect(lines.size() == 2 && lines[0] == "noise");
+    expect(shipkit::registered_child_count() == std::size_t{0});
+  };
+
+  "process stderr line callback flushes a final unterminated line at EOF"_test = [] {
+    shipkit::SystemProcessRunner runner;
+    shipkit::ProcessSpec spec;
+    spec.argv = {"sh", "-c", "printf 'first\\nsecond' >&2"};
+    std::vector<std::string> lines;
+    spec.on_stderr_line = [&](std::string_view line) {
+      lines.emplace_back(line);
+      return true;
+    };
+    auto res = runner.run(spec);
+    expect(res.exit_code == 0);
+    expect(!res.cancelled);
+    expect(lines == std::vector<std::string>{"first", "second"});
+    expect(res.stderr_str == "first\nsecond");
+  };
+
+  "signal forwarding kills child process groups and exits 128+N"_test = [] {
+    for (int const sig : {SIGINT, SIGTERM, SIGHUP}) {
+      TempDir tmp("shipkit-sig");
+      auto pidfile = tmp.path / "sleeper.pid";
+      pid_t pid = ::fork();
+      expect(pid >= 0);
+      if (pid < 0) {
+        return;
+      }
+      if (pid == 0) {
+        shipkit::install_signal_forwarding();
+        shipkit::SystemProcessRunner runner;
+        shipkit::ProcessSpec spec;
+        spec.argv = {"sh", "-c", "echo $$ > '" + pidfile.string() + "'; exec sleep 60"};
+        (void)runner.run(spec);
+        ::_exit(99);
+      }
+      std::optional<pid_t> sleeper;
+      for (int i = 0; i < 200 && !sleeper.has_value(); ++i) {
+        std::ifstream ifs(pidfile);
+        long v = 0;
+        if (ifs >> v && v > 0) {
+          sleeper = static_cast<pid_t>(v);
+          break;
+        }
+        ::usleep(50'000);
+      }
+      expect(sleeper.has_value());
+      ::kill(pid, sig);
+      int status = 0;
+      expect(::waitpid(pid, &status, 0) == pid);
+      expect(WIFEXITED(status) && WEXITSTATUS(status) == 128 + sig);
+      bool gone = false;
+      for (int i = 0; i < 100 && sleeper.has_value(); ++i) {
+        if (::kill(*sleeper, 0) != 0 && errno == ESRCH) {
+          gone = true;
+          break;
+        }
+        // Orphans may linger as zombies when the adopter (e.g. a container init) never reaps.
+        std::ifstream stat_file("/proc/" + std::to_string(*sleeper) + "/stat");
+        std::string stat_line;
+        if (std::getline(stat_file, stat_line)) {
+          auto close_paren = stat_line.rfind(')');
+          if (close_paren != std::string::npos && close_paren + 2 < stat_line.size()
+              && stat_line[close_paren + 2] == 'Z') {
+            gone = true;
+            break;
+          }
+        }
+        ::usleep(50'000);
+      }
+      expect(gone);
+    }
+  };
+
+  "git ls_remote_ref matches the exact ref only"_test = [] {
+    ScopedEnv git_no_sys("GIT_CONFIG_NOSYSTEM", "1");
+    ScopedEnv git_no_glob("GIT_CONFIG_GLOBAL", "/dev/null");
+    MockRunner runner;
+    std::string out =
+      "aaaa\trefs/heads/wt/feat-2\nbbbb\trefs/heads/wt/feat\ncccc\trefs/heads/x/wt/feat\n";
+    runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+      auto const n = spec.argv.size();
+      expect(n >= std::size_t{4} && spec.argv[n - 3] == "ls-remote" && spec.argv[n - 2] == "origin"
+             && spec.argv[n - 1] == "refs/heads/wt/feat");
+      return {0, out, "", false};
+    };
+    shipkit::GitClient git(runner, std::filesystem::temp_directory_path());
+    auto hit = git.ls_remote_ref("origin", "refs/heads/wt/feat");
+    expect(hit.has_value() && hit->has_value() && **hit == "bbbb");
+    out = "aaaa\trefs/heads/wt/feat-2\n";
+    auto miss = git.ls_remote_ref("origin", "refs/heads/wt/feat");
+    expect(miss.has_value() && !miss->has_value());
+    out = "";
+    auto empty = git.ls_remote_ref("origin", "refs/heads/wt/feat");
+    expect(empty.has_value() && !empty->has_value());
+    runner.handler = [](shipkit::ProcessSpec const &) -> shipkit::ProcessResult {
+      return {128, "", "fatal: unable to access", false};
+    };
+    auto failed = git.ls_remote_ref("origin", "refs/heads/wt/feat");
+    expect(!failed.has_value());
+  };
+
+  "gh pr create stdout url supplies the PR number without re-listing"_test = [] {
+    ScopedEnv pin_host("GH_HOST", "github.com");
+    MockRunner runner;
+    runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+      auto joined = shipkit::util::join(spec.argv, " ");
+      if (joined.find("pr create") != std::string::npos) {
+        return {0, "\nhttps://github.com/ray-manaloto/demo/pull/42\n", "", false};
+      }
+      return {0, "[]", "", false};
+    };
+    shipkit::GitHubClient gh(runner, std::filesystem::temp_directory_path());
+    auto pr = gh.create_pr("ray-manaloto/demo", "main", "wt/x", "t", "/tmp/body");
+    expect(pr.has_value() && *pr == 42);
+    for (auto const &argv : runner.recorded) {
+      expect(shipkit::util::join(argv, " ").find("pr list") == std::string::npos);
+    }
+
+    // Unparsable stdout falls back to the open-PR lookup.
+    runner.recorded.clear();
+    runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+      auto joined = shipkit::util::join(spec.argv, " ");
+      if (joined.find("pr create") != std::string::npos) {
+        return {0, "created", "", false};
+      }
+      return {0, R"([{"number":9}])", "", false};
+    };
+    auto fallback = gh.create_pr("ray-manaloto/demo", "main", "wt/x", "t", "/tmp/body");
+    expect(fallback.has_value() && *fallback == 9);
+
+    // A URL for a different repository is not trusted.
+    runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+      auto joined = shipkit::util::join(spec.argv, " ");
+      if (joined.find("pr create") != std::string::npos) {
+        return {0, "https://github.com/other/repo/pull/5\n", "", false};
+      }
+      return {0, R"([{"number":9}])", "", false};
+    };
+    auto other = gh.create_pr("ray-manaloto/demo", "main", "wt/x", "t", "/tmp/body");
+    expect(other.has_value() && *other == 9);
+
+    // Foreign host, odd scheme, trailing segment and other-case owner are handled strictly.
+    auto run_create = [&](std::string const &stdout_text) {
+      runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+        auto joined = shipkit::util::join(spec.argv, " ");
+        if (joined.find("pr create") != std::string::npos) {
+          return {0, stdout_text, "", false};
+        }
+        return {0, R"([{"number":9}])", "", false};
+      };
+      return gh.create_pr("ray-manaloto/demo", "main", "wt/x", "t", "/tmp/body");
+    };
+    {
+      ScopedEnv host("GH_HOST", "github.com");
+      auto foreign = run_create("https://evil.example/ray-manaloto/demo/pull/5\n");
+      expect(foreign.has_value() && *foreign == 9);
+      auto scheme = run_create("httpx://github.com/ray-manaloto/demo/pull/5\n");
+      expect(scheme.has_value() && *scheme == 9);
+      auto trailing = run_create("https://github.com/ray-manaloto/demo/pull/5/files\n");
+      expect(trailing.has_value() && *trailing == 9);
+      auto prefixed = run_create("https://github.com/x/ray-manaloto/demo/pull/5\n");
+      expect(prefixed.has_value() && *prefixed == 9);
+      auto cased = run_create("https://GitHub.com/Ray-Manaloto/Demo/pull/5\n");
+      expect(cased.has_value() && *cased == 5);
+    }
+    {
+      ScopedEnv host("GH_HOST", "ghe.example");
+      auto enterprise = run_create("https://ghe.example/ray-manaloto/demo/pull/6\n");
+      expect(enterprise.has_value() && *enterprise == 6);
+      auto dotcom = run_create("https://github.com/ray-manaloto/demo/pull/6\n");
+      expect(dotcom.has_value() && *dotcom == 9);
+    }
+  };
+
+  "bot sweep reads review comments and issue comments from bots"_test = [] {
+    MockRunner runner;
+    runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+      auto joined = shipkit::util::join(spec.argv, " ");
+      if (joined.find("/pulls/7/comments") != std::string::npos) {
+        return {
+          0,
+          R"([[{"user":{"login":"coderabbitai[bot]","type":"Bot"},"commit_id":"abc1234def","path":"a.cpp","line":3,"html_url":"https://x/r1"},{"user":{"login":"human","type":"User"},"html_url":"https://x/h"}]])",
+          "", false};
+      }
+      if (joined.find("/issues/7/comments") != std::string::npos) {
+        return {
+          0,
+          R"([[{"user":{"login":"github-actions[bot]","type":"Bot"},"html_url":"https://x/i1","body":"Advisory OpenAI review"},{"user":{"login":"human","type":"User"},"html_url":"https://x/h2"}]])",
+          "", false};
+      }
+      return {1, "", "unexpected", false};
+    };
+    shipkit::GitHubClient gh(runner, std::filesystem::temp_directory_path());
+    auto bots = gh.fetch_bot_comments("ray-manaloto/demo", 7);
+    expect(bots.has_value()) << (bots.has_value() ? "" : bots.error().message);
+    if (!bots.has_value()) {
+      return;
+    }
+    expect(bots->size() == std::size_t{2});
+    if (bots->size() == 2) {
+      expect((*bots)[0].login == "coderabbitai[bot]" && !(*bots)[0].issue_comment);
+      expect((*bots)[1].login == "github-actions[bot]" && (*bots)[1].issue_comment);
+      expect((*bots)[1].html_url == "https://x/i1");
+    }
+  };
+
+  "wait_for_pr_head converges through gh event listen"_test = [] {
+    ScopedEnv no_sleep("SHIPKIT_NO_SLEEP", "1");
+    std::string const expected = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    std::string const stale = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    auto view_json = [&](std::string const &state, std::string const &head, bool auto_merge) {
+      return std::string(R"({"state":")") + state
+             + R"(","url":"https://github.com/ray-manaloto/demo/pull/7","headRefName":"wt/x","baseRefName":"main","headRefOid":")"
+             + head + R"(","mergeCommit":null,"commits":[],"autoMergeRequest":)"
+             + (auto_merge ? R"({"enabledBy":"x"})" : "null") + "}";
+    };
+
+    struct Script {
+      std::vector<std::string> views; // returned in order; last repeats
+      std::size_t view_calls = 0;
+      int listen_calls = 0;
+      int listen_exit = 0;
+      bool attach = true;
+      int listen_delay_ms = 0;
+      std::vector<std::string> listen_args;
+    };
+
+    auto run_case = [&](Script &sc, std::chrono::seconds budget) {
+      MockRunner runner;
+      runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+        auto joined = shipkit::util::join(spec.argv, " ");
+        if (joined.find("event listen") != std::string::npos) {
+          ++sc.listen_calls;
+          sc.listen_args = spec.argv;
+          if (sc.listen_delay_ms > 0) {
+            ::usleep(static_cast<useconds_t>(sc.listen_delay_ms) * 1000);
+          }
+          if (sc.attach && spec.on_stderr_line) {
+            if (!spec.on_stderr_line("Listening for events.")) {
+              return {143, "", "", false, true};
+            }
+          }
+          return {sc.listen_exit, "", "", false};
+        }
+        if (joined.find("pr view") != std::string::npos) {
+          auto idx = std::min(sc.view_calls, sc.views.size() - 1);
+          ++sc.view_calls;
+          return {0, sc.views[idx], "", false};
+        }
+        return {1, "", "unexpected", false};
+      };
+      shipkit::GitHubClient gh(runner, std::filesystem::temp_directory_path());
+      std::ostringstream log;
+      return gh.wait_for_pr_head("ray-manaloto/demo", 7,
+                                 "https://github.com/ray-manaloto/demo/pull/7", expected, stale,
+                                 budget, log);
+    };
+
+    {
+      // Update landed before the listener attached: the post-attach re-read catches it.
+      Script sc;
+      sc.views = {view_json("OPEN", expected, false)};
+      auto res = run_case(sc, std::chrono::seconds{60});
+      expect(res.has_value()) << (res.has_value() ? "" : res.error().message);
+      expect(sc.listen_calls == 1);
+      expect(sc.view_calls == std::size_t{1});
+      expect(sc.listen_args.size() >= std::size_t{8});
+      if (sc.listen_args.size() >= 8) {
+        expect(sc.listen_args[0] == "gh" && sc.listen_args[1] == "event"
+               && sc.listen_args[2] == "listen");
+        expect(sc.listen_args[3] == "--resource"
+               && sc.listen_args[4] == "https://github.com/ray-manaloto/demo/pull/7");
+        expect(sc.listen_args[5] == "--event"
+               && sc.listen_args[6] == std::string(shipkit::kPrEventTypes));
+        expect(sc.listen_args[7] == "--timeout");
+      }
+    }
+    {
+      // Event wakes the listener (exit 0) and the re-read then matches.
+      Script sc;
+      sc.views = {view_json("OPEN", stale, false), view_json("OPEN", expected, false)};
+      auto res = run_case(sc, std::chrono::seconds{60});
+      expect(res.has_value()) << (res.has_value() ? "" : res.error().message);
+      expect(res.has_value() && res->head_ref_oid == expected);
+      expect(sc.listen_calls == 1);
+    }
+    {
+      // Slice timeout (exit 8) keeps listening and does not fall back.
+      Script sc;
+      sc.listen_exit = 8;
+      sc.views = {view_json("OPEN", stale, false), view_json("OPEN", stale, false),
+                  view_json("OPEN", expected, false)};
+      auto res = run_case(sc, std::chrono::seconds{60});
+      expect(res.has_value());
+      expect(sc.listen_calls == 2);
+    }
+    {
+      // Event streams unavailable: backoff fallback, no further listen attempts.
+      Script sc;
+      sc.listen_exit = 1;
+      sc.attach = false;
+      sc.views = {view_json("OPEN", stale, false), view_json("OPEN", stale, false),
+                  view_json("OPEN", expected, false)};
+      auto res = run_case(sc, std::chrono::seconds{60});
+      expect(res.has_value()) << (res.has_value() ? "" : res.error().message);
+      expect(sc.listen_calls == 1);
+      expect(sc.view_calls == std::size_t{3});
+    }
+    {
+      // Never converges: fails closed within the budget.
+      Script sc;
+      sc.listen_exit = 8;
+      sc.listen_delay_ms = 30;
+      sc.views = {view_json("OPEN", stale, false)};
+      auto start = std::chrono::steady_clock::now();
+      auto res = run_case(sc, std::chrono::seconds{1});
+      expect(!res.has_value() && res.error().code == shipkit::ExitCode::refused);
+      expect(!res.has_value() && res.error().message.find("head is aaaaaaa") != std::string::npos);
+      expect(std::chrono::steady_clock::now() - start < std::chrono::seconds{10});
+    }
+    {
+      // Fallback with a dead stream also terminates (iteration and deadline caps).
+      Script sc;
+      sc.listen_exit = 1;
+      sc.attach = false;
+      sc.views = {view_json("OPEN", stale, false)};
+      auto res = run_case(sc, std::chrono::seconds{1});
+      expect(!res.has_value() && res.error().code == shipkit::ExitCode::refused);
+      expect(sc.listen_calls == 1);
+    }
+    {
+      Script sc;
+      sc.views = {view_json("OPEN", "cccccccccccccccccccccccccccccccccccccccc", false)};
+      auto res = run_case(sc, std::chrono::seconds{60});
+      expect(!res.has_value() && res.error().code == shipkit::ExitCode::refused);
+      expect(sc.listen_calls == 1);
+      expect(sc.view_calls == std::size_t{1});
+    }
+    {
+      Script sc;
+      sc.views = {view_json("CLOSED", stale, false)};
+      auto res = run_case(sc, std::chrono::seconds{60});
+      expect(!res.has_value() && res.error().message.find("CLOSED") != std::string::npos);
+    }
+    {
+      Script sc;
+      sc.views = {view_json("OPEN", stale, true)};
+      auto res = run_case(sc, std::chrono::seconds{60});
+      expect(!res.has_value() && res.error().message.find("auto-merge") != std::string::npos);
+    }
+    {
+      // Zero budget still reads the PR once and does not listen.
+      Script sc;
+      sc.views = {view_json("OPEN", expected, false)};
+      auto res = run_case(sc, std::chrono::seconds{0});
+      expect(res.has_value()) << (res.has_value() ? "" : res.error().message);
+      expect(sc.view_calls == std::size_t{1});
+    }
+    {
+      // PR closes while waiting (first read stale, second closed).
+      Script sc;
+      sc.listen_exit = 8;
+      sc.views = {view_json("OPEN", stale, false), view_json("CLOSED", stale, false)};
+      auto res = run_case(sc, std::chrono::seconds{60});
+      expect(!res.has_value() && res.error().message.find("CLOSED") != std::string::npos);
+    }
+    {
+      // Auto-merge appears while waiting.
+      Script sc;
+      sc.listen_exit = 8;
+      sc.views = {view_json("OPEN", stale, false), view_json("OPEN", stale, true)};
+      auto res = run_case(sc, std::chrono::seconds{60});
+      expect(!res.has_value() && res.error().message.find("auto-merge") != std::string::npos);
+    }
+    {
+      // A third sha shows up while waiting, in the backoff fallback path.
+      Script sc;
+      sc.listen_exit = 1;
+      sc.attach = false;
+      sc.views = {view_json("OPEN", stale, false),
+                  view_json("OPEN", "cccccccccccccccccccccccccccccccccccccccc", false)};
+      auto res = run_case(sc, std::chrono::seconds{60});
+      expect(!res.has_value() && res.error().message.find("moved to ccccccc") != std::string::npos);
+      expect(sc.listen_calls == 1);
+    }
+  };
+
+  "pr ship recovers a lagging PR head via ls-remote and event listen"_test = [] {
+    TempDir tmp("shipkit-head");
+    ScopedEnv git_no_sys("GIT_CONFIG_NOSYSTEM", "1");
+    ScopedEnv git_no_glob("GIT_CONFIG_GLOBAL", "/dev/null");
+    ScopedEnv no_sleep("SHIPKIT_NO_SLEEP", "1");
+    ScopedEnv xdg("XDG_STATE_HOME", (tmp.path / "state").string());
+
+    shipkit::SystemProcessRunner real_runner;
+    auto origin = tmp.path / "origin.git";
+    auto main_repo = tmp.path / "repo";
+    auto feature = tmp.path / "repo-feat";
+    (void)git_cmd(real_runner, tmp.path, {"init", "-q", "--bare", "-b", "main", origin.string()});
+    (void)git_cmd(real_runner, tmp.path, {"init", "-q", "-b", "main", main_repo.string()});
+    (void)git_cmd(real_runner, main_repo, {"remote", "add", "origin", origin.string()});
+    write_file(main_repo / ".gitignore", ".planning/\nmise.local.toml\n");
+    write_file(main_repo / ".shipkit.toml", "[ship]\nallow_skipped_checks = true\n");
+    commit_file(real_runner, main_repo, "README");
+    (void)git_cmd(real_runner, main_repo, {"add", ".gitignore", ".shipkit.toml"});
+    (void)git_cmd(real_runner, main_repo, {"commit", "-q", "-m", "base"});
+    (void)git_cmd(real_runner, main_repo, {"push", "-q", "-u", "origin", "main"});
+    (void)git_cmd(real_runner, main_repo,
+                  {"worktree", "add", "-q", "-b", "wt/feat", feature.string()});
+    commit_file(real_runner, feature, "feature.txt");
+    write_file(feature / ".planning" / "plan-feat" / "task_plan.md", "# plan\n");
+    write_file(feature / "mise.local.toml", "[env]\nPLAN_ID = \"plan-feat\"\n");
+    std::string head = git_cmd(real_runner, feature, {"rev-parse", "HEAD"});
+    std::string const stale = "1111111111111111111111111111111111111111";
+    auto body_file = tmp.path / "pr-body.md";
+    write_file(body_file, "Test PR body\n");
+
+    struct State {
+      int stale_views = 1;
+      int views = 0;
+      int listens = 0;
+      int ls_remote_calls = 0;
+      std::string ls_remote_override;
+      std::string issue_comments = "[]";
+    } st;
+
+    auto make_runner = [&](MockRunner &runner) {
+      runner.tools_on_path = {"git", "gh", "sh"};
+      runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+        if (spec.argv[0] == "git") {
+          if (std::find(spec.argv.begin(), spec.argv.end(), "ls-remote") != spec.argv.end()) {
+            ++st.ls_remote_calls;
+            if (!st.ls_remote_override.empty()) {
+              return {0, st.ls_remote_override + "\trefs/heads/wt/feat\n", "", false};
+            }
+          }
+          return real_runner.run(spec);
+        }
+        if (spec.argv[0] != "gh") {
+          return real_runner.run(spec);
+        }
+        auto joined = shipkit::util::join(spec.argv, " ");
+        if (joined.find("repo view") != std::string::npos) {
+          return {0, R"({"nameWithOwner":"ray-manaloto/demo","defaultBranchRef":{"name":"main"}})",
+                  "", false};
+        }
+        if (spec.argv.size() == 3 && spec.argv[1] == "api"
+            && spec.argv[2] == "repos/ray-manaloto/demo") {
+          return {0, R"({"allow_auto_merge":false})", "", false};
+        }
+        if (joined.find("gh api user") != std::string::npos) {
+          return {0, R"({"id":1428022,"login":"sortakool"})", "", false};
+        }
+        if (joined.find("pr list") != std::string::npos) {
+          return {0, "[]", "", false};
+        }
+        if (joined.find("pr create") != std::string::npos) {
+          return {0, "https://github.com/ray-manaloto/demo/pull/7\n", "", false};
+        }
+        if (joined.find("event listen") != std::string::npos) {
+          ++st.listens;
+          if (spec.on_stderr_line && !spec.on_stderr_line("Listening for events.")) {
+            return {143, "", "", false, true};
+          }
+          return {0, "", "", false};
+        }
+        if (joined.find("pr view") != std::string::npos) {
+          bool lag = st.views++ < st.stale_views;
+          return {
+            0,
+            R"({"state":"OPEN","url":"https://github.com/ray-manaloto/demo/pull/7","headRefName":"wt/feat","baseRefName":"main","headRefOid":")"
+              + (lag ? stale : head)
+              + R"(","mergeCommit":null,"commits":[{"committedDate":"1970-01-01T00:00:00Z"}],"autoMergeRequest":null})",
+            "", false};
+        }
+        if (joined.find("/rules/branches/") != std::string::npos) {
+          return {1, "", "HTTP 403 Forbidden", false};
+        }
+        if (joined.find("/check-runs") != std::string::npos) {
+          return {0,
+                  R"({"check_runs":[{"name":"ci","status":"completed","conclusion":"success"}]})",
+                  "", false};
+        }
+        if (joined.find("/issues/7/comments") != std::string::npos) {
+          return {0, st.issue_comments, "", false};
+        }
+        if (joined.find("/comments") != std::string::npos) {
+          return {0, "[]", "", false};
+        }
+        return {0, "", "", false};
+      };
+    };
+
+    auto ship = [&](MockRunner &runner, std::ostringstream &out, std::ostringstream &err_out) {
+      shipkit::PrShipOptions opts;
+      opts.title = "Add feature";
+      opts.body_file = body_file;
+      opts.cwd = feature;
+      opts.head_wait = std::chrono::seconds{5};
+      return shipkit::run_pr_ship(runner, opts, out, err_out);
+    };
+
+    {
+      // Lagging head, remote branch is ours: converge via listen, no create-time re-list.
+      MockRunner runner;
+      make_runner(runner);
+      st.issue_comments =
+        R"([{"user":{"login":"github-actions[bot]","type":"Bot"},"html_url":"https://x/openai","body":"Advisory OpenAI review"}])";
+      std::ostringstream out;
+      std::ostringstream err_out;
+      auto res = ship(runner, out, err_out);
+      expect(res.has_value()) << (res.has_value() ? "" : res.error().message);
+      expect(res.has_value() && res->verdict == "GREEN");
+      expect(st.ls_remote_calls == 1);
+      expect(st.listens >= 1);
+      expect(res.has_value() && res->pr_number == 7);
+      expect(res.has_value() && res->bot_comments.size() == std::size_t{1});
+      expect(out.str().find("https://x/openai") != std::string::npos);
+    }
+    {
+      // Someone else moved the branch: fail closed with no listen at all.
+      MockRunner runner;
+      make_runner(runner);
+      st = State{};
+      st.ls_remote_override = "2222222222222222222222222222222222222222";
+      std::ostringstream out;
+      std::ostringstream err_out;
+      auto res = ship(runner, out, err_out);
+      expect(!res.has_value() && res.error().code == shipkit::ExitCode::refused);
+      expect(!res.has_value() && res.error().message.find("moved") != std::string::npos);
+      expect(st.ls_remote_calls == 1);
+      expect(st.listens == 0);
+    }
+    {
+      // Already in sync: neither ls-remote nor listen runs.
+      MockRunner runner;
+      make_runner(runner);
+      st = State{};
+      st.stale_views = 0;
+      std::ostringstream out;
+      std::ostringstream err_out;
+      auto res = ship(runner, out, err_out);
+      expect(res.has_value());
+      expect(st.ls_remote_calls == 0 && st.listens == 0);
+    }
   };
 };
 

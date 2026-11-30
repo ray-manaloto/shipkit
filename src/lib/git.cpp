@@ -473,6 +473,22 @@ auto GitClient::push_head(std::string_view remote, std::string_view branch) cons
   return {};
 }
 
+auto GitClient::ls_remote_ref(std::string_view remote, std::string_view ref) const
+  -> Result<std::optional<std::string>> {
+  auto out = git({"ls-remote", std::string(remote), std::string(ref)});
+  if (!out.has_value()) {
+    return std::unexpected(out.error());
+  }
+  std::string const suffix = "\t" + std::string(ref);
+  for (auto const &line : util::split_lines(*out)) {
+    if (line.size() > suffix.size()
+        && line.compare(line.size() - suffix.size(), suffix.size(), suffix) == 0) {
+      return line.substr(0, line.size() - suffix.size());
+    }
+  }
+  return std::optional<std::string>{};
+}
+
 auto GitClient::worktree_prune() const -> Result<void> {
   auto out = git({"worktree", "prune"});
   if (!out.has_value()) {

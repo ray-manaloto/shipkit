@@ -7,12 +7,14 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <iostream>
 #include <limits>
 #include <mutex>
@@ -27,6 +29,55 @@ extern char **environ;
 
 namespace shipkit {
 namespace {
+
+// Live child process groups, so a forwarded signal can reach them. Lock-free and
+// fixed-size because it is read from a signal handler.
+constexpr std::size_t kMaxTrackedChildren = 64;
+std::atomic<pid_t> g_children[kMaxTrackedChildren];
+
+auto register_child(pid_t pid) noexcept -> void {
+  for (auto &slot : g_children) {
+    pid_t expected = 0;
+    if (slot.compare_exchange_strong(expected, pid)) {
+      return;
+    }
+  }
+}
+
+auto unregister_child(pid_t pid) noexcept -> void {
+  for (auto &slot : g_children) {
+    pid_t expected = pid;
+    if (slot.compare_exchange_strong(expected, 0)) {
+      return;
+    }
+  }
+}
+
+auto kill_tracked_groups(int sig) noexcept -> void {
+  for (auto &slot : g_children) {
+    pid_t pid = slot.load();
+    if (pid > 0) {
+      (void)::kill(-pid, sig);
+    }
+  }
+}
+
+void forward_signal_handler(int sig) {
+  kill_tracked_groups(SIGTERM);
+  struct timespec grace{0, 200'000'000};
+  (void)::nanosleep(&grace, nullptr);
+  kill_tracked_groups(SIGKILL);
+  ::_exit(128 + sig);
+}
+
+auto block_forwarded_signals(sigset_t &old_mask) -> void {
+  sigset_t block;
+  sigemptyset(&block);
+  sigaddset(&block, SIGINT);
+  sigaddset(&block, SIGTERM);
+  sigaddset(&block, SIGHUP);
+  (void)::sigprocmask(SIG_BLOCK, &block, &old_mask);
+}
 
 auto ensure_sigpipe_ignored() -> void {
   static std::once_flag flag;
@@ -212,8 +263,11 @@ auto SystemProcessRunner::run(ProcessSpec const &spec) -> ProcessResult {
   std::string exe_path = resolved_exe->string();
   std::string cwd_path = spec.cwd.has_value() ? spec.cwd->string() : std::string{};
 
+  sigset_t old_mask;
+  block_forwarded_signals(old_mask);
   pid_t pid = ::fork();
   if (pid < 0) {
+    (void)::sigprocmask(SIG_SETMASK, &old_mask, nullptr);
     close_if_open(in_pipe[0]);
     close_if_open(in_pipe[1]);
     close_if_open(out_pipe[0]);
@@ -225,6 +279,11 @@ auto SystemProcessRunner::run(ProcessSpec const &spec) -> ProcessResult {
   }
 
   if (pid == 0) {
+    // Inherited handlers must not run in the child: reset to default before unblocking.
+    for (int sig : {SIGINT, SIGTERM, SIGHUP}) {
+      (void)::signal(sig, SIG_DFL);
+    }
+    (void)::sigprocmask(SIG_SETMASK, &old_mask, nullptr);
     (void)::setpgid(0, 0);
     if (!cwd_path.empty()) {
       if (::chdir(cwd_path.c_str()) != 0) {
@@ -265,6 +324,8 @@ auto SystemProcessRunner::run(ProcessSpec const &spec) -> ProcessResult {
   }
 
   (void)::setpgid(pid, pid);
+  register_child(pid);
+  (void)::sigprocmask(SIG_SETMASK, &old_mask, nullptr);
   close_if_open(in_pipe[0]);
   close_if_open(out_pipe[1]);
   close_if_open(err_pipe[1]);
@@ -296,6 +357,7 @@ auto SystemProcessRunner::run(ProcessSpec const &spec) -> ProcessResult {
       pid_t w = ::waitpid(pid, &wait_status, WNOHANG);
       if (w == pid) {
         reaped = true;
+        unregister_child(pid);
         return;
       }
       if (w == 0) {
@@ -312,6 +374,17 @@ auto SystemProcessRunner::run(ProcessSpec const &spec) -> ProcessResult {
     }
   };
 
+  std::string err_line_buf;
+  bool cancel_requested = false;
+  auto emit_line = [&](std::string_view line) {
+    if (!line.empty() && line.back() == '\r') {
+      line.remove_suffix(1);
+    }
+    if (!cancel_requested && spec.on_stderr_line && !spec.on_stderr_line(line)) {
+      cancel_requested = true;
+    }
+  };
+
   auto drain_fd = [&](int &fd, std::string &dst, bool is_err) {
     if (fd < 0) {
       return;
@@ -322,6 +395,15 @@ auto SystemProcessRunner::run(ProcessSpec const &spec) -> ProcessResult {
       if (n > 0) {
         auto count = static_cast<std::size_t>(n);
         dst.append(buf, count);
+        if (is_err && spec.on_stderr_line) {
+          err_line_buf.append(buf, count);
+          std::size_t nl = 0;
+          while ((nl = err_line_buf.find('\n')) != std::string::npos) {
+            std::string line = err_line_buf.substr(0, nl);
+            err_line_buf.erase(0, nl + 1);
+            emit_line(line);
+          }
+        }
         if (spec.stream_output) {
           if (is_err) {
             std::cerr.write(buf, static_cast<std::streamsize>(count));
@@ -330,6 +412,11 @@ auto SystemProcessRunner::run(ProcessSpec const &spec) -> ProcessResult {
           }
         }
       } else if (n == 0) {
+        if (is_err && !err_line_buf.empty()) {
+          std::string tail = std::move(err_line_buf);
+          err_line_buf.clear();
+          emit_line(tail);
+        }
         close_if_open(fd);
         break;
       } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -343,48 +430,60 @@ auto SystemProcessRunner::run(ProcessSpec const &spec) -> ProcessResult {
     }
   };
 
+  // SIGTERM the child's process group, wait up to 200ms, then SIGKILL, and collect output.
+  auto terminate_child = [&]() {
+    (void)::kill(-pid, SIGTERM);
+    auto term_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+    while (!reaped && std::chrono::steady_clock::now() < term_deadline) {
+      drain_fd(out_pipe[0], res.stdout_str, false);
+      drain_fd(err_pipe[0], res.stderr_str, true);
+      reap_nohang();
+      if (reaped) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    // A worker in the group may ignore SIGTERM after the leader exited: always
+    // finish the group off (ESRCH when it is already empty).
+    (void)::kill(-pid, SIGKILL);
+    if (!reaped) {
+      while (true) {
+        pid_t w = ::waitpid(pid, &wait_status, 0);
+        if (w == pid) {
+          reaped = true;
+          break;
+        }
+        if (w < 0 && errno == EINTR) {
+          continue;
+        }
+        if (w < 0 && errno == ECHILD) {
+          reaped = true;
+          echild = true;
+          break;
+        }
+        break;
+      }
+    }
+    drain_fd(out_pipe[0], res.stdout_str, false);
+    drain_fd(err_pipe[0], res.stderr_str, true);
+    close_if_open(in_pipe[1]);
+    close_if_open(out_pipe[0]);
+    close_if_open(err_pipe[0]);
+  };
+
   while (in_pipe[1] >= 0 || out_pipe[0] >= 0 || err_pipe[0] >= 0 || !reaped) {
     reap_nohang();
+
+    if (cancel_requested) {
+      terminate_child();
+      break;
+    }
 
     if (spec.timeout.has_value() && !res.timed_out && !reaped) {
       auto elapsed = std::chrono::steady_clock::now() - start_tp;
       if (elapsed >= *spec.timeout) {
         res.timed_out = true;
-        (void)::kill(-pid, SIGTERM);
-        auto term_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
-        while (!reaped && std::chrono::steady_clock::now() < term_deadline) {
-          drain_fd(out_pipe[0], res.stdout_str, false);
-          drain_fd(err_pipe[0], res.stderr_str, true);
-          reap_nohang();
-          if (reaped) {
-            break;
-          }
-          std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        }
-        if (!reaped) {
-          (void)::kill(-pid, SIGKILL);
-          while (true) {
-            pid_t w = ::waitpid(pid, &wait_status, 0);
-            if (w == pid) {
-              reaped = true;
-              break;
-            }
-            if (w < 0 && errno == EINTR) {
-              continue;
-            }
-            if (w < 0 && errno == ECHILD) {
-              reaped = true;
-              echild = true;
-              break;
-            }
-            break;
-          }
-        }
-        drain_fd(out_pipe[0], res.stdout_str, false);
-        drain_fd(err_pipe[0], res.stderr_str, true);
-        close_if_open(in_pipe[1]);
-        close_if_open(out_pipe[0]);
-        close_if_open(err_pipe[0]);
+        terminate_child();
         break;
       }
     }
@@ -473,6 +572,13 @@ auto SystemProcessRunner::run(ProcessSpec const &spec) -> ProcessResult {
     }
   }
 
+  unregister_child(pid);
+  close_if_open(in_pipe[1]);
+  close_if_open(out_pipe[0]);
+  close_if_open(err_pipe[0]);
+  // A timeout wins over a callback cancellation raised while tearing down.
+  res.cancelled = cancel_requested && !res.timed_out;
+
   if (spec.stream_output) {
     std::cout.flush();
     std::cerr.flush();
@@ -490,6 +596,31 @@ auto SystemProcessRunner::run(ProcessSpec const &spec) -> ProcessResult {
     res.exit_code = 1;
   }
   return res;
+}
+
+void install_signal_forwarding() {
+  struct sigaction sa{};
+  sa.sa_handler = forward_signal_handler;
+  sigemptyset(&sa.sa_mask);
+  for (int sig : {SIGINT, SIGTERM, SIGHUP}) {
+    sigaddset(&sa.sa_mask, sig);
+  }
+  sa.sa_flags = 0;
+  for (int sig : {SIGINT, SIGTERM, SIGHUP}) {
+    (void)::sigaction(sig, &sa, nullptr);
+  }
+}
+
+void terminate_registered_children() noexcept { kill_tracked_groups(SIGTERM); }
+
+auto registered_child_count() noexcept -> std::size_t {
+  std::size_t n = 0;
+  for (auto const &slot : g_children) {
+    if (slot.load() > 0) {
+      ++n;
+    }
+  }
+  return n;
 }
 
 auto parse_duration_seconds(std::string_view spec) -> Result<std::chrono::seconds> {

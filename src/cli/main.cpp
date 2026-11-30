@@ -80,6 +80,7 @@ auto has_json_flag(int argc, char **argv) -> bool {
 } // namespace
 
 auto main(int argc, char **argv) -> int {
+  shipkit::install_signal_forwarding();
   CLI::App app{"shipkit: shared PR ship/land, worktree, and Herdr tidy workflow"};
   app.require_subcommand(1);
   app.fallthrough();
@@ -97,6 +98,7 @@ auto main(int argc, char **argv) -> int {
   std::string ship_body_file;
   std::string ship_wait_timeout = "10m";
   int ship_max_waits = 12;
+  int ship_head_wait = 60;
   std::string ship_author_email;
   std::string ship_base;
   std::string ship_required_csv;
@@ -115,6 +117,11 @@ auto main(int argc, char **argv) -> int {
     pr_ship->add_option("--max-waits", ship_max_waits, "Maximum event waits before giving up")
       ->default_val(12)
       ->check(CLI::NonNegativeNumber);
+  auto *opt_ship_hw = pr_ship
+                        ->add_option("--head-wait", ship_head_wait,
+                                     "Seconds to wait for the PR head to catch up after the push")
+                        ->default_val(60)
+                        ->check(CLI::Range(1, 600));
   pr_ship->add_option("--required", ship_required_csv, "Comma-separated required check names");
   pr_ship->add_flag("--allow-skipped", ship_opts.allow_skipped_checks,
                     "Treat skipped and neutral check conclusions as passing");
@@ -215,6 +222,9 @@ auto main(int argc, char **argv) -> int {
     }
     if (opt_ship_mw->count() > 0) {
       ship_opts.max_waits = ship_max_waits;
+    }
+    if (opt_ship_hw->count() > 0) {
+      ship_opts.head_wait = std::chrono::seconds{ship_head_wait};
     }
     if (!ship_author_email.empty()) {
       ship_opts.author_email = ship_author_email;
