@@ -777,6 +777,17 @@ jobs:
         gone = true;
         break;
       }
+      // Orphans may linger as zombies when the adopter (e.g. a container init) never reaps.
+      std::ifstream stat_file("/proc/" + std::to_string(*sleeper) + "/stat");
+      std::string stat_line;
+      if (std::getline(stat_file, stat_line)) {
+        auto close_paren = stat_line.rfind(')');
+        if (close_paren != std::string::npos && close_paren + 2 < stat_line.size()
+            && stat_line[close_paren + 2] == 'Z') {
+          gone = true;
+          break;
+        }
+      }
       ::usleep(50'000);
     }
     expect(gone);
