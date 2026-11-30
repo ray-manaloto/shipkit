@@ -109,21 +109,43 @@ struct GhPrCommentJson {
 
 namespace {
 
+auto ascii_lower(std::string_view text) -> std::string {
+  std::string out(text);
+  for (auto &c : out) {
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  }
+  return out;
+}
+
+// Accepts only `<scheme>://<gh host>/<owner>/<name>/pull/<n>` for exactly this repo.
 auto pr_number_from_create_output(std::string_view out, std::string_view repo)
   -> std::optional<int> {
-  constexpr std::string_view kMarker = "/pull/";
-  auto const slash_repo = "/" + std::string(repo);
+  std::string host = "github.com";
+  if (auto gh_host = util::getenv_opt("GH_HOST"); gh_host.has_value()) {
+    host = *gh_host;
+  }
+  auto const want_host = ascii_lower(host);
+  auto const want_repo = ascii_lower(repo);
   for (auto const &raw : util::split_lines(out)) {
     std::string_view line = util::trim(raw);
-    auto pos = line.rfind(kMarker);
-    if (pos == std::string_view::npos || line.substr(0, 4) != "http") {
+    if (line.starts_with("https://")) {
+      line.remove_prefix(8);
+    } else if (line.starts_with("http://")) {
+      line.remove_prefix(7);
+    } else {
       continue;
     }
-    auto prefix = line.substr(0, pos);
-    if (!prefix.ends_with(slash_repo)) {
+    auto const slash = line.find('/');
+    if (slash == std::string_view::npos || ascii_lower(line.substr(0, slash)) != want_host) {
       continue;
     }
-    auto digits = line.substr(pos + kMarker.size());
+    auto path = line.substr(slash + 1);
+    if (path.size() <= want_repo.size() + 6
+        || ascii_lower(path.substr(0, want_repo.size())) != want_repo
+        || path.substr(want_repo.size(), 6) != "/pull/") {
+      continue;
+    }
+    auto digits = path.substr(want_repo.size() + 6);
     int value = 0;
     auto [ptr, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), value);
     if (ec == std::errc{} && ptr == digits.data() + digits.size() && value > 0) {
@@ -543,7 +565,9 @@ auto GitHubClient::wait_for_pr_head(std::string_view repo, int pr_number, std::s
   std::optional<Result<PrInfo>> decided;
 
   // nullopt keeps waiting; otherwise the wait is over (converged or failed closed).
+  bool any_read = false;
   auto judge = [&](Result<PrInfo> read) -> std::optional<Result<PrInfo>> {
+    any_read = true;
     if (!read.has_value()) {
       last_read_error = read.error().message;
       return std::nullopt;
@@ -630,6 +654,10 @@ auto GitHubClient::wait_for_pr_head(std::string_view repo, int pr_number, std::s
     }
   }
 
+  if (!decided.has_value() && !any_read) {
+    // A zero budget (or a listener that never attached) still gets one read.
+    decided = judge(view_pr_once(repo, pr_number));
+  }
   if (decided.has_value()) {
     return std::move(*decided);
   }

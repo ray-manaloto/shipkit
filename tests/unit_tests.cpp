@@ -741,56 +741,58 @@ jobs:
   };
 
   "signal forwarding kills child process groups and exits 128+N"_test = [] {
-    TempDir tmp("shipkit-sig");
-    auto pidfile = tmp.path / "sleeper.pid";
-    pid_t pid = ::fork();
-    expect(pid >= 0);
-    if (pid < 0) {
-      return;
-    }
-    if (pid == 0) {
-      shipkit::install_signal_forwarding();
-      shipkit::SystemProcessRunner runner;
-      shipkit::ProcessSpec spec;
-      spec.argv = {"sh", "-c", "echo $$ > '" + pidfile.string() + "'; exec sleep 60"};
-      (void)runner.run(spec);
-      ::_exit(99);
-    }
-    std::optional<pid_t> sleeper;
-    for (int i = 0; i < 200 && !sleeper.has_value(); ++i) {
-      std::ifstream ifs(pidfile);
-      long v = 0;
-      if (ifs >> v && v > 0) {
-        sleeper = static_cast<pid_t>(v);
-        break;
+    for (int const sig : {SIGINT, SIGTERM, SIGHUP}) {
+      TempDir tmp("shipkit-sig");
+      auto pidfile = tmp.path / "sleeper.pid";
+      pid_t pid = ::fork();
+      expect(pid >= 0);
+      if (pid < 0) {
+        return;
       }
-      ::usleep(50'000);
-    }
-    expect(sleeper.has_value());
-    ::kill(pid, SIGTERM);
-    int status = 0;
-    expect(::waitpid(pid, &status, 0) == pid);
-    expect(WIFEXITED(status) && WEXITSTATUS(status) == 143);
-    bool gone = false;
-    for (int i = 0; i < 100 && sleeper.has_value(); ++i) {
-      if (::kill(*sleeper, 0) != 0 && errno == ESRCH) {
-        gone = true;
-        break;
+      if (pid == 0) {
+        shipkit::install_signal_forwarding();
+        shipkit::SystemProcessRunner runner;
+        shipkit::ProcessSpec spec;
+        spec.argv = {"sh", "-c", "echo $$ > '" + pidfile.string() + "'; exec sleep 60"};
+        (void)runner.run(spec);
+        ::_exit(99);
       }
-      // Orphans may linger as zombies when the adopter (e.g. a container init) never reaps.
-      std::ifstream stat_file("/proc/" + std::to_string(*sleeper) + "/stat");
-      std::string stat_line;
-      if (std::getline(stat_file, stat_line)) {
-        auto close_paren = stat_line.rfind(')');
-        if (close_paren != std::string::npos && close_paren + 2 < stat_line.size()
-            && stat_line[close_paren + 2] == 'Z') {
+      std::optional<pid_t> sleeper;
+      for (int i = 0; i < 200 && !sleeper.has_value(); ++i) {
+        std::ifstream ifs(pidfile);
+        long v = 0;
+        if (ifs >> v && v > 0) {
+          sleeper = static_cast<pid_t>(v);
+          break;
+        }
+        ::usleep(50'000);
+      }
+      expect(sleeper.has_value());
+      ::kill(pid, sig);
+      int status = 0;
+      expect(::waitpid(pid, &status, 0) == pid);
+      expect(WIFEXITED(status) && WEXITSTATUS(status) == 128 + sig);
+      bool gone = false;
+      for (int i = 0; i < 100 && sleeper.has_value(); ++i) {
+        if (::kill(*sleeper, 0) != 0 && errno == ESRCH) {
           gone = true;
           break;
         }
+        // Orphans may linger as zombies when the adopter (e.g. a container init) never reaps.
+        std::ifstream stat_file("/proc/" + std::to_string(*sleeper) + "/stat");
+        std::string stat_line;
+        if (std::getline(stat_file, stat_line)) {
+          auto close_paren = stat_line.rfind(')');
+          if (close_paren != std::string::npos && close_paren + 2 < stat_line.size()
+              && stat_line[close_paren + 2] == 'Z') {
+            gone = true;
+            break;
+          }
+        }
+        ::usleep(50'000);
       }
-      ::usleep(50'000);
+      expect(gone);
     }
-    expect(gone);
   };
 
   "git ls_remote_ref matches the exact ref only"_test = [] {
@@ -859,6 +861,38 @@ jobs:
     };
     auto other = gh.create_pr("ray-manaloto/demo", "main", "wt/x", "t", "/tmp/body");
     expect(other.has_value() && *other == 9);
+
+    // Foreign host, odd scheme, trailing segment and other-case owner are handled strictly.
+    auto run_create = [&](std::string const &stdout_text) {
+      runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+        auto joined = shipkit::util::join(spec.argv, " ");
+        if (joined.find("pr create") != std::string::npos) {
+          return {0, stdout_text, "", false};
+        }
+        return {0, R"([{"number":9}])", "", false};
+      };
+      return gh.create_pr("ray-manaloto/demo", "main", "wt/x", "t", "/tmp/body");
+    };
+    {
+      ScopedEnv host("GH_HOST", "github.com");
+      auto foreign = run_create("https://evil.example/ray-manaloto/demo/pull/5\n");
+      expect(foreign.has_value() && *foreign == 9);
+      auto scheme = run_create("httpx://github.com/ray-manaloto/demo/pull/5\n");
+      expect(scheme.has_value() && *scheme == 9);
+      auto trailing = run_create("https://github.com/ray-manaloto/demo/pull/5/files\n");
+      expect(trailing.has_value() && *trailing == 9);
+      auto prefixed = run_create("https://github.com/x/ray-manaloto/demo/pull/5\n");
+      expect(prefixed.has_value() && *prefixed == 9);
+      auto cased = run_create("https://GitHub.com/Ray-Manaloto/Demo/pull/5\n");
+      expect(cased.has_value() && *cased == 5);
+    }
+    {
+      ScopedEnv host("GH_HOST", "ghe.example");
+      auto enterprise = run_create("https://ghe.example/ray-manaloto/demo/pull/6\n");
+      expect(enterprise.has_value() && *enterprise == 6);
+      auto dotcom = run_create("https://github.com/ray-manaloto/demo/pull/6\n");
+      expect(dotcom.has_value() && *dotcom == 9);
+    }
   };
 
   "bot sweep reads review comments and issue comments from bots"_test = [] {
@@ -1036,6 +1070,41 @@ jobs:
       sc.views = {view_json("OPEN", stale, true)};
       auto res = run_case(sc, std::chrono::seconds{60});
       expect(!res.has_value() && res.error().message.find("auto-merge") != std::string::npos);
+    }
+    {
+      // Zero budget still reads the PR once and does not listen.
+      Script sc;
+      sc.views = {view_json("OPEN", expected, false)};
+      auto res = run_case(sc, std::chrono::seconds{0});
+      expect(res.has_value()) << (res.has_value() ? "" : res.error().message);
+      expect(sc.view_calls == std::size_t{1});
+    }
+    {
+      // PR closes while waiting (first read stale, second closed).
+      Script sc;
+      sc.listen_exit = 8;
+      sc.views = {view_json("OPEN", stale, false), view_json("CLOSED", stale, false)};
+      auto res = run_case(sc, std::chrono::seconds{60});
+      expect(!res.has_value() && res.error().message.find("CLOSED") != std::string::npos);
+    }
+    {
+      // Auto-merge appears while waiting.
+      Script sc;
+      sc.listen_exit = 8;
+      sc.views = {view_json("OPEN", stale, false), view_json("OPEN", stale, true)};
+      auto res = run_case(sc, std::chrono::seconds{60});
+      expect(!res.has_value() && res.error().message.find("auto-merge") != std::string::npos);
+    }
+    {
+      // A third sha shows up while waiting, in the backoff fallback path.
+      Script sc;
+      sc.listen_exit = 1;
+      sc.attach = false;
+      sc.views = {view_json("OPEN", stale, false),
+                  view_json("OPEN", "cccccccccccccccccccccccccccccccccccccccc", false)};
+      auto res = run_case(sc, std::chrono::seconds{60});
+      expect(!res.has_value() && res.error().message.find("moved to ccccccc") != std::string::npos);
+      expect(sc.listen_calls == 1);
     }
   };
 

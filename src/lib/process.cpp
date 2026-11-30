@@ -279,6 +279,10 @@ auto SystemProcessRunner::run(ProcessSpec const &spec) -> ProcessResult {
   }
 
   if (pid == 0) {
+    // Inherited handlers must not run in the child: reset to default before unblocking.
+    for (int sig : {SIGINT, SIGTERM, SIGHUP}) {
+      (void)::signal(sig, SIG_DFL);
+    }
     (void)::sigprocmask(SIG_SETMASK, &old_mask, nullptr);
     (void)::setpgid(0, 0);
     if (!cwd_path.empty()) {
@@ -353,6 +357,7 @@ auto SystemProcessRunner::run(ProcessSpec const &spec) -> ProcessResult {
       pid_t w = ::waitpid(pid, &wait_status, WNOHANG);
       if (w == pid) {
         reaped = true;
+        unregister_child(pid);
         return;
       }
       if (w == 0) {
