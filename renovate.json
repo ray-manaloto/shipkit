@@ -1,9 +1,15 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["github>risu729/renovate-config#3.23.3"],
+  "extends": ["github>ray-manaloto/renovate-config#v1.2.0"],
   "automerge": false,
   "lockFileMaintenance": {
-    "automerge": false,
-    "minimumReleaseAge": null
-  }
+    "automerge": false
+  },
+  "packageRules": [
+    {
+      "description": "shipkit's CI is a release gate, not a merge queue: every update waits for the local checks and a manual merge. The preset's :automergeMinor and :automergeDigest rules would override the top-level automerge:false, so this catch-all rule restates it.",
+      "matchPackageNames": ["*"],
+      "automerge": false
+    }
+  ]
 }
