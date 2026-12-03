@@ -3,7 +3,6 @@
 import fcntl
 import json
 import os
-import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -11,7 +10,7 @@ import tempfile
 import time
 
 
-def check(root, shipkit, hc):
+def check(root, shipkit, hc, compiler):
     topic = root / "topic"
     main = root / "main"
     tools = root / "bin"
@@ -53,8 +52,10 @@ def check(root, shipkit, hc):
     if sys.platform.startswith("linux"):
         versioned = root / "claude/versions/2.1.335"
         versioned.parent.mkdir(parents=True)
-        shutil.copy2(shutil.which("sleep"), versioned)
-        occupant = subprocess.Popen([versioned, "60"], cwd=topic)
+        sleeper = root / "sleeper.cpp"
+        sleeper.write_text("#include <unistd.h>\nint main() { return sleep(60); }\n")
+        run(compiler, str(sleeper), "-o", str(versioned))
+        occupant = subprocess.Popen([versioned], cwd=topic)
         try:
             blocked = subprocess.run(
                 [shipkit, "pr", "land", "--print-self-tab"],
@@ -85,9 +86,17 @@ def check(root, shipkit, hc):
         "mergeCommit": {"oid": sha},
         "commits": [{"committedDate": "1970-01-01T00:00:00Z"}],
     }
+    proxy = tools / "shipkit-land-gh"
+    proxy.write_text(
+        '#!/bin/sh\n'
+        'test -z "${GH_TOKEN:-}" || exit 10\n'
+        f'test -f "{root}/usable" || exit 4\n'
+        'export GH_TOKEN=fixture-placeholder\nexec gh "$@"\n'
+    )
+    proxy.chmod(0o755)
     gh = tools / "gh"
     gh.write_text(
-        '#!/bin/sh\ncase "$1 $2" in\n'
+        '#!/bin/sh\ntest "$GH_TOKEN" = fixture-placeholder || exit 11\ncase "$1 $2" in\n'
         """'repo view') echo '{"nameWithOwner":"fixture/demo","defaultBranchRef":{"name":"main"}}';;\n"""
         """'api repos/fixture/demo') echo '{"allow_auto_merge":false}';;\n"""
         f"""'pr view') echo '{json.dumps(pr)}';;\n"""
@@ -97,18 +106,32 @@ def check(root, shipkit, hc):
     # Herdr recognizes argv[0]. The shell has no hooks or agent runtime.
     agent = tools / "codex"
     agent.symlink_to("/bin/sh")
+    # The disposable caller supplies a synthetic credential. Check both the
+    # Herdr client environment and the command it sends to its daemon.
+    hc_check = tools / "hc"
+    hc_check.write_text(
+        '#!/bin/sh\n'
+        'if [ "$1" = run ]; then\n'
+        '  test -z "${GH_TOKEN:-}${HTTPS_PROXY:-}" || exit 12\n'
+        '  case "$*" in *fixture-secret*|*fixture-proxy*) exit 13;; esac\n'
+        'fi\n'
+        f'exec "{hc}" "$@"\n'
+    )
+    hc_check.chmod(0o755)
     original = gh.read_text()
     gh.write_text(
         original.replace(
             'case "$1 $2" in',
             """
 if [ -n "$SHIPKIT_LAND_PARENT" ]; then
+  test "$GH_HOST" = "example.invalid" || { echo "lost caller GH_HOST" >&2; exit 8; }
   hc get "$HC_TERMINAL_ID" --json > "$XDG_STATE_HOME/worker.json"
 fi
 case "$1 $2" in""",
         )
     )
-    command = 'export PATH="$2/bin:$PATH" XDG_STATE_HOME="$2/state" PLAN_ID=fixture; "$1" pr land --pr 1 --no-audit-warn > "$2/land.log" 2>&1; touch "$2/resumed"'
+    usable = root / "usable"
+    usable.touch()
     with (main / ".git/shipkit-land.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         conflict = subprocess.run(
@@ -121,6 +144,18 @@ case "$1 $2" in""",
         )
         assert conflict.returncode and "landing lock" in conflict.stderr, conflict
         assert topic.is_dir()
+    usable.unlink()
+    # The same caller must survive denied authentication and use the refreshed
+    # lease on its next land, before its cwd disappears.
+    command = """
+export PATH="$2/bin:$PATH" XDG_STATE_HOME="$2/state" PLAN_ID=fixture GH_HOST=example.invalid
+export GH_TOKEN=fixture-secret HTTPS_PROXY=http://fixture-proxy.invalid
+"$1" pr land --pr 1 > "$2/denied.log" 2>&1 && exit 19
+test -d "$2/topic" || exit 20
+touch "$2/usable"
+"$1" pr land --pr 1 --no-audit-warn > "$2/land.log" 2>&1
+touch "$2/resumed"
+"""
     try:
         subprocess.run(
             [
@@ -153,6 +188,7 @@ case "$1 $2" in""",
             ):
                 break
             time.sleep(0.1)
+        assert "scoped credential helper exited with status 4" in (root / "denied.log").read_text()
         trace = (root / "land.log").read_text()
         assert not (root / "resumed").exists(), trace
         assert not topic.exists(), trace
@@ -173,4 +209,4 @@ case "$1 $2" in""",
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="sk-land-", dir="/tmp") as scratch:
-        check(Path(scratch), Path(sys.argv[1]).resolve(), Path(sys.argv[2]).absolute())
+        check(Path(scratch), Path(sys.argv[1]).resolve(), Path(sys.argv[2]).absolute(), sys.argv[3])

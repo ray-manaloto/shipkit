@@ -12,6 +12,7 @@
 #include <string>
 #include <unordered_set>
 #include <vector>
+#include <thread>
 
 #include "shipkit/git.hpp"
 #include "shipkit/util.hpp"
@@ -253,6 +254,19 @@ auto scan_live_agents(ProcessRunner &runner, std::filesystem::path const &root, 
 auto guard_worktree_removal(ProcessRunner &runner, std::filesystem::path const &root,
                             std::ostream *land_output, bool force_live_tabs) -> Result<void> {
   auto scan = scan_live_agents(runner, root, land_output != nullptr);
+  auto rescan_after_close = [&](bool allow_self) {
+    // Herdr can finish removing a terminal before the OS reaps its agent.
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+    for (;;) {
+      auto next = scan_live_agents(runner, root, allow_self);
+      if (next.problems.size() != next.native_occupants
+          || (next.native_occupants == 0 && next.occupied.empty())
+          || std::chrono::steady_clock::now() >= deadline) {
+        return next;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds{100});
+    }
+  };
   if (force_live_tabs && !scan.occupied.empty() && scan.problems.empty()) {
     auto caller =
       util::getenv_opt("HC_TERMINAL_ID").value_or(util::getenv_opt("HERDR_TERMINAL").value_or(""));
@@ -315,7 +329,7 @@ auto guard_worktree_removal(ProcessRunner &runner, std::filesystem::path const &
         return err(ExitCode::refused, *error);
       }
     }
-    scan = scan_live_agents(runner, root, land_output != nullptr);
+    scan = rescan_after_close(land_output != nullptr);
   }
   for (const auto &tab : scan.occupied) {
     scan.problems.push_back(tab.label);
@@ -332,7 +346,7 @@ auto guard_worktree_removal(ProcessRunner &runner, std::filesystem::path const &
       return err(ExitCode::refused, *failure + "; worktree retained");
     }
     // A successful terminal command does not establish that its agent exited.
-    scan = scan_live_agents(runner, root, false);
+    scan = rescan_after_close(false);
     for (const auto &tab : scan.occupied) {
       scan.problems.push_back(tab.label);
     }
@@ -351,7 +365,10 @@ auto supervise_land(ProcessRunner &runner, std::filesystem::path const &root,
     return std::nullopt;
   }
   auto scan = scan_live_agents(runner, root, true);
-  if (!scan.problems.empty() || scan.self_tab.empty()) {
+  if (!scan.problems.empty()) {
+    return err(ExitCode::refused, util::join(scan.problems, ", "));
+  }
+  if (scan.self_tab.empty()) {
     return std::nullopt;
   }
   auto main_root = GitClient(runner, root).main_root();
@@ -374,7 +391,8 @@ auto supervise_land(ProcessRunner &runner, std::filesystem::path const &root,
                "env",
                "SHIPKIT_LAND_PARENT=" + scan.self_tab,
                "SHIPKIT_LAND_WORKTREE=" + root.string()};
-  for (auto key : {"PATH", "XDG_STATE_HOME", "PLAN_ID"}) {
+  for (auto key :
+       {"PATH", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "PLAN_ID", "GH_HOST", "SSH_AUTH_SOCK"}) {
     if (auto value = util::getenv_opt(key)) {
       spec.argv.push_back(std::string(key) + "=" + *value);
     }
@@ -382,9 +400,8 @@ auto supervise_land(ProcessRunner &runner, std::filesystem::path const &root,
   spec.argv.insert(spec.argv.end(), command.begin(), command.end());
   spec.stream_output = true;
   auto run = runner.run(spec);
-  if (run.exit_code != 0) {
-    return err(ExitCode::refused, "independent Herdr landing command failed: "
-                                    + util::truncate_for_error(run.stderr_str, 200));
+  if (run.exit_code < 0 || run.timed_out) {
+    return err(ExitCode::refused, "independent Herdr landing command did not finish");
   }
   return std::optional<int>{run.exit_code};
 }

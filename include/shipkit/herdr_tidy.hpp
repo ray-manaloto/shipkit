@@ -32,6 +32,7 @@ struct OccupiedTab {
 struct LiveAgents {
   std::vector<OccupiedTab> occupied;
   std::string self_tab;
+  std::size_t native_occupants = 0;
   int self_pid = 0;
   int terminal_pid = 0;
   std::vector<std::string> problems;

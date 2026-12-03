@@ -93,7 +93,11 @@ auto run_pr_land(ProcessRunner &runner, PrLandOptions const &opts, std::ostream 
   }
   auto const &cfg = *cfg_res;
 
-  GitHubClient gh(runner, wt_path);
+  if (!runner.find_in_path("shipkit-land-gh")) {
+    return err(ExitCode::refused,
+               "install the repository-scoped shipkit-land-gh helper before landing");
+  }
+  GitHubClient gh(runner, wt_path, "shipkit-land-gh");
   auto repo_res = gh.detect_repo();
   if (!repo_res.has_value()) {
     return std::unexpected(repo_res.error());

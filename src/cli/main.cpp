@@ -226,7 +226,7 @@ auto main(int argc, char **argv) -> int {
     return rc;
   }
 
-  shipkit::SystemProcessRunner runner;
+  shipkit::SystemProcessRunner runner(pr_land->parsed());
   std::ostringstream sink;
   std::ostream &out = json_out ? static_cast<std::ostream &>(sink) : std::cout;
   std::ostream &err_out = json_out ? static_cast<std::ostream &>(sink) : std::cerr;

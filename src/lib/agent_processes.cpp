@@ -121,6 +121,7 @@ void scan_agent_processes(ProcessRunner &runner, std::filesystem::path const &ro
       }
       if (!(allow_self && !scan.self_tab.empty()
             && belongs_to(pid, scan.terminal_pid, scan.self_pid))) {
+        ++scan.native_occupants;
         scan.problems.push_back(name + " (PID " + std::to_string(pid) + ")");
       }
     }

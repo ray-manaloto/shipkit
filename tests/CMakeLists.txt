@@ -17,7 +17,7 @@ if(HERDR_CLI AND Python3_Interpreter_FOUND)
     NAME shipkit-self-land
     COMMAND
       "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/self_land.py"
-      "$<TARGET_FILE:shipkit>" "${HERDR_CLI}"
+      "$<TARGET_FILE:shipkit>" "${HERDR_CLI}" "${CMAKE_CXX_COMPILER}"
   )
   set_tests_properties(shipkit-self-land PROPERTIES TIMEOUT 75)
 endif()

@@ -78,7 +78,7 @@ struct IssueInfo {
 
 class GitHubClient {
 public:
-  GitHubClient(ProcessRunner &runner, std::filesystem::path cwd);
+  GitHubClient(ProcessRunner &runner, std::filesystem::path cwd, std::string executable = "gh");
 
   [[nodiscard]] auto gh_retry(std::vector<std::string> args) const -> Result<std::string>;
   [[nodiscard]] auto gh_once(std::vector<std::string> args) const -> Result<std::string>;
@@ -127,6 +127,7 @@ public:
 private:
   ProcessRunner &runner_;
   std::filesystem::path cwd_;
+  std::string executable_;
 };
 
 [[nodiscard]] auto extract_workflow_job_names(std::string_view yaml_text)

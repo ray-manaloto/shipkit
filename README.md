@@ -32,6 +32,8 @@ output, other skips and neutral conclusions prevent READY. This flag takes prece
 Shipkit checks Herdr tabs and local agent processes immediately before removing a worktree.
 An occupied worktree or an incomplete scan stops removal. When an agent lands its own
 worktree, a separate Herdr terminal in the main checkout closes the calling tab, scans again, and completes removal.
+Landing requires `shipkit-land-gh` on the caller and worker PATH. It accepts GitHub CLI arguments, authenticates each call for the current repository, and returns gh's output and exit status. A failed lookup leaves the caller and worktree in place.
+
 `--force-live-tabs` saves the named tabs' resume IDs in the Shipkit state directory before interrupting and closing them.
 For each tab, Shipkit runs `mise run -q roll:session <tab-id>` from the user's home directory to resolve its current session. If the resolver is unavailable or returns an invalid ID, Shipkit retains the tabs and worktree.
 Removal still requires a successful scan with no remaining occupants. Wrappers can use `pr land --print-self-tab`

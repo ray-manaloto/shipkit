@@ -130,11 +130,42 @@ auto is_executable_file(std::filesystem::path const &p) -> bool {
   return ::access(p.c_str(), X_OK) == 0;
 }
 
-auto build_env(std::vector<std::string> const &unset_env,
+auto build_env(bool landing, std::vector<std::string> const &unset_env,
                std::vector<std::pair<std::string, std::string>> const &set_env)
   -> std::vector<std::string> {
   std::unordered_map<std::string, std::string> env_map;
-  if (environ != nullptr) {
+  if (landing) {
+    // A landing spans independent terminals. Each GitHub call obtains its own
+    // scoped credentials. Local hooks and Herdr get only their runtime context.
+    for (auto key : {"MISE_ENV",
+                     "container",
+                     "HOME",
+                     "USER",
+                     "LOGNAME",
+                     "PATH",
+                     "TMPDIR",
+                     "LANG",
+                     "LC_ALL",
+                     "XDG_RUNTIME_DIR",
+                     "XDG_CONFIG_HOME",
+                     "XDG_STATE_HOME",
+                     "XDG_DATA_HOME",
+                     "HC_SESSION",
+                     "HC_SOCKET",
+                     "HC_TERMINAL_ID",
+                     "HERDR_TERMINAL",
+                     "SHIPKIT_LAND_PARENT",
+                     "SHIPKIT_LAND_WORKTREE",
+                     "PLAN_ID",
+                     "GH_HOST",
+                     "SSH_AUTH_SOCK",
+                     "SSL_CERT_FILE",
+                     "NODE_EXTRA_CA_CERTS"}) {
+      if (auto value = util::getenv_opt(key)) {
+        env_map.emplace(key, *value);
+      }
+    }
+  } else if (environ != nullptr) {
     for (char **it = environ; *it != nullptr; ++it) {
       std::string_view entry{*it};
       auto eq = entry.find('=');
@@ -244,7 +275,7 @@ auto SystemProcessRunner::run(ProcessSpec const &spec) -> ProcessResult {
     }
   }
 
-  auto env_storage = build_env(spec.unset_env, spec.set_env);
+  auto env_storage = build_env(landing_, spec.unset_env, spec.set_env);
   std::vector<char *> envp;
   envp.reserve(env_storage.size() + 1);
   for (auto &s : env_storage) {

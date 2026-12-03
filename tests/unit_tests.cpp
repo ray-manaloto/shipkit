@@ -96,7 +96,7 @@ public:
   using Handler = std::function<shipkit::ProcessResult(shipkit::ProcessSpec const &)>;
 
   Handler handler;
-  std::vector<std::string> tools_on_path{"git", "gh", "hc", "sh", "hk"};
+  std::vector<std::string> tools_on_path{"git", "gh", "shipkit-land-gh", "hc", "sh", "hk"};
   std::vector<std::vector<std::string>> recorded;
   shipkit::SystemProcessRunner real;
 
@@ -269,6 +269,7 @@ suite shipkit_tests = [] {
     for (bool shutdown_succeeds : {false, true}) {
       MockRunner runner;
       bool stopped = false;
+      int remaining_scans = 1;
       bool kill_requested = false;
       bool close_requested = false;
       runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
@@ -278,7 +279,7 @@ suite shipkit_tests = [] {
         if (spec.argv[1] == "ls") {
           return {
             0,
-            stopped
+            stopped && remaining_scans-- <= 0
               ? "[]"
               : R"([{"address":"fixture","agent":"codex","state":"live","where":"space / caller"}])",
             "", false};
@@ -1007,7 +1008,13 @@ jobs:
     (void)git_cmd(real_runner, main_repo, {"push", "-q", "origin", "main"});
     (void)git_cmd(real_runner, main_repo, {"reset", "--hard", "HEAD~1"});
 
-    runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+    runner.handler = [&](shipkit::ProcessSpec const &request) -> shipkit::ProcessResult {
+      auto spec = request;
+      if (spec.argv.front() == "shipkit-land-gh") {
+        spec.argv.front() = "gh";
+      } else {
+        expect(spec.argv.front() != "gh");
+      }
       if (spec.argv[0] == "hc" && spec.argv[1] == "ls") {
         return {0, "[]", "", false};
       }
@@ -1041,6 +1048,10 @@ jobs:
     shipkit::PrLandOptions land_opts;
     land_opts.cwd = feature;
     land_opts.no_herdr_tidy = true;
+    auto missing_helper = shipkit::run_pr_land(runner, land_opts, out, err_out);
+    expect(!missing_helper
+           && missing_helper.error().message.find("shipkit-land-gh") != std::string::npos);
+    runner.tools_on_path.emplace_back("shipkit-land-gh");
     auto blocked = shipkit::run_pr_land(runner, land_opts, out, err_out);
     expect(!blocked.has_value() && blocked.error().code == shipkit::ExitCode::refused);
 
