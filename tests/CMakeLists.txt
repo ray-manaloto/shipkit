@@ -11,8 +11,9 @@ target_compile_options(
 add_test(NAME shipkit-tests COMMAND shipkit-tests)
 
 find_program(HERDR_CLI hc)
+find_program(BETTERLEAKS_CLI betterleaks)
 find_package(Python3 QUIET COMPONENTS Interpreter)
-if(HERDR_CLI AND Python3_Interpreter_FOUND)
+if(HERDR_CLI AND BETTERLEAKS_CLI AND Python3_Interpreter_FOUND)
   add_test(
     NAME shipkit-self-land
     COMMAND

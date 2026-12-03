@@ -275,13 +275,20 @@ auto main(int argc, char **argv) -> int {
   }
 
   if (pr_land->parsed()) {
+    auto refuse = [&](std::string message) {
+      if (json_out) {
+        emit_json_err({shipkit::ExitCode::refused, message});
+      } else {
+        std::cerr << "pr:land: " << message << '\n';
+      }
+      return static_cast<int>(shipkit::ExitCode::refused);
+    };
     if (auto host = shipkit::util::getenv_opt("GH_HOST");
         host
         && host->find_first_not_of(
              "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-:[]")
              != std::string::npos) {
-      std::cerr << "pr:land: GH_HOST must contain only a hostname and optional port\n";
-      return static_cast<int>(shipkit::ExitCode::refused);
+      return refuse("GH_HOST must contain only a hostname and optional port");
     }
     land_opts.stream_output = !json_out;
     if (opt_land_pr->count() > 0) {
@@ -299,8 +306,7 @@ auto main(int argc, char **argv) -> int {
     if (land_opts.cwd.empty()) {
       land_opts.cwd = std::filesystem::current_path(cwd_error);
       if (cwd_error) {
-        std::cerr << "pr:land: cannot determine current working directory\n";
-        return static_cast<int>(shipkit::ExitCode::refused);
+        return refuse("cannot determine current working directory");
       }
     }
     shipkit::GitClient git(runner, land_opts.cwd);
@@ -311,16 +317,14 @@ auto main(int argc, char **argv) -> int {
       && shipkit::util::normalize_path(*root) != shipkit::util::normalize_path(*main_root);
     if (land_self_tab) {
       if (!root || !main_root) {
-        std::cerr << "pr:land: cannot identify the linked worktree\n";
-        return static_cast<int>(shipkit::ExitCode::refused);
+        return refuse("cannot identify the linked worktree");
       }
       if (!linked) {
         return 0;
       }
       auto scan = shipkit::scan_live_agents(runner, *root, true);
       if (!scan.problems.empty()) {
-        std::cerr << shipkit::util::join(scan.problems, ", ") << '\n';
-        return static_cast<int>(shipkit::ExitCode::refused);
+        return refuse(shipkit::util::join(scan.problems, ", "));
       }
       std::cout << scan.self_tab << '\n';
       return 0;

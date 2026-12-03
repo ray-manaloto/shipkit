@@ -1,5 +1,7 @@
 #include "shipkit/git.hpp"
 
+#include <algorithm>
+#include <unistd.h>
 #include <charconv>
 #include <string>
 #include <utility>
@@ -518,10 +520,73 @@ auto GitClient::worktree_add(std::filesystem::path const &wt_dir, std::string_vi
   return {};
 }
 
+namespace {
+
+auto preflight_retirement(GitClient const &git, std::filesystem::path const &root, bool force)
+  -> Result<void> {
+  auto entries = git.list_worktrees();
+  if (!entries || entries->empty()) {
+    return err(ExitCode::refused, "cannot verify registered worktrees before closing tabs");
+  }
+  auto match = std::ranges::find_if(*entries, [&](auto const &entry) {
+    return util::normalize_path(entry.path) == util::normalize_path(root);
+  });
+  if (match == entries->end() || match == entries->begin() || match->bare || match->prunable
+      || match->locked) {
+    return err(ExitCode::refused, "target must be a registered, unlocked linked worktree");
+  }
+  auto admin = git.git({"rev-parse", "--absolute-git-dir"}, {}, root);
+  auto common = git.common_dir();
+  if (!admin || !common || std::filesystem::path(*admin).parent_path() != *common / "worktrees") {
+    return err(ExitCode::refused, "cannot verify target worktree administration directory");
+  }
+  std::error_code ec;
+  auto writable = [](auto const &dir) { return access(dir.c_str(), W_OK | X_OK) == 0; };
+  for (auto const &tree : {root, std::filesystem::path(*admin)}) {
+    if (!writable(tree.parent_path()) || !writable(tree)) {
+      return err(ExitCode::refused, "cannot remove directory: " + tree.string());
+    }
+    for (std::filesystem::recursive_directory_iterator it(tree, ec), end; it != end && !ec;
+         it.increment(ec)) {
+      auto const &path = it->path();
+      if (tree != root && (path.extension() == ".lock" || path.filename() == "locked")) {
+        return err(ExitCode::refused, "Git lock prevents retirement: " + path.string());
+      }
+      auto status = it->symlink_status(ec);
+      if (ec || (std::filesystem::is_directory(status) && !writable(path))) {
+        return err(ExitCode::refused, "cannot inspect or remove directory: " + path.string());
+      }
+    }
+    if (ec) {
+      return err(ExitCode::refused, "cannot inspect directory before removal: " + ec.message());
+    }
+  }
+  for (auto const *lock : {"index.lock", "config.lock", "packed-refs.lock", "HEAD.lock"}) {
+    if (std::filesystem::exists(*common / lock, ec) || ec) {
+      return err(ExitCode::refused, std::string("cannot retire tabs with Git lock: ") + lock);
+    }
+  }
+  if (!force) {
+    auto dirty = git.git(
+      {"status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"}, {}, root);
+    auto modules =
+      git.git({"ls-files", "--stage", "--", ":(attr:builtin_objectmode=160000)"}, {}, root);
+    if (!dirty || !dirty->empty() || !modules || !modules->empty()) {
+      return err(ExitCode::refused,
+                 "cannot verify a clean worktree without submodules before closing tabs");
+    }
+  }
+  return {};
+}
+
+} // namespace
+
 auto GitClient::worktree_remove(std::filesystem::path const &wt_dir, bool force,
                                 std::ostream *land_output, bool force_live_tabs) const
   -> Result<void> {
-  if (auto guard = guard_worktree_removal(runner_, wt_dir, land_output, force_live_tabs); !guard) {
+  auto preflight = [&] { return preflight_retirement(*this, wt_dir, force); };
+  if (auto guard = guard_worktree_removal(runner_, wt_dir, land_output, force_live_tabs, preflight);
+      !guard) {
     return guard;
   }
   std::vector<std::string> args{"worktree", "remove"};

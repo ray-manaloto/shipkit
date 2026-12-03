@@ -35,7 +35,7 @@ All commands accept `--json` for structured output.
 | `shipkit pr land` | Verify merge + `post-task-learn`, ff-pull base, `land:post`, keep `.planning`, remove worktree, `herdr tidy` | `--pr <n>`, `--skip-learn-check`, `--base <ref>`, `--force-live-tabs`, `--print-self-tab` |
 | `shipkit herdr tidy` | List or close finished Herdr agent tabs whose worktree is gone | `--apply`, `--cwd <dir>`, `--keep <csv>` |
 
-Install `shipkit-land-gh` on the landing PATH. This executable accepts GitHub CLI arguments and obtains repository-scoped credentials at each call. The handoff worker needs access to the same executable.
+Self-land requires `betterleaks` on PATH to verify the Herdr handoff. Install `shipkit-land-gh` on the landing PATH. This executable accepts GitHub CLI arguments and obtains repository-scoped credentials at each call. The handoff worker needs access to the same executable.
 
 To stop other agents with `--force-live-tabs`, install the user-global `roll:session` mise task. Shipkit records the live session ID of every named tab before it interrupts the first one.
 

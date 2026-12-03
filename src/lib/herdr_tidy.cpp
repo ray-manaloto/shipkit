@@ -188,12 +188,10 @@ auto scan_live_agents(ProcessRunner &runner, std::filesystem::path const &root, 
       if (tab.address.find_first_of("/:") != std::string::npos || tab.state == "finished") {
         continue;
       }
-      // Plain shell terminals may have no detected agent. ps covers local native agents.
-      if (!is_managed_agent(tab.agent)) {
-        continue;
-      }
+      bool managed = is_managed_agent(tab.agent);
       auto name = tab_name_from_where(tab.where);
-      std::string label = (name.empty() ? tab.agent : name) + " (" + tab.address + ")";
+      std::string label =
+        (name.empty() ? (managed ? tab.agent : "terminal") : name) + " (" + tab.address + ")";
       ProcessSpec spec;
       spec.argv = {"hc", "get", tab.address, "--json"};
       spec.timeout = std::chrono::seconds{10};
@@ -214,8 +212,11 @@ auto scan_live_agents(ProcessRunner &runner, std::filesystem::path const &root, 
         cwd = detail.foreground->cwd;
         pid = detail.foreground->pid;
       }
-      if (!util::is_inside(cwd, root) && detail.pid > 0 && !detail.argv.empty()
-          && is_managed_agent(std::filesystem::path(detail.argv.front()).filename().string())) {
+      if (!util::is_inside(cwd, root) && detail.pid > 0
+          && (!managed
+              || (!detail.argv.empty()
+                  && is_managed_agent(
+                    std::filesystem::path(detail.argv.front()).filename().string())))) {
         auto native_cwd = process_cwd(detail.pid);
         if (!native_cwd) {
           scan.problems.push_back("Herdr scan failed for " + label + ": "
@@ -232,7 +233,11 @@ auto scan_live_agents(ProcessRunner &runner, std::filesystem::path const &root, 
         continue;
       }
       if (util::is_inside(cwd, root)) {
-        if (allow_self && me == tab.address) {
+        if (!managed) {
+          // A foreground shell PID also covers builtins and shells with background jobs.
+          scan.problems.push_back(label
+                                  + ": terminal occupies worktree; move it or close it first");
+        } else if (allow_self && me == tab.address) {
           scan.self_tab = tab.address;
           scan.self_pid = pid;
           scan.terminal_pid = detail.pid;
@@ -252,7 +257,8 @@ auto scan_live_agents(ProcessRunner &runner, std::filesystem::path const &root, 
 }
 
 auto guard_worktree_removal(ProcessRunner &runner, std::filesystem::path const &root,
-                            std::ostream *land_output, bool force_live_tabs) -> Result<void> {
+                            std::ostream *land_output, bool force_live_tabs,
+                            std::function<Result<void>()> const &preflight) -> Result<void> {
   auto scan = scan_live_agents(runner, root, land_output != nullptr);
   auto rescan_after_close = [&](bool allow_self) {
     // Herdr can finish removing a terminal before the OS reaps its agent.
@@ -316,6 +322,11 @@ auto guard_worktree_removal(ProcessRunner &runner, std::filesystem::path const &
     if (!append_retirement_log(log_path, log.str())) {
       return err(ExitCode::refused, "cannot persist tab resume IDs; worktree retained");
     }
+    if (preflight) {
+      if (auto ready = preflight(); !ready) {
+        return ready;
+      }
+    }
     std::cerr << "Resume IDs saved in " << log_path << '\n';
     for (const auto &tab : scan.occupied) {
       ProcessSpec interrupt;
@@ -338,6 +349,11 @@ auto guard_worktree_removal(ProcessRunner &runner, std::filesystem::path const &
     if (!util::getenv_opt("SHIPKIT_LAND_PARENT")) {
       return err(ExitCode::refused,
                  "self-land requires an independent Herdr landing terminal; worktree retained");
+    }
+    if (preflight) {
+      if (auto ready = preflight(); !ready) {
+        return ready;
+      }
     }
     *land_output
       << "pr:land: closing this tab before worktree removal; run new work in a fresh tab\n"

@@ -48,6 +48,13 @@ def check(root, shipkit, hc, compiler):
     )
     run("git", "clone", "-q", "origin", "main")
     run("git", "worktree", "add", "-q", "-b", "wt/fixture", topic, cwd=main)
+    invalid = subprocess.run(
+        [shipkit, "pr", "land", "--json"], cwd=topic, env={**env, "GH_HOST": "invalid/host"},
+        capture_output=True, text=True, timeout=10,
+    )
+    assert invalid.returncode == 3
+    refusal = json.loads(invalid.stdout)
+    assert refusal["ok"] is False and refusal["exit_code"] == 3 and "GH_HOST" in refusal["error"]
     sha = run("git", "rev-parse", "HEAD", cwd=topic)
     if sys.platform.startswith("linux"):
         versioned = root / "claude/versions/2.1.335"
@@ -156,6 +163,18 @@ GH_HOST="${fixture_origin}fixture-user:fixture-pass@example.invalid" "$1" pr lan
 "$1" pr land --pr 1 > "$2/denied.log" 2>&1 && exit 19
 test -d "$2/topic" || exit 20
 touch "$2/usable"
+git worktree lock "$2/topic" || exit 21
+"$1" pr land --pr 1 > "$2/locked.log" 2>&1 && exit 22
+git worktree unlock "$2/topic" || exit 23
+admin=$(git rev-parse --absolute-git-dir)
+touch "$admin/index.lock"
+"$1" pr land --pr 1 > "$2/index-lock.log" 2>&1 && exit 24
+unlink "$admin/index.lock"
+mkdir "$2/topic/readonly"
+chmod 500 "$2/topic/readonly"
+"$1" pr land --pr 1 > "$2/permissions.log" 2>&1 && exit 25
+chmod 700 "$2/topic/readonly"
+rmdir "$2/topic/readonly"
 "$1" pr land --pr 1 --no-audit-warn > "$2/land.log" 2>&1
 touch "$2/resumed"
 """
@@ -171,7 +190,7 @@ touch "$2/resumed"
                 "--cwd",
                 topic,
                 "--timeout",
-                "30",
+                "60",
                 "--",
                 agent,
                 "-c",
@@ -181,7 +200,7 @@ touch "$2/resumed"
                 root,
             ],
             env=env,
-            timeout=40,
+            timeout=65,
             check=False,
         )
         deadline = time.monotonic() + 10
@@ -196,6 +215,9 @@ touch "$2/resumed"
         rejected = (root / "invalid-host.log").read_text()
         assert "GH_HOST must contain only a hostname" in rejected and "fixture-pass" not in rejected
         assert "scoped credential helper exited with status 4" in (root / "denied.log").read_text()
+        assert "unlocked linked worktree" in (root / "locked.log").read_text()
+        assert "Git lock" in (root / "index-lock.log").read_text()
+        assert "cannot inspect or remove directory" in (root / "permissions.log").read_text()
         trace = (root / "land.log").read_text()
         assert not (root / "resumed").exists(), trace
         assert not topic.exists(), trace

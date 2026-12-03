@@ -46,7 +46,8 @@ void scan_agent_processes(ProcessRunner &runner, std::filesystem::path const &ro
                                     bool allow_self) -> LiveAgents;
 
 [[nodiscard]] auto guard_worktree_removal(ProcessRunner &runner, std::filesystem::path const &root,
-                                          std::ostream *land_output, bool force_live_tabs = false)
+                                          std::ostream *land_output, bool force_live_tabs = false,
+                                          std::function<Result<void>()> const &preflight = {})
   -> Result<void>;
 
 [[nodiscard]] auto supervise_land(ProcessRunner &runner, std::filesystem::path const &root,
