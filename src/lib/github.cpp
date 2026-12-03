@@ -983,6 +983,11 @@ auto GitHubClient::docs_only_verdict(std::string_view repo, std::string_view hea
   }
   auto const run = std::to_string(job.run_id);
   auto const attempt = std::to_string(job.run_attempt);
+  auto status =
+    gh_once({"api", actions + "runs/" + run + "/attempts/" + attempt, "--jq", ".status"});
+  if (!status || util::trim(*status) != "completed") {
+    return DocsOnlyVerdict::pending;
+  }
   auto jobs = gh_once({"api", "--paginate", "--slurp",
                        actions + "runs/" + run + "/attempts/" + attempt + "/jobs?per_page=100"});
   if (!jobs) {
@@ -1012,11 +1017,6 @@ auto GitHubClient::docs_only_verdict(std::string_view repo, std::string_view hea
     }
   }
   if (changes_id == 0) {
-    return DocsOnlyVerdict::pending;
-  }
-  auto status =
-    gh_once({"api", actions + "runs/" + run + "/attempts/" + attempt, "--jq", ".status"});
-  if (!status || util::trim(*status) != "completed") {
     return DocsOnlyVerdict::pending;
   }
   auto logs = gh_once({"run", "view", run, "--repo", std::string(repo), "--attempt", attempt,

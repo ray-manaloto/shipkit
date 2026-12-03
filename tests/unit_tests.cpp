@@ -671,6 +671,7 @@ jobs:
            {"neutral", "success", "success", "true", 7, 1, true, false},
            {"skipped", "success", "success", "true", 7, 1, true, true, 1},
            {"skipped", "success", "success", "true", 7, 1, true, true, 0, true, 1},
+           {"skipped", "success", "failure", "true", 7, 1, true, false, 0, true, 1},
            {"skipped", "success", "success", "true", 7, 1, true, false, 0, true, 2},
            {"skipped", "success", "success", "true", 7, 1, true, false, 0, true, 0, "Other step"},
            {"skipped", "success", "success", "false", 7, 1, true, false, 1},
@@ -725,7 +726,8 @@ jobs:
       };
       auto result = shipkit::run_pr_ship(runner, ship_opts, poll_output, err_out);
       if (row.unfinished_polls > 0) {
-        expect(polls == 2 && log_reads == 2 - row.unfinished_polls);
+        expect(polls == 2);
+        expect(log_reads == (row.changes == "success" ? 2 - row.unfinished_polls : 0));
         expect(poll_output.str().find("required 0/2 complete") != std::string::npos);
       }
       if (row.unavailable_polls > 0) {
