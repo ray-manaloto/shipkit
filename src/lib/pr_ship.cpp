@@ -325,43 +325,37 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
       }
     }
 
-    std::size_t total = 0;
+    auto const &names =
+      req.source == RequiredChecks::Source::head_check_runs ? ordered_names : req.checks;
+    auto const total = names.size();
     std::size_t done_n = 0;
     failed.clear();
     not_started.clear();
-
-    if (req.source == RequiredChecks::Source::head_check_runs) {
-      total = ordered_names.size();
-      if (total == 0) {
-        not_started.emplace_back("any check run on head");
-      } else {
-        for (auto const &name : ordered_names) {
-          auto const *cr = newest_by_name[name];
-          if (cr->status != "completed") {
-            continue;
-          }
-          ++done_n;
-          if (!is_check_passing(cr->conclusion, allow_skipped)) {
-            failed.push_back(name);
-          }
-        }
+    if (names.empty() && req.source == RequiredChecks::Source::head_check_runs) {
+      not_started.emplace_back("any check run on head");
+    }
+    for (auto const &name : names) {
+      auto it = newest_by_name.find(name);
+      if (it == newest_by_name.end()) {
+        not_started.push_back(name);
+        continue;
       }
-    } else {
-      total = req.checks.size();
-      for (auto const &name : req.checks) {
-        auto it = newest_by_name.find(name);
-        if (it == newest_by_name.end()) {
-          not_started.push_back(name);
-          continue;
+      auto const &check = *it->second;
+      if (check.status != "completed") {
+        continue;
+      }
+      ++done_n;
+      bool passing =
+        is_check_passing(check.conclusion, allow_skipped && !opts.allow_docs_only_skips);
+      if (opts.allow_docs_only_skips && check.conclusion == "skipped") {
+        auto proof = gh.is_docs_only_skip(repo_res->name_with_owner, head, check);
+        if (!proof) {
+          return std::unexpected(proof.error());
         }
-        auto const *cr = it->second;
-        if (cr->status != "completed") {
-          continue;
-        }
-        ++done_n;
-        if (!is_check_passing(cr->conclusion, allow_skipped)) {
-          failed.push_back(name);
-        }
+        passing = *proof;
+      }
+      if (!passing) {
+        failed.push_back(name);
       }
     }
 

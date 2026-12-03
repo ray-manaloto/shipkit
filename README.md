@@ -5,7 +5,7 @@ Shared PR ship/land, `wt/*` worktree lifecycle, branch audit, and Herdr tab clea
 ## Install
 
 ```sh
-mise use -g "github:ray-manaloto/shipkit@0.1.2"
+mise use -g "github:ray-manaloto/shipkit@0.1.3"
 ```
 
 ## Subcommands
@@ -16,6 +16,12 @@ mise use -g "github:ray-manaloto/shipkit@0.1.2"
 - `shipkit worktree rm <slug>` — remove sibling `<repo>-<slug>` and delete `wt/<slug>`.
 - `shipkit worktree audit` — classify local branches/worktrees (`--prune-merged`, `--doctor`).
 - `shipkit herdr tidy` — list or close finished Herdr agent tabs whose worktree is gone.
+
+Use `--allow-docs-only-skips` when the workflow's successful `Changes` job echoes
+its `docs_only=true` output in the `Classify changed paths` step. Shipkit checks
+the skipped job's head SHA, workflow run and attempt. Missing evidence, other
+skips and neutral conclusions prevent READY. This flag takes precedence over
+`--allow-skipped` and `allow_skipped_checks`. By default, only success passes.
 
 ## Build and Test
 

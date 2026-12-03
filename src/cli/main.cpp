@@ -123,6 +123,8 @@ auto main(int argc, char **argv) -> int {
                         ->default_val(60)
                         ->check(CLI::Range(1, 600));
   pr_ship->add_option("--required", ship_required_csv, "Comma-separated required check names");
+  pr_ship->add_flag("--allow-docs-only-skips", ship_opts.allow_docs_only_skips,
+                    "Accept skipped jobs only with same-run docs-only evidence");
   pr_ship->add_flag("--allow-skipped", ship_opts.allow_skipped_checks,
                     "Treat skipped and neutral check conclusions as passing");
   pr_ship->add_option("--author-email", ship_author_email,

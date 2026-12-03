@@ -83,6 +83,7 @@ struct GhWorkflowsPageJson {
 };
 
 struct GhCheckRunItemJson {
+  std::int64_t id = 0;
   std::string name;
   std::string status;
   std::optional<std::string> conclusion;
@@ -90,6 +91,20 @@ struct GhCheckRunItemJson {
 
 struct GhCheckRunsPageJson {
   std::optional<std::vector<GhCheckRunItemJson>> check_runs;
+};
+
+struct ActionsJob {
+  std::int64_t id = 0;
+  std::int64_t run_id = 0;
+  std::int64_t run_attempt = 0;
+  std::string head_sha;
+  std::string name;
+  std::string status;
+  std::optional<std::string> conclusion;
+};
+
+struct ActionsJobsPage {
+  std::vector<ActionsJob> jobs;
 };
 
 struct GhPrCommentJson {
@@ -937,10 +952,85 @@ auto GitHubClient::fetch_check_runs(std::string_view repo, std::string_view head
   std::vector<CheckRun> runs;
   for (auto const &page : pages) {
     for (auto const &cr : *page.check_runs) {
-      runs.push_back(CheckRun{cr.name, cr.status, cr.conclusion.value_or("")});
+      runs.push_back(CheckRun{cr.name, cr.status, cr.conclusion.value_or(""), cr.id});
     }
   }
   return runs;
+}
+
+auto GitHubClient::is_docs_only_skip(std::string_view repo, std::string_view head_sha,
+                                     CheckRun const &check) const -> Result<bool> {
+  if (check.status != "completed" || check.conclusion != "skipped" || check.id <= 0) {
+    return false;
+  }
+  auto const actions = "repos/" + std::string(repo) + "/actions/";
+  auto job_json = gh_once({"api", actions + "jobs/" + std::to_string(check.id)});
+  if (!job_json) {
+    return std::unexpected(job_json.error());
+  }
+  constexpr glz::opts kOpts{.error_on_unknown_keys = false};
+  detail::ActionsJob job;
+  if (glz::read<kOpts>(job, *job_json) || job.id != check.id || job.name != check.name
+      || job.status != "completed" || job.conclusion != "skipped" || job.head_sha != head_sha
+      || job.run_id <= 0 || job.run_attempt <= 0) {
+    return false;
+  }
+  auto const run = std::to_string(job.run_id);
+  auto const attempt = std::to_string(job.run_attempt);
+  auto jobs = gh_once({"api", "--paginate", "--slurp",
+                       actions + "runs/" + run + "/attempts/" + attempt + "/jobs?per_page=100"});
+  if (!jobs) {
+    return std::unexpected(jobs.error());
+  }
+  std::vector<detail::ActionsJobsPage> pages;
+  if (glz::read<kOpts>(pages, *jobs)) {
+    return false;
+  }
+  std::int64_t changes_id = 0;
+  for (auto const &page : pages) {
+    for (auto const &candidate : page.jobs) {
+      if (candidate.name != "Changes") {
+        continue;
+      }
+      if (changes_id != 0 || candidate.id <= 0 || candidate.run_id != job.run_id
+          || candidate.run_attempt != job.run_attempt || candidate.head_sha != head_sha
+          || candidate.status != "completed" || candidate.conclusion != "success") {
+        return false;
+      }
+      changes_id = candidate.id;
+    }
+  }
+  if (changes_id == 0) {
+    return false;
+  }
+  auto logs = gh_once({"run", "view", run, "--repo", std::string(repo), "--attempt", attempt,
+                       "--job", std::to_string(changes_id), "--log"});
+  if (!logs) {
+    return std::unexpected(logs.error());
+  }
+  // The classifier writes the same key/value lines to stdout and GITHUB_OUTPUT.
+  // gh prefixes each log record with job, step and a UTC timestamp.
+  bool found = false;
+  for (auto const &raw : util::split_lines(*logs)) {
+    constexpr std::string_view prefix = "Changes\tClassify changed paths\t";
+    std::string_view line(raw);
+    if (!line.starts_with(prefix)) {
+      continue;
+    }
+    line.remove_prefix(prefix.size());
+    auto const space = line.find(' ');
+    if (space == std::string_view::npos || !line.substr(0, space).ends_with("Z")) {
+      continue;
+    }
+    auto const record = line.substr(space + 1);
+    if (record.starts_with("docs_only=")) {
+      if (found || record != "docs_only=true") {
+        return false;
+      }
+      found = true;
+    }
+  }
+  return found;
 }
 
 auto GitHubClient::listen_pr_events(std::string_view pr_url, std::string_view timeout) const

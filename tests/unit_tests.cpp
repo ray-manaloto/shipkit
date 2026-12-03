@@ -616,6 +616,66 @@ jobs:
     expect(ship_res->required_source == "head-check-runs");
     expect(ship_res->ready_command.find("--match-head-commit " + head) != std::string::npos);
 
+    struct VerdictCase {
+      std::string check;
+      std::string other;
+      std::string changes;
+      std::string output;
+      int run;
+      int attempt;
+      bool same_head;
+      bool green;
+    };
+    auto const existing_pr = runner.handler;
+    ship_opts.allow_docs_only_skips = true;
+    for (auto const &row : std::vector<VerdictCase>{
+           {"skipped", "success", "success", "true", 7, 1, true, true},
+           {"skipped", "success", "success", "false", 7, 1, true, false},
+           {"skipped", "success", "failure", "true", 7, 1, true, false},
+           {"skipped", "success", "success", "true", 8, 1, true, false},
+           {"skipped", "success", "success", "true", 7, 1, false, false},
+           {"skipped", "success", "success", "true", 7, 2, true, false},
+           {"success", "success", "", "", 0, 0, false, true},
+           {"skipped", "failure", "success", "true", 7, 1, true, false},
+           {"neutral", "success", "success", "true", 7, 1, true, false},
+         }) {
+      runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+        auto args = shipkit::util::join(spec.argv, " ");
+        auto ok = [](std::string json) -> shipkit::ProcessResult {
+          return {0, std::move(json), "", false};
+        };
+        if (args.find("/check-runs?") != std::string::npos) {
+          return ok(R"({"check_runs":[{"id":11,"name":"ci","status":"completed","conclusion":")"
+                    + row.check
+                    + R"("},{"id":12,"name":"tests","status":"completed","conclusion":")"
+                    + row.other + R"("}]})");
+        }
+        if (args == "gh api repos/ray-manaloto/demo/actions/jobs/11") {
+          return ok(
+            R"({"id":11,"name":"ci","status":"completed","conclusion":"skipped","run_id":7,"run_attempt":1,"head_sha":")"
+            + head + R"("})");
+        }
+        if (
+          args
+          == "gh api --paginate --slurp repos/ray-manaloto/demo/actions/runs/7/attempts/1/jobs?per_page=100") {
+          return ok(R"([{"jobs":[{"id":20,"name":"Changes","status":"completed","conclusion":")"
+                    + row.changes + R"(","run_id":)" + std::to_string(row.run)
+                    + R"(,"run_attempt":)" + std::to_string(row.attempt) + R"(,"head_sha":")"
+                    + (row.same_head ? head : "other") + R"("}]}])");
+        }
+        if (args == "gh run view 7 --repo ray-manaloto/demo --attempt 1 --job 20 --log") {
+          return ok("Changes\tClassify changed paths\t2026-12-03T00:00:00Z docs_only=" + row.output
+                    + "\n");
+        }
+        return existing_pr(spec);
+      };
+      auto result = shipkit::run_pr_ship(runner, ship_opts, out, err_out);
+      expect(row.green ? (result && result->verdict == "GREEN")
+                       : (!result && result.error().code == shipkit::ExitCode::check_failed))
+        << row.check << row.other << row.output
+        << (result ? result->verdict : result.error().message);
+    }
+
     // Simulate merge on origin/main and verify pr land refuses without learn review, then succeeds.
     (void)git_cmd(real_runner, main_repo, {"merge", "-q", "--no-ff", "-m", "merge #7", "wt/feat"});
     std::string merged_sha = git_cmd(real_runner, main_repo, {"rev-parse", "HEAD"});
