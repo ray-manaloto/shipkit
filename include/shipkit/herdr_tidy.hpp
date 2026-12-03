@@ -25,9 +25,8 @@ struct HerdrTerminal {
 struct OccupiedTab {
   std::string address;
   std::string label;
-  std::string resume_id;
-  int pid;
-  int terminal_pid;
+  int pid = 0;
+  int terminal_pid = 0;
 };
 
 struct LiveAgents {

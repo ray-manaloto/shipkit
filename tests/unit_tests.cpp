@@ -144,7 +144,7 @@ suite shipkit_tests = [] {
       bool removed = false;
       runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
         if (spec.argv[0] == "ps") {
-          return {0, "1 0 init\n", "", false};
+          return {0, "1 0 S init\n", "", false};
         }
         if (spec.argv[0] == "git") {
           removed = true;
@@ -177,7 +177,7 @@ suite shipkit_tests = [] {
 
   "forced removal records recoverable tabs before interrupt and checks their exit"_test = [] {
     for (std::string const mode :
-         {"success", "unknown-session", "failed-interrupt", "still-live"}) {
+         {"success", "unknown-session", "resume-option", "failed-interrupt", "still-live"}) {
       TempDir state("land-force");
       ScopedEnv state_env("XDG_STATE_HOME", state.path.string());
       MockRunner runner;
@@ -186,10 +186,12 @@ suite shipkit_tests = [] {
       runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
         auto const &args = spec.argv;
         if (args.front() == "ps") {
-          return {0, "1 0 init\n", "", false};
+          return {0, "1 0 S init\n", "", false};
         }
         if (args.front() == "mise") {
-          return {1, "", "", false};
+          expect(args.back() == "t2");
+          return {mode == "unknown-session" ? 1 : 0,
+                  mode == "resume-option" ? "--last" : "fixture-session", "", false};
         }
         if (args[1] == "ls") {
           return {0,
@@ -199,8 +201,7 @@ suite shipkit_tests = [] {
                   "", false};
         }
         if (args[1] == "get") {
-          std::string argv =
-            mode == "unknown-session" ? "[]" : R"(["codex","resume","fixture-session"])";
+          std::string argv = mode == "unknown-session" ? "[]" : R"(["codex","resume","--last"])";
           return {0,
                   R"({"address":"t2","state":"live","foreground":{"cwd":"/target","argv":)" + argv
                     + "}}",
@@ -221,7 +222,7 @@ suite shipkit_tests = [] {
       };
       auto result = shipkit::guard_worktree_removal(runner, "/target", nullptr, true);
       expect(result.has_value() == (mode == "success"));
-      expect(interrupted == (mode != "unknown-session"));
+      expect(interrupted == (mode != "unknown-session" && mode != "resume-option"));
       expect(closed == (mode == "success" || mode == "still-live"));
     }
   };
@@ -230,7 +231,7 @@ suite shipkit_tests = [] {
     MockRunner runner;
     runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
       if (spec.argv[0] == "ps") {
-        return {0, std::to_string(::getpid()) + " 1 codex\n", "", false};
+        return {0, std::to_string(::getpid()) + " 1 S codex\n", "", false};
       }
       return {0, "[]", "", false};
     };
@@ -239,6 +240,26 @@ suite shipkit_tests = [] {
     if (!result) {
       expect(result.error().message.find("codex (PID " + std::to_string(::getpid()) + ")")
              != std::string::npos);
+    }
+  };
+
+  "nested agent processes belong to their terminal until it disappears"_test = [] {
+    MockRunner runner;
+    auto pid = std::to_string(::getpid());
+    runner.handler = [&](shipkit::ProcessSpec const &) -> shipkit::ProcessResult {
+      return {0, "20 1 S shell\n21 20 S shell\n" + pid + " 21 S codex\n22 1 Z claude\n", "", false};
+    };
+    for (bool self : {false, true}) {
+      shipkit::LiveAgents scan;
+      ScopedEnv handoff("SHIPKIT_LAND_PARENT", "caller");
+      if (self) {
+        scan.self_tab = "caller";
+        scan.terminal_pid = 20;
+      } else {
+        scan.occupied.push_back({"t1", "caller (t1)", 23, 20});
+      }
+      shipkit::scan_agent_processes(runner, std::filesystem::current_path(), self, scan);
+      expect(scan.problems.empty());
     }
   };
 
@@ -252,7 +273,7 @@ suite shipkit_tests = [] {
       bool close_requested = false;
       runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
         if (spec.argv.front() == "ps") {
-          return {0, "1 0 init\n", "", false};
+          return {0, "1 0 S init\n", "", false};
         }
         if (spec.argv[1] == "ls") {
           return {
@@ -569,7 +590,7 @@ jobs:
         return {0, "[]", "", false};
       }
       if (spec.argv.front() == "ps") {
-        return {0, "1 0 init\n", "", false};
+        return {0, "1 0 S init\n", "", false};
       }
       return runner.real.run(spec);
     };

@@ -3,6 +3,7 @@
 import fcntl
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -49,6 +50,21 @@ def check(root, shipkit, hc):
     run("git", "clone", "-q", "origin", "main")
     run("git", "worktree", "add", "-q", "-b", "wt/fixture", topic, cwd=main)
     sha = run("git", "rev-parse", "HEAD", cwd=topic)
+    if sys.platform.startswith("linux"):
+        versioned = root / "claude/versions/2.1.335"
+        versioned.parent.mkdir(parents=True)
+        shutil.copy2(shutil.which("sleep"), versioned)
+        occupant = subprocess.Popen([versioned, "60"], cwd=topic)
+        try:
+            blocked = subprocess.run(
+                [shipkit, "pr", "land", "--print-self-tab"],
+                cwd=topic, env=env, capture_output=True, text=True, timeout=30,
+            )
+            assert blocked.returncode and f"(PID {occupant.pid})" in blocked.stderr, blocked
+        finally:
+            occupant.terminate()
+            occupant.wait(timeout=5)
+    assert run(shipkit, "pr", "land", "--print-self-tab", cwd=main) == ""
     ledger = root / "state/agy-learn/reviews.jsonl"
     ledger.parent.mkdir(parents=True)
     ledger.write_text(

@@ -29,11 +29,13 @@ All commands accept `--json` for structured output.
 | Command | Purpose | Key Flags |
 |---|---|---|
 | `shipkit worktree new <slug>` | Create sibling `<repo>-<slug>` on `wt/<slug>` with `PLAN_ID` | `--base <ref>`, `--issue <n>` |
-| `shipkit worktree rm <slug>` | Remove `<repo>-<slug>` and delete `wt/<slug>` | `--force` |
+| `shipkit worktree rm <slug>` | Remove `<repo>-<slug>` and delete `wt/<slug>` | `--force`, `--force-live-tabs` |
 | `shipkit worktree audit` | Classify branches/worktrees (`--doctor` always exits 0) | `--repo <dir>`, `--base <ref>`, `--prune-merged`, `--doctor`, `--stale-days <d>` |
 | `shipkit pr ship` | Local gates, push, open/view PR, event wait, bot sweep, READY line | `--title <t>`, `--body-file <f>`, `--skip-local-gates`, `--wait-timeout <d>`, `--max-waits <n>`, `--required <csv>`, `--allow-skipped`, `--allow-docs-only-skips <name>` (repeatable), `--base <ref>` |
-| `shipkit pr land` | Verify merge + `post-task-learn`, ff-pull base, `land:post`, keep `.planning`, remove worktree, `herdr tidy` | `--pr <n>`, `--skip-learn-check`, `--base <ref>` |
+| `shipkit pr land` | Verify merge + `post-task-learn`, ff-pull base, `land:post`, keep `.planning`, remove worktree, `herdr tidy` | `--pr <n>`, `--skip-learn-check`, `--base <ref>`, `--force-live-tabs`, `--print-self-tab` |
 | `shipkit herdr tidy` | List or close finished Herdr agent tabs whose worktree is gone | `--apply`, `--cwd <dir>`, `--keep <csv>` |
+
+To stop other agents with `--force-live-tabs`, install the user-global `roll:session` mise task. Shipkit records the live session ID of every named tab before it interrupts the first one.
 
 Pass `--allow-docs-only-skips "Lint, Gates, and Tests" --allow-docs-only-skips "Bootstrap Convergence"`
 to allow just those two exact names. Repeat the option once per eligible check.

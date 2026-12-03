@@ -236,26 +236,11 @@ auto scan_live_agents(ProcessRunner &runner, std::filesystem::path const &root, 
           scan.self_pid = pid;
           scan.terminal_pid = detail.pid;
         } else {
-          std::string sid;
-          auto const &args = detail.foreground && !detail.foreground->argv.empty()
-                               ? detail.foreground->argv
-                               : detail.argv;
-          for (std::size_t i = 1;
-               !args.empty()
-               && is_managed_agent(std::filesystem::path(args.front()).filename().string())
-               && i + 1 < args.size();
-               ++i) {
-            if (args[i] == "resume" || args[i] == "--resume" || args[i] == "--session-id"
-                || args[i] == "--conversation" || args[i] == "--session") {
-              sid = args[i + 1];
-              break;
-            }
-          }
           if (!allow_self && me == tab.address) {
             scan.problems.push_back("cannot retire the calling tab without a landing handoff: "
                                     + label);
           } else {
-            scan.occupied.push_back({tab.address, label, sid, pid, detail.pid});
+            scan.occupied.push_back({tab.address, label, pid, detail.pid});
           }
         }
       }
@@ -291,28 +276,27 @@ auto guard_worktree_removal(ProcessRunner &runner, std::filesystem::path const &
       return err(ExitCode::refused, "cannot create landing log directory");
     }
     std::ostringstream log;
-    for (auto &tab : scan.occupied) {
-      if (tab.resume_id.empty()) {
-        ProcessSpec resolve;
-        if (!home) {
-          return err(ExitCode::refused, "cannot resolve resume ID for " + tab.label);
-        }
-        resolve.cwd = *home;
-        resolve.argv = {"mise", "-C", *home, "run", "-q", "roll:session", tab.address};
-        resolve.timeout = std::chrono::seconds{30};
-        auto result = runner.run(resolve);
-        if (result.exit_code == 0 && !result.timed_out) {
-          tab.resume_id = util::trim(result.stdout_str);
-        }
+    for (const auto &tab : scan.occupied) {
+      if (!home) {
+        return err(ExitCode::refused, "cannot resolve resume ID for " + tab.label);
       }
-      if (tab.resume_id.empty() || tab.resume_id.size() > 128
-          || tab.resume_id.find_first_not_of(
+      ProcessSpec resolve;
+      resolve.cwd = *home;
+      resolve.unset_env = {"VIRTUAL_ENV", "DOTFILES_DOCTOR_SCOPE", "MISE_PROJECT_ROOT",
+                           "MISE_CONFIG_ROOT"};
+      resolve.argv = {"mise", "-C", *home, "run", "-q", "roll:session", tab.address};
+      resolve.timeout = std::chrono::seconds{30};
+      auto result = runner.run(resolve);
+      auto const resume_id = util::trim(result.stdout_str);
+      if (result.exit_code != 0 || result.timed_out || resume_id.empty() || resume_id.front() == '-'
+          || resume_id.size() > 128
+          || resume_id.find_first_not_of(
                "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-")
                != std::string::npos) {
         return err(ExitCode::refused, "cannot capture resume ID for " + tab.label);
       }
       std::cerr << "WARNING: stopping " << tab.label << '\n';
-      log << root.string() << " " << tab.label << " resume " << tab.resume_id << '\n';
+      log << root.string() << " " << tab.label << " resume " << resume_id << '\n';
     }
     auto log_path = dir / "retired-tabs.log";
     if (!append_retirement_log(log_path, log.str())) {
@@ -378,6 +362,8 @@ auto supervise_land(ProcessRunner &runner, std::filesystem::path const &root,
   spec.argv = {"hc",
                "run",
                "--outlive-parent",
+               "--timeout",
+               "3600",
                "--no-notify",
                "--rm",
                "--parent",

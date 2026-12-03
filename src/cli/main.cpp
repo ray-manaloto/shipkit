@@ -287,12 +287,27 @@ auto main(int argc, char **argv) -> int {
         land_opts.cwd = *target;
       }
     }
-    shipkit::GitClient git(runner,
-                           land_opts.cwd.empty() ? std::filesystem::current_path() : land_opts.cwd);
+    std::error_code cwd_error;
+    if (land_opts.cwd.empty()) {
+      land_opts.cwd = std::filesystem::current_path(cwd_error);
+      if (cwd_error) {
+        std::cerr << "pr:land: cannot determine current working directory\n";
+        return static_cast<int>(shipkit::ExitCode::refused);
+      }
+    }
+    shipkit::GitClient git(runner, land_opts.cwd);
+    auto root = git.toplevel();
+    auto main_root = git.main_root();
+    bool linked =
+      root && main_root
+      && shipkit::util::normalize_path(*root) != shipkit::util::normalize_path(*main_root);
     if (land_self_tab) {
-      auto root = git.toplevel();
-      if (!root) {
-        return static_cast<int>(root.error().code);
+      if (!root || !main_root) {
+        std::cerr << "pr:land: cannot identify the linked worktree\n";
+        return static_cast<int>(shipkit::ExitCode::refused);
+      }
+      if (!linked) {
+        return 0;
       }
       auto scan = shipkit::scan_live_agents(runner, *root, true);
       if (!scan.problems.empty()) {
@@ -302,7 +317,7 @@ auto main(int argc, char **argv) -> int {
       std::cout << scan.self_tab << '\n';
       return 0;
     }
-    if (auto root = git.toplevel()) {
+    if (linked) {
       std::vector<std::string> command(argv, argv + argc);
       auto executable = runner.find_in_path(command.front());
       if (executable) {

@@ -33,6 +33,7 @@ Shipkit checks Herdr tabs and local agent processes immediately before removing 
 An occupied worktree or an incomplete scan stops removal. When an agent lands its own
 worktree, a separate Herdr terminal in the main checkout closes the calling tab, scans again, and completes removal.
 `--force-live-tabs` saves the named tabs' resume IDs in the Shipkit state directory before interrupting and closing them.
+For each tab, Shipkit runs `mise run -q roll:session <tab-id>` from the user's home directory to resolve its current session. If the resolver is unavailable or returns an invalid ID, Shipkit retains the tabs and worktree.
 Removal still requires a successful scan with no remaining occupants. Wrappers can use `pr land --print-self-tab`
 to identify a calling agent that needs a handoff.
 
