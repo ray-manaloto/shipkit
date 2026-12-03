@@ -1014,9 +1014,13 @@ auto GitHubClient::docs_only_verdict(std::string_view repo, std::string_view hea
   if (changes_id == 0) {
     return DocsOnlyVerdict::pending;
   }
-  // Capture the per-job log internally. Runner formatting may include ANSI escapes.
-  auto logs = gh_once(
-    {"api", "--allow-escape-sequences", actions + "jobs/" + std::to_string(changes_id) + "/logs"});
+  auto status =
+    gh_once({"api", actions + "runs/" + run + "/attempts/" + attempt, "--jq", ".status"});
+  if (!status || util::trim(*status) != "completed") {
+    return DocsOnlyVerdict::pending;
+  }
+  auto logs = gh_once({"run", "view", run, "--repo", std::string(repo), "--attempt", attempt,
+                       "--job", std::to_string(changes_id), "--log"});
   if (!logs || logs->empty()) {
     return DocsOnlyVerdict::pending;
   }
@@ -1024,6 +1028,11 @@ auto GitHubClient::docs_only_verdict(std::string_view repo, std::string_view hea
   bool found = false;
   for (auto const &raw : util::split_lines(*logs)) {
     std::string_view line(raw);
+    constexpr std::string_view classifier = "Changes\tClassify changed paths\t";
+    if (!line.starts_with(classifier)) {
+      continue;
+    }
+    line.remove_prefix(classifier.size());
     auto const space = line.find(' ');
     if (space == std::string_view::npos) {
       continue;

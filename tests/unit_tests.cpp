@@ -627,7 +627,8 @@ jobs:
       bool green;
       int unavailable_polls = 0;
       bool actions_check = true;
-      bool sibling_running = false;
+      int unfinished_polls = 0;
+      std::string step = "Classify changed paths";
     };
     auto const existing_pr = runner.handler;
     ship_opts.allow_docs_only_skips = true;
@@ -643,11 +644,14 @@ jobs:
            {"skipped", "failure", "success", "true", 7, 1, true, false},
            {"neutral", "success", "success", "true", 7, 1, true, false},
            {"skipped", "success", "success", "true", 7, 1, true, true, 1},
-           {"skipped", "success", "success", "true", 7, 1, true, true, 0, true, true},
+           {"skipped", "success", "success", "true", 7, 1, true, true, 0, true, 1},
+           {"skipped", "success", "success", "true", 7, 1, true, false, 0, true, 2},
+           {"skipped", "success", "success", "true", 7, 1, true, false, 0, true, 0, "Other step"},
            {"skipped", "success", "success", "false", 7, 1, true, false, 1},
            {"skipped", "success", "success", "true", 7, 1, true, false, 2},
            {"skipped", "success", "success", "true", 7, 1, true, false, 0, false},
-           {"skipped", "success", "success", "true\n2026-12-03T00:00:01Z docs_only=true", 7, 1,
+           {"skipped", "success", "success",
+            "true\nChanges\tClassify changed paths\t2026-12-03T00:00:01Z docs_only=true", 7, 1,
             true, false},
          }) {
       int polls = 0;
@@ -660,9 +664,7 @@ jobs:
         };
         if (args.find("/check-runs?") != std::string::npos) {
           ++polls;
-          auto sibling_status = (row.sibling_running || row.unavailable_polls > 0) && polls == 1
-                                  ? "in_progress"
-                                  : "completed";
+          auto sibling_status = polls <= row.unfinished_polls ? "in_progress" : "completed";
           return ok(std::string(R"({"check_runs":[{"id":11,"app":{"slug":")")
                     + (row.actions_check ? "github-actions" : "other")
                     + R"("},"name":"ci","status":"completed","conclusion":")" + row.check
@@ -682,28 +684,32 @@ jobs:
                     + R"(,"run_attempt":)" + std::to_string(row.attempt) + R"(,"head_sha":")"
                     + (row.same_head ? head : "other") + R"("}]}])");
         }
-        if (args
-            == "gh api --allow-escape-sequences repos/ray-manaloto/demo/actions/jobs/20/logs") {
+        if (args == "gh api repos/ray-manaloto/demo/actions/runs/7/attempts/1 --jq .status") {
+          return ok(polls <= row.unfinished_polls ? "in_progress" : "completed");
+        }
+        if (args == "gh run view 7 --repo ray-manaloto/demo --attempt 1 --job 20 --log") {
           if (++log_reads <= row.unavailable_polls) {
             return {1, "", "log not available", false};
           }
-          return ok("2026-12-03T00:00:00.1234567Z docs_only=" + row.output + "\n");
+          return ok("Changes\t" + row.step
+                    + "\t2026-12-03T00:00:00.1234567Z docs_only=" + row.output + "\n");
         }
         return existing_pr(spec);
       };
       auto result = shipkit::run_pr_ship(runner, ship_opts, poll_output, err_out);
-      if (row.sibling_running) {
-        expect(polls == 2 && log_reads == 2);
-        expect(poll_output.str().find("required 1/2 complete") != std::string::npos);
+      if (row.unfinished_polls > 0) {
+        expect(polls == 2 && log_reads == 2 - row.unfinished_polls);
+        expect(poll_output.str().find("required 0/2 complete") != std::string::npos);
       }
       if (row.unavailable_polls > 0) {
         expect(polls == 2 && log_reads == 2);
         expect(poll_output.str().find("waiting for docs-only evidence for ci")
                != std::string::npos);
-        expect(poll_output.str().find("required 0/2 complete") != std::string::npos);
+        expect(poll_output.str().find("required 1/2 complete") != std::string::npos);
       }
-      auto expected_error =
-        row.unavailable_polls == 2 ? shipkit::ExitCode::timeout : shipkit::ExitCode::check_failed;
+      auto expected_error = row.unavailable_polls == 2 || row.unfinished_polls == 2
+                              ? shipkit::ExitCode::timeout
+                              : shipkit::ExitCode::check_failed;
       expect(row.green ? (result && result->verdict == "GREEN")
                        : (!result && result.error().code == expected_error))
         << row.check << row.other << row.output
