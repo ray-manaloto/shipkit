@@ -41,10 +41,10 @@ Commas are part of the name. An empty allowlist makes no skip eligible.
 For each listed skip, the workflow's successful `Changes` job must echo
 its `docs_only=true` output in the `Classify changed paths` step. Shipkit checks
 the skipped job's head SHA, workflow run and attempt. It waits for that attempt to finish, then
-reads the log records labeled with the job and classifier step. An unfinished
-attempt or unavailable log stays pending until the wait times out. Missing or
-conflicting classifier output, other
-skips and neutral conclusions prevent READY. This flag takes precedence over
+reads the log records labeled with the job and classifier step. Unfinished or inconsistent
+check-run, job and attempt snapshots stay pending. Shipkit retries these and
+unavailable logs until the wait expires. Missing or conflicting classifier
+output, other skips and neutral conclusions prevent READY. This flag takes precedence over
 `--allow-skipped` and `allow_skipped_checks`. By default, only success passes.
 
 ## Exit Codes (`shipkit pr ship` and `shipkit pr land`)

@@ -107,6 +107,14 @@ struct ActionsJob {
   std::optional<std::string> conclusion;
 };
 
+struct ActionsAttempt {
+  std::int64_t id = 0;
+  std::int64_t run_attempt = 0;
+  std::string head_sha;
+  std::string status;
+  std::optional<std::string> conclusion;
+};
+
 struct ActionsJobsPage {
   std::vector<ActionsJob> jobs;
 };
@@ -965,60 +973,71 @@ auto GitHubClient::fetch_check_runs(std::string_view repo, std::string_view head
 
 auto GitHubClient::docs_only_verdict(std::string_view repo, std::string_view head_sha,
                                      CheckRun const &check) const -> DocsOnlyVerdict {
-  if (check.status != "completed" || check.conclusion != "skipped" || check.id <= 0
-      || !check.github_actions) {
+  if (!check.github_actions) {
     return DocsOnlyVerdict::failed;
   }
-  auto const actions = "repos/" + std::string(repo) + "/actions/";
-  auto job_json = gh_once({"api", actions + "jobs/" + std::to_string(check.id)});
-  if (!job_json) {
+  if (check.id <= 0) {
     return DocsOnlyVerdict::pending;
   }
+  auto const actions = "repos/" + std::string(repo) + "/actions/";
+  // The job lookup supplies the identifiers needed to read the workflow attempt.
+  auto job_json = gh_once({"api", actions + "jobs/" + std::to_string(check.id)});
   constexpr glz::opts kOpts{.error_on_unknown_keys = false};
   detail::ActionsJob job;
-  if (glz::read<kOpts>(job, *job_json) || job.id != check.id || job.name != check.name
-      || job.status != "completed" || job.conclusion != "skipped" || job.head_sha != head_sha
-      || job.run_id <= 0 || job.run_attempt <= 0) {
-    return DocsOnlyVerdict::failed;
+  if (!job_json || glz::read<kOpts>(job, *job_json) || job.run_id <= 0 || job.run_attempt <= 0) {
+    return DocsOnlyVerdict::pending;
   }
   auto const run = std::to_string(job.run_id);
   auto const attempt = std::to_string(job.run_attempt);
-  auto status =
-    gh_once({"api", actions + "runs/" + run + "/attempts/" + attempt, "--jq", ".status"});
-  if (!status || util::trim(*status) != "completed") {
+  auto const attempt_path = actions + "runs/" + run + "/attempts/" + attempt;
+  auto attempt_json = gh_once({"api", attempt_path});
+  detail::ActionsAttempt workflow;
+  if (!attempt_json || glz::read<kOpts>(workflow, *attempt_json) || workflow.status != "completed"
+      || !workflow.conclusion || workflow.conclusion->empty() || workflow.id != job.run_id
+      || workflow.run_attempt != job.run_attempt || workflow.head_sha != head_sha) {
     return DocsOnlyVerdict::pending;
   }
-  auto jobs = gh_once({"api", "--paginate", "--slurp",
-                       actions + "runs/" + run + "/attempts/" + attempt + "/jobs?per_page=100"});
-  if (!jobs) {
+  if (check.status != "completed" || job.status != check.status || job.id != check.id
+      || job.name != check.name || job.head_sha != head_sha || check.conclusion != "skipped"
+      || job.conclusion != check.conclusion) {
     return DocsOnlyVerdict::pending;
   }
+  auto jobs = gh_once({"api", "--paginate", "--slurp", attempt_path + "/jobs?per_page=100"});
   std::vector<detail::ActionsJobsPage> pages;
-  if (glz::read<kOpts>(pages, *jobs)) {
-    return DocsOnlyVerdict::failed;
+  if (!jobs || glz::read<kOpts>(pages, *jobs)) {
+    return DocsOnlyVerdict::pending;
   }
-  std::int64_t changes_id = 0;
+  bool matched_job = false;
+  detail::ActionsJob const *changes = nullptr;
   for (auto const &page : pages) {
     for (auto const &candidate : page.jobs) {
-      if (candidate.name != "Changes") {
-        continue;
-      }
-      if (changes_id != 0 || candidate.id <= 0 || candidate.run_id != job.run_id
-          || candidate.run_attempt != job.run_attempt || candidate.head_sha != head_sha) {
-        return DocsOnlyVerdict::failed;
-      }
-      if (candidate.status != "completed") {
+      if (candidate.id <= 0 || candidate.run_id != job.run_id
+          || candidate.run_attempt != job.run_attempt || candidate.head_sha != head_sha
+          || candidate.status != "completed" || !candidate.conclusion
+          || candidate.conclusion->empty()) {
         return DocsOnlyVerdict::pending;
       }
-      if (candidate.conclusion != "success") {
-        return DocsOnlyVerdict::failed;
+      if (candidate.id == check.id) {
+        if (matched_job || candidate.name != check.name || candidate.conclusion != job.conclusion) {
+          return DocsOnlyVerdict::pending;
+        }
+        matched_job = true;
       }
-      changes_id = candidate.id;
+      if (candidate.name == "Changes") {
+        if (changes != nullptr) {
+          return DocsOnlyVerdict::pending;
+        }
+        changes = &candidate;
+      }
     }
   }
-  if (changes_id == 0) {
+  if (!matched_job || changes == nullptr) {
     return DocsOnlyVerdict::pending;
   }
+  if (changes->conclusion != "success") {
+    return DocsOnlyVerdict::failed;
+  }
+  auto const changes_id = changes->id;
   auto logs = gh_once({"run", "view", run, "--repo", std::string(repo), "--attempt", attempt,
                        "--job", std::to_string(changes_id), "--log"});
   if (!logs || logs->empty()) {
