@@ -8,7 +8,7 @@ description: >
 license: MIT
 metadata:
   author: ray-manaloto
-  version: "0.1.2"
+  version: "0.1.3"
 ---
 
 # shipkit
@@ -31,9 +31,21 @@ All commands accept `--json` for structured output.
 | `shipkit worktree new <slug>` | Create sibling `<repo>-<slug>` on `wt/<slug>` with `PLAN_ID` | `--base <ref>`, `--issue <n>` |
 | `shipkit worktree rm <slug>` | Remove `<repo>-<slug>` and delete `wt/<slug>` | `--force` |
 | `shipkit worktree audit` | Classify branches/worktrees (`--doctor` always exits 0) | `--repo <dir>`, `--base <ref>`, `--prune-merged`, `--doctor`, `--stale-days <d>` |
-| `shipkit pr ship` | Local gates, push, open/view PR, event wait, bot sweep, READY line | `--title <t>`, `--body-file <f>`, `--skip-local-gates`, `--wait-timeout <d>`, `--max-waits <n>`, `--required <csv>`, `--allow-skipped`, `--base <ref>` |
+| `shipkit pr ship` | Local gates, push, open/view PR, event wait, bot sweep, READY line | `--title <t>`, `--body-file <f>`, `--skip-local-gates`, `--wait-timeout <d>`, `--max-waits <n>`, `--required <csv>`, `--allow-skipped`, `--allow-docs-only-skips <name>` (repeatable), `--base <ref>` |
 | `shipkit pr land` | Verify merge + `post-task-learn`, ff-pull base, `land:post`, keep `.planning`, remove worktree, `herdr tidy` | `--pr <n>`, `--skip-learn-check`, `--base <ref>` |
 | `shipkit herdr tidy` | List or close finished Herdr agent tabs whose worktree is gone | `--apply`, `--cwd <dir>`, `--keep <csv>` |
+
+Pass `--allow-docs-only-skips "Lint, Gates, and Tests" --allow-docs-only-skips "Bootstrap Convergence"`
+to allow just those two exact names. Repeat the option once per eligible check.
+Commas are part of the name. An empty allowlist makes no skip eligible.
+For each listed skip, the workflow's successful `Changes` job must echo
+its `docs_only=true` output in the `Classify changed paths` step. Shipkit checks
+the skipped job's head SHA, workflow run and attempt. It waits for that attempt to finish, then
+reads the log records labeled with the job and classifier step. Unfinished or inconsistent
+check-run, job and attempt snapshots stay pending. Shipkit retries these and
+unavailable logs until the wait expires. Missing or conflicting classifier
+output, other skips and neutral conclusions prevent READY. This flag takes precedence over
+`--allow-skipped` and `allow_skipped_checks`. By default, only success passes.
 
 ## Exit Codes (`shipkit pr ship` and `shipkit pr land`)
 

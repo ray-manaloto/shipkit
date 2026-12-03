@@ -5,7 +5,7 @@ Shared PR ship/land, `wt/*` worktree lifecycle, branch audit, and Herdr tab clea
 ## Install
 
 ```sh
-mise use -g "github:ray-manaloto/shipkit@0.1.2"
+mise use -g "github:ray-manaloto/shipkit@0.1.3"
 ```
 
 ## Subcommands
@@ -16,6 +16,18 @@ mise use -g "github:ray-manaloto/shipkit@0.1.2"
 - `shipkit worktree rm <slug>` — remove sibling `<repo>-<slug>` and delete `wt/<slug>`.
 - `shipkit worktree audit` — classify local branches/worktrees (`--prune-merged`, `--doctor`).
 - `shipkit herdr tidy` — list or close finished Herdr agent tabs whose worktree is gone.
+
+Pass `--allow-docs-only-skips "Lint, Gates, and Tests" --allow-docs-only-skips "Bootstrap Convergence"`
+to allow just those two exact names. Repeat the option once per eligible check.
+Commas are part of the name. An empty allowlist makes no skip eligible.
+For each listed skip, the workflow's successful `Changes` job must echo
+its `docs_only=true` output in the `Classify changed paths` step. Shipkit checks
+the skipped job's head SHA, workflow run and attempt. It waits for that attempt to finish, then
+reads the log records labeled with the job and classifier step. Unfinished or inconsistent
+check-run, job and attempt snapshots stay pending. Shipkit retries these and
+unavailable logs until the wait expires. Missing or conflicting classifier
+output, other skips and neutral conclusions prevent READY. This flag takes precedence over
+`--allow-skipped` and `allow_skipped_checks`. By default, only success passes.
 
 ## Build and Test
 

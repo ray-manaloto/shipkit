@@ -123,6 +123,20 @@ auto main(int argc, char **argv) -> int {
                         ->default_val(60)
                         ->check(CLI::Range(1, 600));
   pr_ship->add_option("--required", ship_required_csv, "Comma-separated required check names");
+  pr_ship
+    ->add_option_function<std::string>(
+      "--allow-docs-only-skips",
+      [&](std::string const &name) {
+        if (!ship_opts.docs_only_skip_checks) {
+          ship_opts.docs_only_skip_checks.emplace();
+        }
+        if (!name.empty()) {
+          ship_opts.docs_only_skip_checks->push_back(name);
+        }
+      },
+      "Exact check name eligible for a verified docs-only skip (repeat for each name)")
+    ->type_name("CHECK")
+    ->trigger_on_parse();
   pr_ship->add_flag("--allow-skipped", ship_opts.allow_skipped_checks,
                     "Treat skipped and neutral check conclusions as passing");
   pr_ship->add_option("--author-email", ship_author_email,

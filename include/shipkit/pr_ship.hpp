@@ -26,6 +26,7 @@ struct PrShipOptions {
   std::optional<std::chrono::seconds> head_wait;
   std::filesystem::path cwd;
   bool stream_output = true;
+  std::optional<std::vector<std::string>> docs_only_skip_checks;
 };
 
 struct PrShipReport {

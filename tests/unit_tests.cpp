@@ -508,6 +508,71 @@ jobs:
     expect(res.error().message.find("main checkout") != std::string::npos);
   };
 
+  "docs-only snapshot agreement"_test = [] {
+    using Verdict = shipkit::DocsOnlyVerdict;
+    struct Snapshot {
+      std::string status;
+      std::string conclusion;
+    };
+    std::vector<Snapshot> const target_states{
+      {"in_progress", ""}, {"completed", "skipped"}, {"completed", "failure"}};
+    auto job_json = [](int id, std::string const &name, Snapshot const &state) {
+      return std::string(R"({"id":)") + std::to_string(id)
+             + R"(,"run_id":7,"run_attempt":1,"head_sha":"head","name":")" + name
+             + R"(","status":")" + state.status + R"(","conclusion":")" + state.conclusion
+             + R"("})";
+    };
+    for (auto const &check : target_states) {
+      for (auto const &job : target_states) {
+        for (auto const &listed : target_states) {
+          for (Snapshot const &attempt : std::vector<Snapshot>{
+                 {"in_progress", ""}, {"completed", ""}, {"completed", "success"}}) {
+            for (Snapshot const &classifier : std::vector<Snapshot>{
+                   {"in_progress", ""}, {"completed", "success"}, {"completed", "failure"}}) {
+              shipkit::CheckRun check_run{"Build", check.status, check.conclusion, 11, true};
+              MockRunner runner;
+              runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+                auto const args = shipkit::util::join(spec.argv, " ");
+                if (args.ends_with("/jobs/11")) {
+                  return {0, job_json(11, "Build", job), "", false};
+                }
+                if (args.ends_with("/attempts/1")) {
+                  return {0,
+                          R"({"id":7,"run_attempt":1,"head_sha":"head","conclusion":")"
+                            + attempt.conclusion + R"(","status":")" + attempt.status + R"("})",
+                          "", false};
+                }
+                if (args.ends_with("/jobs?per_page=100")) {
+                  return {0,
+                          R"([{"jobs":[)" + job_json(20, "Changes", classifier) + ","
+                            + job_json(11, "Build", listed) + "]}]",
+                          "", false};
+                }
+                expect(args.ends_with("--job 20 --log"));
+                return {0, "Changes\tClassify changed paths\t2026-12-03T00:00:00Z docs_only=true\n",
+                        "", false};
+              };
+              auto const agrees = attempt.status == "completed" && !attempt.conclusion.empty()
+                                  && check.conclusion == "skipped" && job.conclusion == "skipped"
+                                  && listed.conclusion == "skipped"
+                                  && classifier.status == "completed";
+              auto expected = Verdict::pending;
+              if (agrees) {
+                expected = classifier.conclusion == "success" ? Verdict::passed : Verdict::failed;
+              }
+              auto actual = shipkit::GitHubClient(runner, ".")
+                              .docs_only_verdict("owner/repo", "head", check_run);
+              expect(actual == expected)
+                << attempt.status << attempt.conclusion << check.status << check.conclusion
+                << job.status << job.conclusion << listed.status << listed.conclusion
+                << classifier.status << classifier.conclusion;
+            }
+          }
+        }
+      }
+    }
+  };
+
   "pr ship and pr land end-to-end with mock gh"_test = [] {
     TempDir tmp("shipkit-e2e");
     ScopedEnv git_no_sys("GIT_CONFIG_NOSYSTEM", "1");
@@ -615,6 +680,140 @@ jobs:
     expect(ship_res->verdict == "GREEN");
     expect(ship_res->required_source == "head-check-runs");
     expect(ship_res->ready_command.find("--match-head-commit " + head) != std::string::npos);
+
+    struct VerdictCase {
+      std::string check;
+      std::string other;
+      std::string changes;
+      std::string output;
+      int run;
+      int attempt;
+      bool same_head;
+      bool green;
+      int unavailable_polls = 0;
+      bool actions_check = true;
+      int unfinished_polls = 0;
+      std::string step = "Classify changed paths";
+      std::vector<std::string> eligible = {"Bootstrap Convergence", "Lint, Gates, and Tests"};
+    };
+    auto const existing_pr = runner.handler;
+    ship_opts.max_waits = 1;
+    for (auto const &row : std::vector<VerdictCase>{
+           {"skipped", "success", "success", "true", 7, 1, true, true},
+           {"skipped",
+            "success",
+            "success",
+            "true",
+            7,
+            1,
+            true,
+            false,
+            0,
+            true,
+            0,
+            "Classify changed paths",
+            {"Bootstrap Convergence"}},
+           {"skipped",
+            "success",
+            "success",
+            "true",
+            7,
+            1,
+            true,
+            false,
+            0,
+            true,
+            0,
+            "Classify changed paths",
+            {}},
+           {"skipped", "success", "success", "false", 7, 1, true, false},
+           {"skipped", "success", "failure", "true", 7, 1, true, false},
+           {"skipped", "success", "success", "true", 8, 1, true, false},
+           {"skipped", "success", "success", "true", 7, 1, false, false},
+           {"skipped", "success", "success", "true", 7, 2, true, false},
+           {"success", "success", "", "", 0, 0, false, true},
+           {"skipped", "failure", "success", "true", 7, 1, true, false},
+           {"neutral", "success", "success", "true", 7, 1, true, false},
+           {"skipped", "success", "success", "true", 7, 1, true, true, 1},
+           {"skipped", "success", "success", "true", 7, 1, true, true, 0, true, 1},
+           {"skipped", "success", "failure", "true", 7, 1, true, false, 0, true, 1},
+           {"skipped", "success", "success", "true", 7, 1, true, false, 0, true, 2},
+           {"skipped", "success", "success", "true", 7, 1, true, false, 0, true, 0, "Other step"},
+           {"skipped", "success", "success", "false", 7, 1, true, false, 1},
+           {"skipped", "success", "success", "true", 7, 1, true, false, 2},
+           {"skipped", "success", "success", "true", 7, 1, true, false, 0, false},
+           {"skipped", "success", "success",
+            "true\nChanges\tClassify changed paths\t2026-12-03T00:00:01Z docs_only=true", 7, 1,
+            true, false},
+         }) {
+      ship_opts.docs_only_skip_checks = row.eligible;
+      int polls = 0;
+      int log_reads = 0;
+      std::ostringstream poll_output;
+      runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+        auto args = shipkit::util::join(spec.argv, " ");
+        auto ok = [](std::string json) -> shipkit::ProcessResult {
+          return {0, std::move(json), "", false};
+        };
+        if (args.find("/check-runs?") != std::string::npos) {
+          ++polls;
+          auto sibling_status = polls <= row.unfinished_polls ? "in_progress" : "completed";
+          return ok(std::string(R"({"check_runs":[{"id":11,"app":{"slug":")")
+                    + (row.actions_check ? "github-actions" : "other")
+                    + R"("},"name":"Lint, Gates, and Tests","status":"completed","conclusion":")"
+                    + row.check + R"("},{"id":12,"name":"tests","status":")" + sibling_status
+                    + R"(","conclusion":")" + row.other + R"("}]})");
+        }
+        if (args == "gh api repos/ray-manaloto/demo/actions/jobs/11") {
+          return ok(
+            R"({"id":11,"name":"Lint, Gates, and Tests","status":"completed","conclusion":"skipped","run_id":7,"run_attempt":1,"head_sha":")"
+            + head + R"("})");
+        }
+        if (
+          args
+          == "gh api --paginate --slurp repos/ray-manaloto/demo/actions/runs/7/attempts/1/jobs?per_page=100") {
+          return ok(
+            R"([{"jobs":[{"id":11,"name":"Lint, Gates, and Tests","status":"completed","conclusion":"skipped","run_id":7,"run_attempt":1,"head_sha":")"
+            + head + R"("},{"id":20,"name":"Changes","status":"completed","conclusion":")"
+            + row.changes + R"(","run_id":)" + std::to_string(row.run) + R"(,"run_attempt":)"
+            + std::to_string(row.attempt) + R"(,"head_sha":")" + (row.same_head ? head : "other")
+            + R"("}]}])");
+        }
+        if (args == "gh api repos/ray-manaloto/demo/actions/runs/7/attempts/1") {
+          return ok(std::string(R"({"id":7,"run_attempt":1,"conclusion":"success","head_sha":")")
+                    + head + R"(","status":")"
+                    + (polls <= row.unfinished_polls ? "in_progress" : "completed") + R"("})");
+        }
+        if (args == "gh run view 7 --repo ray-manaloto/demo --attempt 1 --job 20 --log") {
+          if (++log_reads <= row.unavailable_polls) {
+            return {1, "", "log not available", false};
+          }
+          return ok("Changes\t" + row.step
+                    + "\t2026-12-03T00:00:00.1234567Z docs_only=" + row.output + "\n");
+        }
+        return existing_pr(spec);
+      };
+      auto result = shipkit::run_pr_ship(runner, ship_opts, poll_output, err_out);
+      if (row.unfinished_polls > 0) {
+        expect(polls == 2);
+        expect(log_reads == (row.changes == "success" ? 2 - row.unfinished_polls : 0));
+        expect(poll_output.str().find("required 0/2 complete") != std::string::npos);
+      }
+      if (row.unavailable_polls > 0) {
+        expect(polls == 2 && log_reads == 2);
+        expect(poll_output.str().find("waiting for docs-only evidence for Lint, Gates, and Tests")
+               != std::string::npos);
+        expect(poll_output.str().find("required 1/2 complete") != std::string::npos);
+      }
+      auto expected_error = row.unavailable_polls == 2 || row.unfinished_polls == 2 || row.run != 7
+                                || row.attempt != 1 || !row.same_head
+                              ? shipkit::ExitCode::timeout
+                              : shipkit::ExitCode::check_failed;
+      expect(row.green ? (result && result->verdict == "GREEN")
+                       : (!result && result.error().code == expected_error))
+        << row.check << row.other << row.output
+        << (result ? result->verdict : result.error().message);
+    }
 
     // Simulate merge on origin/main and verify pr land refuses without learn review, then succeeds.
     (void)git_cmd(real_runner, main_repo, {"merge", "-q", "--no-ff", "-m", "merge #7", "wt/feat"});
