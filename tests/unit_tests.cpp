@@ -625,9 +625,13 @@ jobs:
       int attempt;
       bool same_head;
       bool green;
+      int unavailable_polls = 0;
+      bool actions_check = true;
+      bool sibling_running = false;
     };
     auto const existing_pr = runner.handler;
     ship_opts.allow_docs_only_skips = true;
+    ship_opts.max_waits = 1;
     for (auto const &row : std::vector<VerdictCase>{
            {"skipped", "success", "success", "true", 7, 1, true, true},
            {"skipped", "success", "success", "false", 7, 1, true, false},
@@ -638,17 +642,32 @@ jobs:
            {"success", "success", "", "", 0, 0, false, true},
            {"skipped", "failure", "success", "true", 7, 1, true, false},
            {"neutral", "success", "success", "true", 7, 1, true, false},
+           {"skipped", "success", "success", "true", 7, 1, true, true, 1},
+           {"skipped", "success", "success", "true", 7, 1, true, true, 0, true, true},
+           {"skipped", "success", "success", "false", 7, 1, true, false, 1},
+           {"skipped", "success", "success", "true", 7, 1, true, false, 2},
+           {"skipped", "success", "success", "true", 7, 1, true, false, 0, false},
+           {"skipped", "success", "success", "true\n2026-12-03T00:00:01Z docs_only=true", 7, 1,
+            true, false},
          }) {
+      int polls = 0;
+      int log_reads = 0;
+      std::ostringstream poll_output;
       runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
         auto args = shipkit::util::join(spec.argv, " ");
         auto ok = [](std::string json) -> shipkit::ProcessResult {
           return {0, std::move(json), "", false};
         };
         if (args.find("/check-runs?") != std::string::npos) {
-          return ok(R"({"check_runs":[{"id":11,"name":"ci","status":"completed","conclusion":")"
-                    + row.check
-                    + R"("},{"id":12,"name":"tests","status":"completed","conclusion":")"
-                    + row.other + R"("}]})");
+          ++polls;
+          auto sibling_status = (row.sibling_running || row.unavailable_polls > 0) && polls == 1
+                                  ? "in_progress"
+                                  : "completed";
+          return ok(std::string(R"({"check_runs":[{"id":11,"app":{"slug":")")
+                    + (row.actions_check ? "github-actions" : "other")
+                    + R"("},"name":"ci","status":"completed","conclusion":")" + row.check
+                    + R"("},{"id":12,"name":"tests","status":")" + sibling_status
+                    + R"(","conclusion":")" + row.other + R"("}]})");
         }
         if (args == "gh api repos/ray-manaloto/demo/actions/jobs/11") {
           return ok(
@@ -663,15 +682,30 @@ jobs:
                     + R"(,"run_attempt":)" + std::to_string(row.attempt) + R"(,"head_sha":")"
                     + (row.same_head ? head : "other") + R"("}]}])");
         }
-        if (args == "gh run view 7 --repo ray-manaloto/demo --attempt 1 --job 20 --log") {
-          return ok("Changes\tClassify changed paths\t2026-12-03T00:00:00Z docs_only=" + row.output
-                    + "\n");
+        if (args
+            == "gh api --allow-escape-sequences repos/ray-manaloto/demo/actions/jobs/20/logs") {
+          if (++log_reads <= row.unavailable_polls) {
+            return {1, "", "log not available", false};
+          }
+          return ok("2026-12-03T00:00:00.1234567Z docs_only=" + row.output + "\n");
         }
         return existing_pr(spec);
       };
-      auto result = shipkit::run_pr_ship(runner, ship_opts, out, err_out);
+      auto result = shipkit::run_pr_ship(runner, ship_opts, poll_output, err_out);
+      if (row.sibling_running) {
+        expect(polls == 2 && log_reads == 2);
+        expect(poll_output.str().find("required 1/2 complete") != std::string::npos);
+      }
+      if (row.unavailable_polls > 0) {
+        expect(polls == 2 && log_reads == 2);
+        expect(poll_output.str().find("waiting for docs-only evidence for ci")
+               != std::string::npos);
+        expect(poll_output.str().find("required 0/2 complete") != std::string::npos);
+      }
+      auto expected_error =
+        row.unavailable_polls == 2 ? shipkit::ExitCode::timeout : shipkit::ExitCode::check_failed;
       expect(row.green ? (result && result->verdict == "GREEN")
-                       : (!result && result.error().code == shipkit::ExitCode::check_failed))
+                       : (!result && result.error().code == expected_error))
         << row.check << row.other << row.output
         << (result ? result->verdict : result.error().message);
     }

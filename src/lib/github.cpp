@@ -83,6 +83,10 @@ struct GhWorkflowsPageJson {
 };
 
 struct GhCheckRunItemJson {
+  struct App {
+    std::string slug;
+  };
+  std::optional<App> app;
   std::int64_t id = 0;
   std::string name;
   std::string status;
@@ -952,39 +956,41 @@ auto GitHubClient::fetch_check_runs(std::string_view repo, std::string_view head
   std::vector<CheckRun> runs;
   for (auto const &page : pages) {
     for (auto const &cr : *page.check_runs) {
-      runs.push_back(CheckRun{cr.name, cr.status, cr.conclusion.value_or(""), cr.id});
+      runs.push_back(CheckRun{cr.name, cr.status, cr.conclusion.value_or(""), cr.id,
+                              cr.app && cr.app->slug == "github-actions"});
     }
   }
   return runs;
 }
 
-auto GitHubClient::is_docs_only_skip(std::string_view repo, std::string_view head_sha,
-                                     CheckRun const &check) const -> Result<bool> {
-  if (check.status != "completed" || check.conclusion != "skipped" || check.id <= 0) {
-    return false;
+auto GitHubClient::docs_only_verdict(std::string_view repo, std::string_view head_sha,
+                                     CheckRun const &check) const -> DocsOnlyVerdict {
+  if (check.status != "completed" || check.conclusion != "skipped" || check.id <= 0
+      || !check.github_actions) {
+    return DocsOnlyVerdict::failed;
   }
   auto const actions = "repos/" + std::string(repo) + "/actions/";
   auto job_json = gh_once({"api", actions + "jobs/" + std::to_string(check.id)});
   if (!job_json) {
-    return std::unexpected(job_json.error());
+    return DocsOnlyVerdict::pending;
   }
   constexpr glz::opts kOpts{.error_on_unknown_keys = false};
   detail::ActionsJob job;
   if (glz::read<kOpts>(job, *job_json) || job.id != check.id || job.name != check.name
       || job.status != "completed" || job.conclusion != "skipped" || job.head_sha != head_sha
       || job.run_id <= 0 || job.run_attempt <= 0) {
-    return false;
+    return DocsOnlyVerdict::failed;
   }
   auto const run = std::to_string(job.run_id);
   auto const attempt = std::to_string(job.run_attempt);
   auto jobs = gh_once({"api", "--paginate", "--slurp",
                        actions + "runs/" + run + "/attempts/" + attempt + "/jobs?per_page=100"});
   if (!jobs) {
-    return std::unexpected(jobs.error());
+    return DocsOnlyVerdict::pending;
   }
   std::vector<detail::ActionsJobsPage> pages;
   if (glz::read<kOpts>(pages, *jobs)) {
-    return false;
+    return DocsOnlyVerdict::failed;
   }
   std::int64_t changes_id = 0;
   for (auto const &page : pages) {
@@ -993,44 +999,47 @@ auto GitHubClient::is_docs_only_skip(std::string_view repo, std::string_view hea
         continue;
       }
       if (changes_id != 0 || candidate.id <= 0 || candidate.run_id != job.run_id
-          || candidate.run_attempt != job.run_attempt || candidate.head_sha != head_sha
-          || candidate.status != "completed" || candidate.conclusion != "success") {
-        return false;
+          || candidate.run_attempt != job.run_attempt || candidate.head_sha != head_sha) {
+        return DocsOnlyVerdict::failed;
+      }
+      if (candidate.status != "completed") {
+        return DocsOnlyVerdict::pending;
+      }
+      if (candidate.conclusion != "success") {
+        return DocsOnlyVerdict::failed;
       }
       changes_id = candidate.id;
     }
   }
   if (changes_id == 0) {
-    return false;
+    return DocsOnlyVerdict::pending;
   }
-  auto logs = gh_once({"run", "view", run, "--repo", std::string(repo), "--attempt", attempt,
-                       "--job", std::to_string(changes_id), "--log"});
-  if (!logs) {
-    return std::unexpected(logs.error());
+  // Capture the per-job log internally. Runner formatting may include ANSI escapes.
+  auto logs = gh_once(
+    {"api", "--allow-escape-sequences", actions + "jobs/" + std::to_string(changes_id) + "/logs"});
+  if (!logs || logs->empty()) {
+    return DocsOnlyVerdict::pending;
   }
-  // The classifier writes the same key/value lines to stdout and GITHUB_OUTPUT.
-  // gh prefixes each log record with job, step and a UTC timestamp.
+  // The Changes job echoes its classifier output as one timestamped, standalone record.
   bool found = false;
   for (auto const &raw : util::split_lines(*logs)) {
-    constexpr std::string_view prefix = "Changes\tClassify changed paths\t";
     std::string_view line(raw);
-    if (!line.starts_with(prefix)) {
-      continue;
-    }
-    line.remove_prefix(prefix.size());
     auto const space = line.find(' ');
-    if (space == std::string_view::npos || !line.substr(0, space).ends_with("Z")) {
+    if (space == std::string_view::npos) {
       continue;
     }
     auto const record = line.substr(space + 1);
-    if (record.starts_with("docs_only=")) {
-      if (found || record != "docs_only=true") {
-        return false;
-      }
-      found = true;
+    if (!record.starts_with("docs_only=")) {
+      continue;
     }
+    auto const timestamp = line.substr(0, space);
+    if (found || record != "docs_only=true" || !timestamp.ends_with("Z")
+        || !parse_iso8601_utc_ns(timestamp)) {
+      return DocsOnlyVerdict::failed;
+    }
+    found = true;
   }
-  return found;
+  return found ? DocsOnlyVerdict::passed : DocsOnlyVerdict::failed;
 }
 
 auto GitHubClient::listen_pr_events(std::string_view pr_url, std::string_view timeout) const

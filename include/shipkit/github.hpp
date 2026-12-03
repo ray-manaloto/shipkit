@@ -39,11 +39,14 @@ struct RequiredChecks {
   std::vector<std::string> checks;
 };
 
+enum class DocsOnlyVerdict { pending, failed, passed };
+
 struct CheckRun {
   std::string name;
   std::string status;
   std::string conclusion;
   std::int64_t id = 0;
+  bool github_actions = false;
 };
 
 struct PrInfo {
@@ -112,8 +115,8 @@ public:
   [[nodiscard]] auto fetch_check_runs(std::string_view repo, std::string_view head_sha) const
     -> Result<std::vector<CheckRun>>;
 
-  [[nodiscard]] auto is_docs_only_skip(std::string_view repo, std::string_view head_sha,
-                                       CheckRun const &check) const -> Result<bool>;
+  [[nodiscard]] auto docs_only_verdict(std::string_view repo, std::string_view head_sha,
+                                       CheckRun const &check) const -> DocsOnlyVerdict;
 
   [[nodiscard]] auto listen_pr_events(std::string_view pr_url, std::string_view timeout) const
     -> int;

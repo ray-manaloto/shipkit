@@ -19,7 +19,10 @@ mise use -g "github:ray-manaloto/shipkit@0.1.3"
 
 Use `--allow-docs-only-skips` when the workflow's successful `Changes` job echoes
 its `docs_only=true` output in the `Classify changed paths` step. Shipkit checks
-the skipped job's head SHA, workflow run and attempt. Missing evidence, other
+the skipped job's head SHA, workflow run and attempt. It reads the completed job's
+REST log while sibling jobs run and waits up to the normal timeout when the log
+is unavailable. Only the classifier may emit a standalone `docs_only=` record
+in that job. Missing or conflicting classifier output, other
 skips and neutral conclusions prevent READY. This flag takes precedence over
 `--allow-skipped` and `allow_skipped_checks`. By default, only success passes.
 
