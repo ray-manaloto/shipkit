@@ -158,6 +158,9 @@ auto build_env(bool landing, std::vector<std::string> const &unset_env,
                      "SHIPKIT_LAND_WORKTREE",
                      "PLAN_ID",
                      "GH_HOST",
+                     "GIT_CONFIG_GLOBAL",
+                     "GIT_CONFIG_NOSYSTEM",
+                     "GIT_SSH",
                      "SSH_AUTH_SOCK",
                      "SSL_CERT_FILE",
                      "NODE_EXTRA_CA_CERTS"}) {
@@ -253,6 +256,28 @@ auto SystemProcessRunner::run(ProcessSpec const &spec) -> ProcessResult {
     return res;
   }
 
+  auto env_storage = build_env(landing_, spec.unset_env, spec.set_env);
+  if (landing_ && spec.argv.size() > 1 && spec.argv[0] == "hc" && spec.argv[1] == "run") {
+    ProcessSpec check;
+    check.argv = {"betterleaks", "stdin", "--no-banner", "--redact", "--ignore-gitleaks-allow"};
+    check.stdin_data = util::join(spec.argv, "\n") + "\n" + util::join(env_storage, "\n");
+    check.timeout = std::chrono::seconds{10};
+    // Some proxy passwords do not resemble tokens. Reject URL userinfo independently.
+    bool authenticated_url = false;
+    for (auto pos = check.stdin_data.find("://"); pos != std::string::npos;
+         pos = check.stdin_data.find("://", pos + 3)) {
+      auto start = pos + 3;
+      auto end = check.stdin_data.find_first_of("/?# \r\n\t", start);
+      if (check.stdin_data.substr(start, end - start).contains('@')) {
+        authenticated_url = true;
+        break;
+      }
+    }
+    if (authenticated_url || run(check).exit_code != 0) {
+      res.stderr_str = "refused unverified Herdr handoff arguments or environment";
+      return res;
+    }
+  }
   int in_pipe[2]{-1, -1};
   int out_pipe[2]{-1, -1};
   int err_pipe[2]{-1, -1};
@@ -275,7 +300,6 @@ auto SystemProcessRunner::run(ProcessSpec const &spec) -> ProcessResult {
     }
   }
 
-  auto env_storage = build_env(landing_, spec.unset_env, spec.set_env);
   std::vector<char *> envp;
   envp.reserve(env_storage.size() + 1);
   for (auto &s : env_storage) {

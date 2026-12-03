@@ -275,6 +275,14 @@ auto main(int argc, char **argv) -> int {
   }
 
   if (pr_land->parsed()) {
+    if (auto host = shipkit::util::getenv_opt("GH_HOST");
+        host
+        && host->find_first_not_of(
+             "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-:[]")
+             != std::string::npos) {
+      std::cerr << "pr:land: GH_HOST must contain only a hostname and optional port\n";
+      return static_cast<int>(shipkit::ExitCode::refused);
+    }
     land_opts.stream_output = !json_out;
     if (opt_land_pr->count() > 0) {
       land_opts.pr_number = land_pr_num;

@@ -580,6 +580,28 @@ jobs:
     expect(hc_calls[2] == "hc rm a");
   };
 
+  "worktree guard refuses incomplete process scans even with force"_test = [] {
+    TempDir tmp("shipkit-incomplete-scan");
+    for (auto const &failure : std::vector<shipkit::ProcessResult>{
+           {1, "", "", false}, {0, "1 0 S init\n", "", true}, {0, "unreadable row\n", "", false}}) {
+      MockRunner runner;
+      bool scanned = false;
+      runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+        if (spec.argv.front() == "ps") {
+          scanned = true;
+          return failure;
+        }
+        expect(spec.argv.size() >= 2 && spec.argv[0] == "hc" && spec.argv[1] == "ls");
+        return {0, "[]", "", false};
+      };
+      for (bool force : {false, true}) {
+        scanned = false;
+        auto result = shipkit::guard_worktree_removal(runner, tmp.path, nullptr, force);
+        expect(scanned && !result.has_value());
+      }
+    }
+  };
+
   "worktree audit classification and prune-merged allowlist"_test = [] {
     TempDir tmp("shipkit-audit");
     ScopedEnv git_no_sys("GIT_CONFIG_NOSYSTEM", "1");

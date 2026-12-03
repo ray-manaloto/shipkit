@@ -150,6 +150,9 @@ case "$1 $2" in""",
     command = """
 export PATH="$2/bin:$PATH" XDG_STATE_HOME="$2/state" PLAN_ID=fixture GH_HOST=example.invalid
 export GH_TOKEN=fixture-secret HTTPS_PROXY=http://fixture-proxy.invalid
+fixture_origin=https://
+SSH_AUTH_SOCK="${fixture_origin}fixture:fixture-proxy@example.invalid" "$1" pr land --pr 1 > "$2/invalid-env.log" 2>&1 && exit 17
+GH_HOST="${fixture_origin}fixture-user:fixture-pass@example.invalid" "$1" pr land --pr 1 > "$2/invalid-host.log" 2>&1 && exit 18
 "$1" pr land --pr 1 > "$2/denied.log" 2>&1 && exit 19
 test -d "$2/topic" || exit 20
 touch "$2/usable"
@@ -188,6 +191,10 @@ touch "$2/resumed"
             ):
                 break
             time.sleep(0.1)
+        rejected_env = (root / "invalid-env.log").read_text()
+        assert "refused unverified Herdr handoff" in rejected_env and "fixture-proxy" not in rejected_env
+        rejected = (root / "invalid-host.log").read_text()
+        assert "GH_HOST must contain only a hostname" in rejected and "fixture-pass" not in rejected
         assert "scoped credential helper exited with status 4" in (root / "denied.log").read_text()
         trace = (root / "land.log").read_text()
         assert not (root / "resumed").exists(), trace

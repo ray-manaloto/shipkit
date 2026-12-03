@@ -391,8 +391,8 @@ auto supervise_land(ProcessRunner &runner, std::filesystem::path const &root,
                "env",
                "SHIPKIT_LAND_PARENT=" + scan.self_tab,
                "SHIPKIT_LAND_WORKTREE=" + root.string()};
-  for (auto key :
-       {"PATH", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "PLAN_ID", "GH_HOST", "SSH_AUTH_SOCK"}) {
+  for (auto key : {"PATH", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "PLAN_ID", "GH_HOST",
+                   "SSH_AUTH_SOCK", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_SSH"}) {
     if (auto value = util::getenv_opt(key)) {
       spec.argv.push_back(std::string(key) + "=" + *value);
     }
@@ -400,6 +400,9 @@ auto supervise_land(ProcessRunner &runner, std::filesystem::path const &root,
   spec.argv.insert(spec.argv.end(), command.begin(), command.end());
   spec.stream_output = true;
   auto run = runner.run(spec);
+  if (run.exit_code < 0 && !run.stderr_str.empty()) {
+    return err(ExitCode::refused, run.stderr_str);
+  }
   if (run.exit_code < 0 || run.timed_out) {
     return err(ExitCode::refused, "independent Herdr landing command did not finish");
   }
