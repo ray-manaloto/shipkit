@@ -8,7 +8,7 @@ description: >
 license: MIT
 metadata:
   author: ray-manaloto
-  version: "0.1.3"
+  version: "0.1.4"
 ---
 
 # shipkit

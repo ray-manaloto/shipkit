@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "shipkit/util.hpp"
+#include "shipkit/herdr_tidy.hpp"
 
 namespace shipkit {
 namespace {
@@ -517,8 +518,12 @@ auto GitClient::worktree_add(std::filesystem::path const &wt_dir, std::string_vi
   return {};
 }
 
-auto GitClient::worktree_remove(std::filesystem::path const &wt_dir, bool force) const
+auto GitClient::worktree_remove(std::filesystem::path const &wt_dir, bool force,
+                                std::ostream *land_output, bool force_live_tabs) const
   -> Result<void> {
+  if (auto guard = guard_worktree_removal(runner_, wt_dir, land_output, force_live_tabs); !guard) {
+    return guard;
+  }
   std::vector<std::string> args{"worktree", "remove"};
   if (force) {
     args.emplace_back("--force");

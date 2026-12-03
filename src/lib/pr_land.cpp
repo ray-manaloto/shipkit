@@ -1,5 +1,9 @@
 #include "shipkit/pr_land.hpp"
 
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <sstream>
 #include <string>
@@ -180,6 +184,24 @@ auto run_pr_land(ProcessRunner &runner, PrLandOptions const &opts, std::ostream 
   }
 
   // 3. Fast-forward the main checkout and confirm the merge commit is on it.
+  // Each linked worktree resolves the same Git directory. The kernel releases
+  // the lock if a landing process exits during fast-forward or cleanup.
+  auto common_dir = git.common_dir();
+  if (!common_dir) {
+    return std::unexpected(common_dir.error());
+  }
+  struct LandLock {
+    int fd;
+    ~LandLock() {
+      if (fd >= 0) {
+        ::close(fd);
+      }
+    }
+  } lock{::open((*common_dir / "shipkit-land.lock").c_str(),
+                O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600)};
+  if (lock.fd < 0 || ::flock(lock.fd, LOCK_EX | LOCK_NB) != 0) {
+    return err(ExitCode::refused, "cannot acquire main checkout landing lock; retry the land");
+  }
   GitClient main_git(runner, main_root);
 
   auto main_branch = main_git.current_branch();
@@ -323,7 +345,8 @@ auto run_pr_land(ProcessRunner &runner, PrLandOptions const &opts, std::ostream 
       }
     }
   }
-  if (auto rm_wt = main_git.worktree_remove(wt_path, false); !rm_wt.has_value()) {
+  if (auto rm_wt = main_git.worktree_remove(wt_path, false, &out, opts.force_live_tabs);
+      !rm_wt.has_value()) {
     return err(ExitCode::refused, rm_wt.error().message);
   }
   if (main_git.show_ref_exists("refs/heads/" + branch)) {

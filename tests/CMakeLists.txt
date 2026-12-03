@@ -9,3 +9,15 @@ target_compile_options(
 )
 
 add_test(NAME shipkit-tests COMMAND shipkit-tests)
+
+find_program(HERDR_CLI hc)
+find_package(Python3 QUIET COMPONENTS Interpreter)
+if(HERDR_CLI AND Python3_Interpreter_FOUND)
+  add_test(
+    NAME shipkit-self-land
+    COMMAND
+      "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/self_land.py"
+      "$<TARGET_FILE:shipkit>" "${HERDR_CLI}"
+  )
+  set_tests_properties(shipkit-self-land PROPERTIES TIMEOUT 75)
+endif()

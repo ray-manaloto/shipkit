@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.31)
 
 include(cmake/prelude.cmake)
 
-project(shipkit VERSION 0.1.3 LANGUAGES CXX)
+project(shipkit VERSION 0.1.4 LANGUAGES CXX)
 
 include(cmake/project-is-top-level.cmake)
 include(cmake/variables.cmake)
@@ -13,6 +13,7 @@ find_package(glaze CONFIG REQUIRED)
 add_library(
   shipkit-lib
   STATIC
+  src/lib/agent_processes.cpp
   src/lib/config.cpp
   src/lib/git.cpp
   src/lib/github.cpp

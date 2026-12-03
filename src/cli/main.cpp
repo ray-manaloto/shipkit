@@ -8,6 +8,7 @@
 
 #include "shipkit/config.hpp"
 #include "shipkit/herdr_tidy.hpp"
+#include "shipkit/git.hpp"
 #include "shipkit/pr_land.hpp"
 #include "shipkit/pr_ship.hpp"
 #include "shipkit/process.hpp"
@@ -144,13 +145,18 @@ auto main(int argc, char **argv) -> int {
   pr_ship->add_option("--base", ship_base, "Override base branch");
 
   shipkit::PrLandOptions land_opts;
+  bool land_self_tab = false;
   int land_pr_num = 0;
   std::string land_base;
   auto *pr_land = pr_cmd->add_subcommand(
     "land",
     "Verify merged PR and learn review, fast-forward base, remove worktree, run herdr tidy");
+  pr_land->add_flag("--print-self-tab", land_self_tab,
+                    "Print the verified calling agent tab inside this worktree and exit");
   auto *opt_land_pr = pr_land->add_option("--pr", land_pr_num,
                                           "PR number (default: merged PR for current wt/* branch)");
+  pr_land->add_flag("--force-live-tabs", land_opts.force_live_tabs,
+                    "Record resume IDs and stop occupied Herdr tabs before removal");
   pr_land->add_flag("--skip-learn-check", land_opts.skip_learn_check,
                     "Land without a recorded post-task-learn review (warns)");
   pr_land->add_option("--base", land_base, "Override base branch");
@@ -175,6 +181,8 @@ auto main(int argc, char **argv) -> int {
   auto *wt_rm =
     wt_cmd->add_subcommand("rm", "Remove a sibling git worktree and its wt/<slug> branch");
   wt_rm->add_option("slug", wt_rm_opts.slug, "Worktree slug to remove")->required();
+  wt_rm->add_flag("--force-live-tabs", wt_rm_opts.force_live_tabs,
+                  "Record resume IDs and stop occupied Herdr tabs before removal");
   wt_rm->add_flag("--force", wt_rm_opts.force, "Force remove even if dirty or unmerged");
 
   shipkit::WorktreeAuditOptions wt_audit_opts;
@@ -273,6 +281,45 @@ auto main(int argc, char **argv) -> int {
     }
     if (!land_base.empty()) {
       land_opts.base_branch = land_base;
+    }
+    if (shipkit::util::getenv_opt("SHIPKIT_LAND_PARENT")) {
+      if (auto target = shipkit::util::getenv_opt("SHIPKIT_LAND_WORKTREE")) {
+        land_opts.cwd = *target;
+      }
+    }
+    shipkit::GitClient git(runner,
+                           land_opts.cwd.empty() ? std::filesystem::current_path() : land_opts.cwd);
+    if (land_self_tab) {
+      auto root = git.toplevel();
+      if (!root) {
+        return static_cast<int>(root.error().code);
+      }
+      auto scan = shipkit::scan_live_agents(runner, *root, true);
+      if (!scan.problems.empty()) {
+        std::cerr << shipkit::util::join(scan.problems, ", ") << '\n';
+        return static_cast<int>(shipkit::ExitCode::refused);
+      }
+      std::cout << scan.self_tab << '\n';
+      return 0;
+    }
+    if (auto root = git.toplevel()) {
+      std::vector<std::string> command(argv, argv + argc);
+      auto executable = runner.find_in_path(command.front());
+      if (executable) {
+        command.front() = std::filesystem::absolute(*executable).string();
+      }
+      auto supervised = shipkit::supervise_land(runner, *root, command);
+      if (!supervised) {
+        if (json_out) {
+          emit_json_err(supervised.error());
+        } else {
+          std::cerr << "pr:land: REFUSED: " << supervised.error().message << '\n';
+        }
+        return static_cast<int>(supervised.error().code);
+      }
+      if (*supervised) {
+        return **supervised;
+      }
     }
     auto res = shipkit::run_pr_land(runner, land_opts, out, err_out);
     if (!res.has_value()) {

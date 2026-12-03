@@ -105,8 +105,9 @@ public:
   worktree_add(std::filesystem::path const &wt_dir, std::string_view branch,
                std::optional<std::string_view> new_branch_base = std::nullopt) const
     -> Result<void>;
-  [[nodiscard]] auto worktree_remove(std::filesystem::path const &wt_dir, bool force) const
-    -> Result<void>;
+  [[nodiscard]] auto worktree_remove(std::filesystem::path const &wt_dir, bool force,
+                                     std::ostream *land_output = nullptr,
+                                     bool force_live_tabs = false) const -> Result<void>;
   [[nodiscard]] auto branch_delete(std::string_view branch, bool force) const -> Result<void>;
   [[nodiscard]] auto update_ref_delete(std::string_view ref, std::string_view old_val) const
     -> Result<void>;
