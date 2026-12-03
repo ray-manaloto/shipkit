@@ -345,8 +345,10 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
         continue;
       }
       bool passing =
-        is_check_passing(check.conclusion, allow_skipped && !opts.allow_docs_only_skips);
-      if (opts.allow_docs_only_skips && check.conclusion == "skipped") {
+        is_check_passing(check.conclusion, allow_skipped && !opts.docs_only_skip_checks);
+      if (check.conclusion == "skipped" && opts.docs_only_skip_checks && !name.empty()
+          && std::ranges::find(*opts.docs_only_skip_checks, name)
+               != opts.docs_only_skip_checks->end()) {
         auto proof = gh.docs_only_verdict(repo_res->name_with_owner, head, check);
         if (proof == DocsOnlyVerdict::pending) {
           out << "pr:ship: waiting for docs-only evidence for " << name << '\n';

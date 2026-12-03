@@ -629,12 +629,38 @@ jobs:
       bool actions_check = true;
       int unfinished_polls = 0;
       std::string step = "Classify changed paths";
+      std::vector<std::string> eligible = {"Bootstrap Convergence", "Lint, Gates, and Tests"};
     };
     auto const existing_pr = runner.handler;
-    ship_opts.allow_docs_only_skips = true;
     ship_opts.max_waits = 1;
     for (auto const &row : std::vector<VerdictCase>{
            {"skipped", "success", "success", "true", 7, 1, true, true},
+           {"skipped",
+            "success",
+            "success",
+            "true",
+            7,
+            1,
+            true,
+            false,
+            0,
+            true,
+            0,
+            "Classify changed paths",
+            {"Bootstrap Convergence"}},
+           {"skipped",
+            "success",
+            "success",
+            "true",
+            7,
+            1,
+            true,
+            false,
+            0,
+            true,
+            0,
+            "Classify changed paths",
+            {}},
            {"skipped", "success", "success", "false", 7, 1, true, false},
            {"skipped", "success", "failure", "true", 7, 1, true, false},
            {"skipped", "success", "success", "true", 8, 1, true, false},
@@ -654,6 +680,7 @@ jobs:
             "true\nChanges\tClassify changed paths\t2026-12-03T00:00:01Z docs_only=true", 7, 1,
             true, false},
          }) {
+      ship_opts.docs_only_skip_checks = row.eligible;
       int polls = 0;
       int log_reads = 0;
       std::ostringstream poll_output;
@@ -667,13 +694,13 @@ jobs:
           auto sibling_status = polls <= row.unfinished_polls ? "in_progress" : "completed";
           return ok(std::string(R"({"check_runs":[{"id":11,"app":{"slug":")")
                     + (row.actions_check ? "github-actions" : "other")
-                    + R"("},"name":"ci","status":"completed","conclusion":")" + row.check
-                    + R"("},{"id":12,"name":"tests","status":")" + sibling_status
+                    + R"("},"name":"Lint, Gates, and Tests","status":"completed","conclusion":")"
+                    + row.check + R"("},{"id":12,"name":"tests","status":")" + sibling_status
                     + R"(","conclusion":")" + row.other + R"("}]})");
         }
         if (args == "gh api repos/ray-manaloto/demo/actions/jobs/11") {
           return ok(
-            R"({"id":11,"name":"ci","status":"completed","conclusion":"skipped","run_id":7,"run_attempt":1,"head_sha":")"
+            R"({"id":11,"name":"Lint, Gates, and Tests","status":"completed","conclusion":"skipped","run_id":7,"run_attempt":1,"head_sha":")"
             + head + R"("})");
         }
         if (
@@ -703,7 +730,7 @@ jobs:
       }
       if (row.unavailable_polls > 0) {
         expect(polls == 2 && log_reads == 2);
-        expect(poll_output.str().find("waiting for docs-only evidence for ci")
+        expect(poll_output.str().find("waiting for docs-only evidence for Lint, Gates, and Tests")
                != std::string::npos);
         expect(poll_output.str().find("required 1/2 complete") != std::string::npos);
       }

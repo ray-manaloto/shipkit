@@ -17,7 +17,10 @@ mise use -g "github:ray-manaloto/shipkit@0.1.3"
 - `shipkit worktree audit` — classify local branches/worktrees (`--prune-merged`, `--doctor`).
 - `shipkit herdr tidy` — list or close finished Herdr agent tabs whose worktree is gone.
 
-Use `--allow-docs-only-skips` when the workflow's successful `Changes` job echoes
+Pass `--allow-docs-only-skips "Lint, Gates, and Tests" --allow-docs-only-skips "Bootstrap Convergence"`
+to allow just those two exact names. Repeat the option once per eligible check.
+Commas are part of the name. An empty allowlist makes no skip eligible.
+For each listed skip, the workflow's successful `Changes` job must echo
 its `docs_only=true` output in the `Classify changed paths` step. Shipkit checks
 the skipped job's head SHA, workflow run and attempt. It waits for that attempt to finish, then
 reads the log records labeled with the job and classifier step. An unfinished
