@@ -216,6 +216,7 @@ suite shipkit_tests = [] {
       auto result = shipkit::GitClient(runner, repo).worktree_remove(target, false, nullptr, true);
       expect(!result.has_value());
       expect(std::filesystem::is_directory(target));
+      expect(!std::filesystem::exists(tmp.path / "state/shipkit/land/retired-tabs.log"));
       for (auto const &args : runner.recorded) {
         expect(args.front() != "hc" || args[1] == "ls" || args[1] == "get");
       }

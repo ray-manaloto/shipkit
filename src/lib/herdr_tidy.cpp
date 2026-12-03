@@ -315,20 +315,20 @@ auto guard_worktree_removal(ProcessRunner &runner, std::filesystem::path const &
                != std::string::npos) {
         return err(ExitCode::refused, "cannot capture resume ID for " + tab.label);
       }
-      std::cerr << "WARNING: stopping " << tab.label << '\n';
       log << root.string() << " " << tab.label << " resume " << resume_id << '\n';
-    }
-    auto log_path = dir / "retired-tabs.log";
-    if (!append_retirement_log(log_path, log.str())) {
-      return err(ExitCode::refused, "cannot persist tab resume IDs; worktree retained");
     }
     if (preflight) {
       if (auto ready = preflight(); !ready) {
         return ready;
       }
     }
+    auto log_path = dir / "retired-tabs.log";
+    if (!append_retirement_log(log_path, log.str())) {
+      return err(ExitCode::refused, "cannot persist tab resume IDs; worktree retained");
+    }
     std::cerr << "Resume IDs saved in " << log_path << '\n';
     for (const auto &tab : scan.occupied) {
+      std::cerr << "WARNING: stopping " << tab.label << '\n';
       ProcessSpec interrupt;
       interrupt.argv = {"hc", "interrupt", tab.address};
       interrupt.timeout = std::chrono::seconds{30};
