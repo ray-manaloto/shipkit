@@ -130,11 +130,45 @@ auto is_executable_file(std::filesystem::path const &p) -> bool {
   return ::access(p.c_str(), X_OK) == 0;
 }
 
-auto build_env(std::vector<std::string> const &unset_env,
+auto build_env(bool landing, std::vector<std::string> const &unset_env,
                std::vector<std::pair<std::string, std::string>> const &set_env)
   -> std::vector<std::string> {
   std::unordered_map<std::string, std::string> env_map;
-  if (environ != nullptr) {
+  if (landing) {
+    // A landing spans independent terminals. Each GitHub call obtains its own
+    // scoped credentials. Local hooks and Herdr get only their runtime context.
+    for (auto key : {"MISE_ENV",
+                     "container",
+                     "HOME",
+                     "USER",
+                     "LOGNAME",
+                     "PATH",
+                     "TMPDIR",
+                     "LANG",
+                     "LC_ALL",
+                     "XDG_RUNTIME_DIR",
+                     "XDG_CONFIG_HOME",
+                     "XDG_STATE_HOME",
+                     "XDG_DATA_HOME",
+                     "HC_SESSION",
+                     "HC_SOCKET",
+                     "HC_TERMINAL_ID",
+                     "HERDR_TERMINAL",
+                     "SHIPKIT_LAND_PARENT",
+                     "SHIPKIT_LAND_WORKTREE",
+                     "PLAN_ID",
+                     "GH_HOST",
+                     "GIT_CONFIG_GLOBAL",
+                     "GIT_CONFIG_NOSYSTEM",
+                     "GIT_SSH",
+                     "SSH_AUTH_SOCK",
+                     "SSL_CERT_FILE",
+                     "NODE_EXTRA_CA_CERTS"}) {
+      if (auto value = util::getenv_opt(key)) {
+        env_map.emplace(key, *value);
+      }
+    }
+  } else if (environ != nullptr) {
     for (char **it = environ; *it != nullptr; ++it) {
       std::string_view entry{*it};
       auto eq = entry.find('=');
@@ -222,6 +256,28 @@ auto SystemProcessRunner::run(ProcessSpec const &spec) -> ProcessResult {
     return res;
   }
 
+  auto env_storage = build_env(landing_, spec.unset_env, spec.set_env);
+  if (landing_ && spec.argv.size() > 1 && spec.argv[0] == "hc" && spec.argv[1] == "run") {
+    ProcessSpec check;
+    check.argv = {"betterleaks", "stdin", "--no-banner", "--redact", "--ignore-gitleaks-allow"};
+    check.stdin_data = util::join(spec.argv, "\n") + "\n" + util::join(env_storage, "\n");
+    check.timeout = std::chrono::seconds{10};
+    // Some proxy passwords do not resemble tokens. Reject URL userinfo independently.
+    bool authenticated_url = false;
+    for (auto pos = check.stdin_data.find("://"); pos != std::string::npos;
+         pos = check.stdin_data.find("://", pos + 3)) {
+      auto start = pos + 3;
+      auto end = check.stdin_data.find_first_of("/?# \r\n\t", start);
+      if (check.stdin_data.substr(start, end - start).contains('@')) {
+        authenticated_url = true;
+        break;
+      }
+    }
+    if (authenticated_url || run(check).exit_code != 0) {
+      res.stderr_str = "refused unverified Herdr handoff arguments or environment";
+      return res;
+    }
+  }
   int in_pipe[2]{-1, -1};
   int out_pipe[2]{-1, -1};
   int err_pipe[2]{-1, -1};
@@ -244,7 +300,6 @@ auto SystemProcessRunner::run(ProcessSpec const &spec) -> ProcessResult {
     }
   }
 
-  auto env_storage = build_env(spec.unset_env, spec.set_env);
   std::vector<char *> envp;
   envp.reserve(env_storage.size() + 1);
   for (auto &s : env_storage) {

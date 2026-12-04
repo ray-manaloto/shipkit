@@ -96,7 +96,7 @@ public:
   using Handler = std::function<shipkit::ProcessResult(shipkit::ProcessSpec const &)>;
 
   Handler handler;
-  std::vector<std::string> tools_on_path{"git", "gh", "hc", "sh", "hk"};
+  std::vector<std::string> tools_on_path{"git", "gh", "shipkit-land-gh", "hc", "sh", "hk"};
   std::vector<std::vector<std::string>> recorded;
   shipkit::SystemProcessRunner real;
 
@@ -114,7 +114,7 @@ public:
         return std::filesystem::path("/usr/bin") / exe;
       }
     }
-    return real.find_in_path(exe);
+    return std::nullopt;
   }
 };
 
@@ -138,6 +138,298 @@ void commit_file(shipkit::ProcessRunner &runner, std::filesystem::path const &re
 } // namespace
 
 suite shipkit_tests = [] {
+  "worktree removal refuses occupied or uninspectable targets before invoking git"_test = [] {
+    for (std::string const mode : {"occupied", "outside", "unreadable", "empty"}) {
+      MockRunner runner;
+      bool removed = false;
+      runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+        if (spec.argv[0] == "ps") {
+          return {0, "1 0 S init\n", "", false};
+        }
+        if (spec.argv[0] == "git") {
+          removed = true;
+          return {0, "", "", false};
+        }
+        if (spec.argv[1] == "ls") {
+          if (mode == "unreadable") {
+            return {1, "", "unavailable", false};
+          }
+          return {0,
+                  mode == "empty"
+                    ? "[]"
+                    : R"([{"address":"t1","agent":"codex","state":"live","where":"space / busy"}])",
+                  "", false};
+        }
+        expect(spec.argv[1] == "get");
+        std::string cwd = mode == "occupied" ? "/repo/wt/nested" : "/repo/wt-sibling";
+        return {0, R"({"address":"t1","state":"live","foreground":{"cwd":")" + cwd + R"("}})", "",
+                false};
+      };
+      shipkit::GitClient git(runner, "/repo/main");
+      auto result = git.worktree_remove("/repo/wt", true);
+      expect(removed == (mode == "empty" || mode == "outside"));
+      expect(result.has_value() == removed);
+      if (mode == "occupied" && !result) {
+        expect(result.error().message.find("busy (t1)") != std::string::npos);
+      }
+    }
+  };
+
+  "forced tab retirement waits for a removable worktree"_test = [] {
+    for (auto const &[blocker, reason] : std::vector<std::pair<std::string, std::string>>{
+           {"locked", "unlocked linked worktree"},
+           {"dirty", "clean worktree"},
+           {"index.lock", "Git lock prevents retirement"},
+           {"modules", "submodule administration directory"},
+           {"gitlink", "submodule gitlink"},
+           {"uninitialized", ""}}) {
+      TempDir tmp("force-preflight");
+      ScopedEnv caller("HC_TERMINAL_ID", "fixture-caller");
+      ScopedEnv home("HOME", tmp.path.string());
+      ScopedEnv xdg("XDG_STATE_HOME", (tmp.path / "state").string());
+      MockRunner runner;
+      auto repo = tmp.path / "repo";
+      auto target = tmp.path / "topic";
+      (void)git_cmd(runner.real, tmp.path, {"init", "-q", "-b", "main", repo.string()});
+      commit_file(runner.real, repo, "README");
+      (void)git_cmd(runner.real, repo,
+                    {"worktree", "add", "-q", "-b", "wt/topic", target.string()});
+      if (blocker == "locked") {
+        (void)git_cmd(runner.real, repo, {"worktree", "lock", target.string()});
+      } else if (blocker == "dirty") {
+        write_file(target / "untracked", "retain");
+      } else if (blocker == "gitlink" || blocker == "uninitialized") {
+        std::string const child = "sub\tmodule\npath";
+        (void)git_cmd(runner.real, target, {"init", "-q", child});
+        commit_file(runner.real, target / child, "README");
+        (void)git_cmd(runner.real, target, {"add", child});
+        (void)git_cmd(runner.real, target, {"commit", "-qm", "add gitlink"});
+        if (blocker == "uninitialized") {
+          std::filesystem::rename(target / child, tmp.path / "child-repo");
+          std::filesystem::create_directory(target / child);
+        }
+      } else {
+        auto admin = git_cmd(runner.real, target, {"rev-parse", "--absolute-git-dir"});
+        if (blocker == "modules") {
+          std::filesystem::create_directory(std::filesystem::path(admin) / "modules");
+        } else {
+          write_file(std::filesystem::path(admin) / "index.lock", "");
+        }
+      }
+      bool closed = false;
+      runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+        auto const &args = spec.argv;
+        if (args[0] == "git") {
+          // Git 2.43 treats the unknown builtin_objectmode attribute as unset.
+          if (blocker == "gitlink" && args.back() == ":(attr:builtin_objectmode=160000)") {
+            return {0, "", "", false};
+          }
+          return runner.real.run(spec);
+        }
+        if (args[0] == "ps") {
+          return {0, "1 0 S init\n", "", false};
+        }
+        if (args[0] == "mise") {
+          return {0, "session-id", "", false};
+        }
+        if (args[1] == "ls") {
+          return {0, closed ? "[]" : R"([{"address":"t2","agent":"codex","name":"busy"}])", "",
+                  false};
+        }
+        if (blocker == "uninitialized" && (args[1] == "interrupt" || args[1] == "rm")) {
+          closed = args[1] == "rm";
+          return {0, "", "", false};
+        }
+        if (args[1] != "get") {
+          return {1, "", "unexpected retirement attempt", false};
+        }
+        return {
+          0, R"({"address":"t2","state":"live","foreground":{"cwd":")" + target.string() + R"("}})",
+          "", false};
+      };
+      auto result = shipkit::GitClient(runner, repo).worktree_remove(target, false, nullptr, true);
+      if (blocker == "uninitialized") {
+        expect(result.has_value()) << (result ? "" : result.error().message);
+        expect(closed);
+        expect(!std::filesystem::exists(target));
+        continue;
+      }
+      expect(!result.has_value());
+      if (!result) {
+        expect(result.error().message.find(reason) != std::string::npos)
+          << blocker << result.error().message;
+      }
+      expect(std::filesystem::is_directory(target));
+      expect(!std::filesystem::exists(tmp.path / "state/shipkit/land/retired-tabs.log"));
+      for (auto const &args : runner.recorded) {
+        expect(args.front() != "hc" || args[1] == "ls" || args[1] == "get");
+      }
+    }
+  };
+
+  "occupied shells survive force unless their idleness can be verified"_test = [] {
+    for (bool finished : {false, true}) {
+      MockRunner runner;
+      runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+        if (spec.argv.front() == "ps") {
+          return {0, "1 0 S init\n", "", false};
+        }
+        if (spec.argv[1] == "ls") {
+          return {0,
+                  finished ? R"([{"address":"t1","agent":"zsh","state":"finished"}])"
+                           : R"([{"address":"t1","agent":"zsh","name":"console","state":"live"}])",
+                  "", false};
+        }
+        expect(spec.argv[1] == "get");
+        return {0, R"({"address":"t1","state":"live","foreground":{"cwd":"/target/subdirectory"}})",
+                "", false};
+      };
+      auto result = shipkit::guard_worktree_removal(runner, "/target", nullptr, true);
+      expect(result.has_value() == finished);
+      if (!result) {
+        expect(result.error().message.contains("console (t1)"));
+      }
+    }
+  };
+
+  "forced removal records recoverable tabs before interrupt and checks their exit"_test = [] {
+    for (std::string const mode :
+         {"success", "unknown-session", "resume-option", "failed-interrupt", "still-live"}) {
+      TempDir state("land-force");
+      ScopedEnv state_env("XDG_STATE_HOME", state.path.string());
+      MockRunner runner;
+      bool interrupted = false;
+      bool closed = false;
+      runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+        auto const &args = spec.argv;
+        if (args.front() == "ps") {
+          return {0, "1 0 S init\n", "", false};
+        }
+        if (args.front() == "mise") {
+          expect(args.back() == "t2");
+          return {mode == "unknown-session" ? 1 : 0,
+                  mode == "resume-option" ? "--last" : "fixture-session", "", false};
+        }
+        if (args[1] == "ls") {
+          return {0,
+                  closed && mode != "still-live"
+                    ? "[]"
+                    : R"([{"address":"t2","agent":"codex","where":"space / busy"}])",
+                  "", false};
+        }
+        if (args[1] == "get") {
+          std::string argv = mode == "unknown-session" ? "[]" : R"(["codex","resume","--last"])";
+          return {0,
+                  R"({"address":"t2","state":"live","foreground":{"cwd":"/target","argv":)" + argv
+                    + "}}",
+                  "", false};
+        }
+        if (args[1] == "interrupt") {
+          std::ifstream log(state.path / "shipkit/land/retired-tabs.log");
+          std::string line;
+          expect(static_cast<bool>(std::getline(log, line)));
+          expect(line.find("busy (t2) resume fixture-session") != std::string::npos);
+          interrupted = true;
+          return {mode == "failed-interrupt" ? 1 : 0, "", "", false};
+        }
+        if (args[1] == "rm") {
+          closed = interrupted;
+        }
+        return {0, "", "", false};
+      };
+      auto result = shipkit::guard_worktree_removal(runner, "/target", nullptr, true);
+      expect(result.has_value() == (mode == "success"));
+      expect(interrupted == (mode != "unknown-session" && mode != "resume-option"));
+      expect(closed == (mode == "success" || mode == "still-live"));
+    }
+  };
+
+  "native agent process outside Herdr retains its working directory"_test = [] {
+    MockRunner runner;
+    runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+      if (spec.argv[0] == "ps") {
+        return {0, std::to_string(::getpid()) + " 1 S codex\n", "", false};
+      }
+      return {0, "[]", "", false};
+    };
+    auto result = shipkit::guard_worktree_removal(runner, std::filesystem::current_path(), nullptr);
+    expect(!result.has_value());
+    if (!result) {
+      expect(result.error().message.find("codex (PID " + std::to_string(::getpid()) + ")")
+             != std::string::npos);
+    }
+  };
+
+  "nested agent processes belong to their terminal until it disappears"_test = [] {
+    MockRunner runner;
+    auto pid = std::to_string(::getpid());
+    runner.handler = [&](shipkit::ProcessSpec const &) -> shipkit::ProcessResult {
+      return {0, "20 1 S shell\n21 20 S shell\n" + pid + " 21 S codex\n22 1 Z claude\n", "", false};
+    };
+    for (bool self : {false, true}) {
+      shipkit::LiveAgents scan;
+      ScopedEnv handoff("SHIPKIT_LAND_PARENT", "caller");
+      if (self) {
+        scan.self_tab = "caller";
+        scan.terminal_pid = 20;
+      } else {
+        scan.occupied.push_back({"t1", "caller (t1)", 23, 20});
+      }
+      shipkit::scan_agent_processes(runner, std::filesystem::current_path(), self, scan);
+      expect(scan.problems.empty());
+    }
+  };
+
+  "self land verifies retirement before allowing removal"_test = [] {
+    ScopedEnv me("HC_TERMINAL_ID", "finisher");
+    ScopedEnv parent("SHIPKIT_LAND_PARENT", "fixture");
+    for (bool shutdown_succeeds : {false, true}) {
+      MockRunner runner;
+      bool stopped = false;
+      int remaining_scans = 1;
+      bool kill_requested = false;
+      bool close_requested = false;
+      runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+        if (spec.argv.front() == "ps") {
+          return {0, "1 0 S init\n", "", false};
+        }
+        if (spec.argv[1] == "ls") {
+          return {
+            0,
+            stopped && remaining_scans-- <= 0
+              ? "[]"
+              : R"([{"address":"fixture","agent":"codex","state":"live","where":"space / caller"}])",
+            "", false};
+        }
+        if (spec.argv[1] == "get" && spec.argv[2] == "finisher") {
+          return {0, R"({"address":"finisher","parent":"fixture","die_with_parent":false})", "",
+                  false};
+        }
+        if (spec.argv[1] == "get") {
+          return {
+            0,
+            R"({"address":"fixture","state":"live","foreground":{"cwd":"/repo/worktree/subdir"}})",
+            "", false};
+        }
+        expect(spec.argv.back() == "fixture");
+        if (spec.argv[1] == "kill") {
+          kill_requested = true;
+        } else if (spec.argv[1] == "rm") {
+          close_requested = true;
+          stopped = kill_requested && shutdown_succeeds;
+        }
+        return {0, "", "", false};
+      };
+      std::ostringstream output;
+      auto result = shipkit::guard_worktree_removal(runner, "/repo/worktree", &output);
+      expect(kill_requested && close_requested);
+      expect(result.has_value() == shutdown_succeeds);
+      if (!result) {
+        expect(result.error().message.find("caller (fixture)") != std::string::npos);
+      }
+    }
+  };
+
   "util duration and slug validation"_test = [] {
     expect(shipkit::util::is_valid_slug("fix-123_ok"));
     expect(!shipkit::util::is_valid_slug(""));
@@ -405,12 +697,43 @@ jobs:
     expect(hc_calls[2] == "hc rm a");
   };
 
+  "worktree guard refuses incomplete process scans even with force"_test = [] {
+    TempDir tmp("shipkit-incomplete-scan");
+    for (auto const &failure : std::vector<shipkit::ProcessResult>{
+           {1, "", "", false}, {0, "1 0 S init\n", "", true}, {0, "unreadable row\n", "", false}}) {
+      MockRunner runner;
+      bool scanned = false;
+      runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+        if (spec.argv.front() == "ps") {
+          scanned = true;
+          return failure;
+        }
+        expect(spec.argv.size() >= 2 && spec.argv[0] == "hc" && spec.argv[1] == "ls");
+        return {0, "[]", "", false};
+      };
+      for (bool force : {false, true}) {
+        scanned = false;
+        auto result = shipkit::guard_worktree_removal(runner, tmp.path, nullptr, force);
+        expect(scanned && !result.has_value());
+      }
+    }
+  };
+
   "worktree audit classification and prune-merged allowlist"_test = [] {
     TempDir tmp("shipkit-audit");
     ScopedEnv git_no_sys("GIT_CONFIG_NOSYSTEM", "1");
     ScopedEnv git_no_glob("GIT_CONFIG_GLOBAL", "/dev/null");
     ScopedEnv xdg("XDG_STATE_HOME", (tmp.path / "state").string());
-    shipkit::SystemProcessRunner runner;
+    MockRunner runner;
+    runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+      if (spec.argv.front() == "hc") {
+        return {0, "[]", "", false};
+      }
+      if (spec.argv.front() == "ps") {
+        return {0, "1 0 S init\n", "", false};
+      }
+      return runner.real.run(spec);
+    };
 
     auto origin = tmp.path / "origin.git";
     auto main_repo = tmp.path / "repo";
@@ -605,8 +928,11 @@ jobs:
     write_file(body_file, "Test PR body\n");
 
     MockRunner runner;
-    runner.tools_on_path = {"git", "gh", "sh"};
+    runner.tools_on_path = {"git", "gh", "sh", "hc"};
     runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+      if (spec.argv[0] == "hc" && spec.argv[1] == "ls") {
+        return {0, "[]", "", false};
+      }
       if (spec.argv[0] != "gh") {
         return real_runner.run(spec);
       }
@@ -821,7 +1147,16 @@ jobs:
     (void)git_cmd(real_runner, main_repo, {"push", "-q", "origin", "main"});
     (void)git_cmd(real_runner, main_repo, {"reset", "--hard", "HEAD~1"});
 
-    runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+    runner.handler = [&](shipkit::ProcessSpec const &request) -> shipkit::ProcessResult {
+      auto spec = request;
+      if (spec.argv.front() == "shipkit-land-gh") {
+        spec.argv.front() = "gh";
+      } else {
+        expect(spec.argv.front() != "gh");
+      }
+      if (spec.argv[0] == "hc" && spec.argv[1] == "ls") {
+        return {0, "[]", "", false};
+      }
       if (spec.argv[0] != "gh") {
         return real_runner.run(spec);
       }
@@ -852,6 +1187,10 @@ jobs:
     shipkit::PrLandOptions land_opts;
     land_opts.cwd = feature;
     land_opts.no_herdr_tidy = true;
+    auto missing_helper = shipkit::run_pr_land(runner, land_opts, out, err_out);
+    expect(!missing_helper
+           && missing_helper.error().message.find("shipkit-land-gh") != std::string::npos);
+    runner.tools_on_path.emplace_back("shipkit-land-gh");
     auto blocked = shipkit::run_pr_land(runner, land_opts, out, err_out);
     expect(!blocked.has_value() && blocked.error().code == shipkit::ExitCode::refused);
 

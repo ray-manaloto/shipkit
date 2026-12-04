@@ -14,6 +14,7 @@ namespace shipkit {
 struct PrLandOptions {
   std::optional<int> pr_number;
   bool skip_learn_check = false;
+  bool force_live_tabs = false;
   std::optional<std::string> base_branch;
   bool no_herdr_tidy = false;
   bool no_audit_warn = false;

@@ -5,7 +5,7 @@ Shared PR ship/land, `wt/*` worktree lifecycle, branch audit, and Herdr tab clea
 ## Install
 
 ```sh
-mise use -g "github:ray-manaloto/shipkit@0.1.3"
+mise use -g "github:ray-manaloto/shipkit@0.1.4"
 ```
 
 ## Subcommands
@@ -28,6 +28,18 @@ check-run, job and attempt snapshots stay pending. Shipkit retries these and
 unavailable logs until the wait expires. Missing or conflicting classifier
 output, other skips and neutral conclusions prevent READY. This flag takes precedence over
 `--allow-skipped` and `allow_skipped_checks`. By default, only success passes.
+
+Shipkit checks Herdr tabs and local agent processes immediately before removing a worktree.
+An occupied worktree or an incomplete scan stops removal. When an agent lands its own
+worktree, a separate Herdr terminal in the main checkout closes the calling tab, scans again, and completes removal.
+Self-land also requires `betterleaks` on PATH to check the Herdr launch request before dispatch. Landing requires `shipkit-land-gh` on the caller and worker PATH. It accepts GitHub CLI arguments, authenticates each call for the current repository, and returns gh's output and exit status. A failed lookup leaves the caller and worktree in place.
+
+Shipkit reports plain terminals using the worktree. Move their shell to another directory or close them before retrying. Before retiring agent tabs, Shipkit checks the registered worktree, Git locks, directory permissions and, for unforced Git removal, cleanliness and submodules.
+
+`--force-live-tabs` saves the named tabs' resume IDs in the Shipkit state directory before interrupting and closing them.
+For each tab, Shipkit runs `mise run -q roll:session <tab-id>` from the user's home directory to resolve its current session. If the resolver is unavailable or returns an invalid ID, Shipkit retains the tabs and worktree.
+Removal still requires a successful scan with no remaining occupants. Wrappers can use `pr land --print-self-tab`
+to identify a calling agent that needs a handoff.
 
 ## Build and Test
 

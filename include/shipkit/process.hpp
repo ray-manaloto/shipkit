@@ -48,7 +48,10 @@ public:
 };
 
 class SystemProcessRunner final : public ProcessRunner {
+  bool landing_;
+
 public:
+  explicit SystemProcessRunner(bool landing = false) : landing_(landing) {}
   [[nodiscard]] auto run(ProcessSpec const &spec) -> ProcessResult override;
   [[nodiscard]] auto find_in_path(std::string_view exe) const
     -> std::optional<std::filesystem::path> override;

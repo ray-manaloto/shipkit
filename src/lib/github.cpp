@@ -401,14 +401,13 @@ auto strip_yaml_quotes(std::string_view s) -> std::string_view {
 
 } // namespace
 
-GitHubClient::GitHubClient(ProcessRunner &runner, std::filesystem::path cwd)
-  : runner_(runner), cwd_(std::move(cwd)) {}
+GitHubClient::GitHubClient(ProcessRunner &runner, std::filesystem::path cwd, std::string executable)
+  : runner_(runner), cwd_(std::move(cwd)), executable_(std::move(executable)) {}
 
 auto GitHubClient::gh_once(std::vector<std::string> args) const -> Result<std::string> {
-  std::vector<std::string> full{"gh"};
-  full.insert(full.end(), args.begin(), args.end());
   ProcessSpec spec;
-  spec.argv = std::move(full);
+  spec.argv.emplace_back(executable_);
+  spec.argv.insert(spec.argv.end(), args.begin(), args.end());
   spec.cwd = cwd_;
   spec.timeout = std::chrono::seconds{60};
   auto res = runner_.run(spec);
@@ -421,7 +420,9 @@ auto GitHubClient::gh_once(std::vector<std::string> args) const -> Result<std::s
     std::string sub =
       args.size() >= 2 ? (args[0] + " " + args[1]) : (args.empty() ? "gh" : args[0]);
     std::string const &raw_err = res.stderr_str.empty() ? res.stdout_str : res.stderr_str;
-    std::string detail = util::truncate_for_error(raw_err);
+    std::string detail = executable_ == "gh" ? util::truncate_for_error(raw_err)
+                                             : "scoped credential helper exited with status "
+                                                 + std::to_string(res.exit_code);
     ExitCode code =
       is_permanent_gh_error(res.exit_code, raw_err) ? ExitCode::refused : ExitCode::api_unavailable;
     return err(code, "gh " + sub + " failed: " + detail);
@@ -627,7 +628,7 @@ auto GitHubClient::wait_for_pr_head(std::string_view repo, int pr_number, std::s
     auto const slice = std::clamp(remaining_s, std::chrono::seconds{1}, kMaxSlice);
 
     ProcessSpec spec;
-    spec.argv = {"gh",
+    spec.argv = {executable_,
                  "event",
                  "listen",
                  "--resource",
@@ -730,7 +731,7 @@ auto GitHubClient::read_required_checks(std::string_view repo, std::string_view 
 
   for (int attempt = 1; attempt <= 3; ++attempt) {
     ProcessSpec spec;
-    spec.argv = {"gh", "api", "--paginate", "--slurp", endpoint};
+    spec.argv = {executable_, "api", "--paginate", "--slurp", endpoint};
     spec.cwd = cwd_;
     spec.timeout = std::chrono::seconds{60};
     auto res = runner_.run(spec);
@@ -1074,7 +1075,7 @@ auto GitHubClient::listen_pr_events(std::string_view pr_url, std::string_view ti
   -> int {
   ProcessSpec spec;
   spec.argv = {
-    "gh",
+    executable_,
     "event",
     "listen",
     "--resource",

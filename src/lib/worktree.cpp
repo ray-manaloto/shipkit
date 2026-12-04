@@ -621,7 +621,10 @@ auto run_worktree_new(ProcessRunner &runner, WorktreeNewOptions const &opts, std
 
   auto rollback = [&]() {
     GitClient mg(runner, main_root);
-    (void)mg.worktree_remove(wt_dir, true);
+    if (auto removed = mg.worktree_remove(wt_dir, true); !removed) {
+      err_out << "rollback: " << removed.error().message << '\n';
+      return;
+    }
     if (!branch_exists && mg.show_ref_exists("refs/heads/" + branch)) {
       (void)mg.branch_delete(branch, true);
     }
@@ -777,9 +780,9 @@ auto run_worktree_rm(ProcessRunner &runner, WorktreeRmOptions const &opts)
   GitClient main_git(runner, main_root);
   std::error_code wt_ec;
   if (std::filesystem::is_directory(wt_dir, wt_ec) && !wt_ec) {
-    auto rm_res = main_git.worktree_remove(wt_dir, opts.force);
+    auto rm_res = main_git.worktree_remove(wt_dir, opts.force, nullptr, opts.force_live_tabs);
     if (!rm_res.has_value()) {
-      return err(ExitCode::check_failed, rm_res.error().message);
+      return std::unexpected(rm_res.error());
     }
     report.removed_worktree = true;
   } else {

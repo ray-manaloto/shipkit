@@ -19,7 +19,40 @@ struct HerdrTerminal {
   std::string status;
   std::string cwd;
   std::string where;
+  std::string state{};
 };
+
+struct OccupiedTab {
+  std::string address;
+  std::string label;
+  int pid = 0;
+  int terminal_pid = 0;
+};
+
+struct LiveAgents {
+  std::vector<OccupiedTab> occupied;
+  std::string self_tab;
+  std::size_t native_occupants = 0;
+  int self_pid = 0;
+  int terminal_pid = 0;
+  std::vector<std::string> problems;
+};
+
+[[nodiscard]] auto is_managed_agent(std::string_view agent) -> bool;
+[[nodiscard]] auto process_cwd(int pid) -> Result<std::filesystem::path>;
+void scan_agent_processes(ProcessRunner &runner, std::filesystem::path const &root, bool allow_self,
+                          LiveAgents &scan);
+[[nodiscard]] auto scan_live_agents(ProcessRunner &runner, std::filesystem::path const &root,
+                                    bool allow_self) -> LiveAgents;
+
+[[nodiscard]] auto guard_worktree_removal(ProcessRunner &runner, std::filesystem::path const &root,
+                                          std::ostream *land_output, bool force_live_tabs = false,
+                                          std::function<Result<void>()> const &preflight = {})
+  -> Result<void>;
+
+[[nodiscard]] auto supervise_land(ProcessRunner &runner, std::filesystem::path const &root,
+                                  std::vector<std::string> const &command)
+  -> Result<std::optional<int>>;
 
 struct HerdrTidyCandidate {
   HerdrTerminal terminal;
