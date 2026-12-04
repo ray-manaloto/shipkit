@@ -569,11 +569,22 @@ auto preflight_retirement(GitClient const &git, std::filesystem::path const &roo
   if (!force) {
     auto dirty = git.git(
       {"status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"}, {}, root);
-    auto modules =
-      git.git({"ls-files", "--stage", "--", ":(attr:builtin_objectmode=160000)"}, {}, root);
-    if (!dirty || !dirty->empty() || !modules || !modules->empty()) {
+    if (!dirty || !dirty->empty()) {
+      return err(ExitCode::refused, "cannot verify a clean worktree before closing tabs");
+    }
+    if (std::filesystem::is_directory(std::filesystem::path(*admin) / "modules", ec)) {
+      return err(ExitCode::refused, "worktree has a submodule administration directory");
+    }
+    if (ec && ec != std::errc::no_such_file_or_directory) {
       return err(ExitCode::refused,
-                 "cannot verify a clean worktree without submodules before closing tabs");
+                 "cannot inspect submodule administration directory: " + ec.message());
+    }
+    auto modes = git.git({"ls-files", "--format=%(objectmode)"}, {}, root);
+    if (!modes) {
+      return std::unexpected(modes.error());
+    }
+    if (std::ranges::contains(util::split_lines(*modes), "160000")) {
+      return err(ExitCode::refused, "worktree index contains a submodule gitlink");
     }
   }
   return {};

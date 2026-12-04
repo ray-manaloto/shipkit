@@ -176,8 +176,14 @@ suite shipkit_tests = [] {
   };
 
   "forced tab retirement waits for a removable worktree"_test = [] {
-    for (std::string const blocker : {"locked", "dirty", "index.lock"}) {
+    for (auto const &[blocker, reason] : std::vector<std::pair<std::string, std::string>>{
+           {"locked", "unlocked linked worktree"},
+           {"dirty", "clean worktree"},
+           {"index.lock", "Git lock prevents retirement"},
+           {"modules", "submodule administration directory"},
+           {"gitlink", "submodule gitlink"}}) {
       TempDir tmp("force-preflight");
+      ScopedEnv home("HOME", tmp.path.string());
       ScopedEnv xdg("XDG_STATE_HOME", (tmp.path / "state").string());
       MockRunner runner;
       auto repo = tmp.path / "repo";
@@ -190,13 +196,26 @@ suite shipkit_tests = [] {
         (void)git_cmd(runner.real, repo, {"worktree", "lock", target.string()});
       } else if (blocker == "dirty") {
         write_file(target / "untracked", "retain");
+      } else if (blocker == "gitlink") {
+        (void)git_cmd(runner.real, target, {"init", "-q", "child"});
+        commit_file(runner.real, target / "child", "README");
+        (void)git_cmd(runner.real, target, {"add", "child"});
+        (void)git_cmd(runner.real, target, {"commit", "-qm", "add gitlink"});
       } else {
         auto admin = git_cmd(runner.real, target, {"rev-parse", "--absolute-git-dir"});
-        write_file(std::filesystem::path(admin) / "index.lock", "");
+        if (blocker == "modules") {
+          std::filesystem::create_directory(std::filesystem::path(admin) / "modules");
+        } else {
+          write_file(std::filesystem::path(admin) / "index.lock", "");
+        }
       }
       runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
         auto const &args = spec.argv;
         if (args[0] == "git") {
+          // Git 2.43 treats the unknown builtin_objectmode attribute as unset.
+          if (blocker == "gitlink" && args.back() == ":(attr:builtin_objectmode=160000)") {
+            return {0, "", "", false};
+          }
           return runner.real.run(spec);
         }
         if (args[0] == "ps") {
@@ -208,13 +227,19 @@ suite shipkit_tests = [] {
         if (args[1] == "ls") {
           return {0, R"([{"address":"t2","agent":"codex","name":"busy"}])", "", false};
         }
-        expect(args[1] == "get");
+        if (args[1] != "get") {
+          return {1, "", "unexpected retirement attempt", false};
+        }
         return {
           0, R"({"address":"t2","state":"live","foreground":{"cwd":")" + target.string() + R"("}})",
           "", false};
       };
       auto result = shipkit::GitClient(runner, repo).worktree_remove(target, false, nullptr, true);
       expect(!result.has_value());
+      if (!result) {
+        expect(result.error().message.find(reason) != std::string::npos)
+          << blocker << result.error().message;
+      }
       expect(std::filesystem::is_directory(target));
       expect(!std::filesystem::exists(tmp.path / "state/shipkit/land/retired-tabs.log"));
       for (auto const &args : runner.recorded) {
