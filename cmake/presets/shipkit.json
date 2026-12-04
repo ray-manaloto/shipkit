@@ -63,11 +63,11 @@
     },
     {
       "name": "gcc16-debug",
-      "displayName": "macOS GCC 16 debug",
-      "inherits": ["sk-macos", "sk-debug", "sk-base"],
+      "displayName": "GCC 16 debug (host triplet: macOS or Linux)",
+      "inherits": ["sk-debug", "sk-base"],
+      "toolchainFile": "${sourceDir}/cmake/toolchains/host-triplet.cmake",
       "cacheVariables": {
-        "SHIPKIT_COMPILER": "gcc16",
-        "VCPKG_TARGET_TRIPLET": "arm64-osx-gcc16"
+        "SHIPKIT_COMPILER": "gcc16"
       }
     },
     {
