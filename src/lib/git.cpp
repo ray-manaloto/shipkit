@@ -530,6 +530,8 @@ namespace {
 
 // Git itself creates these with O_EXCL, so the file existing is the lock (an aborted git process
 // leaves it behind and git refuses until it is removed).
+// `path` is relative to the gitdir, so a repository stored under a directory named refs/ or logs/
+// is not misread.
 auto is_git_exclusive_lock(std::filesystem::path const &path) -> bool {
   static constexpr std::array<std::string_view, 8> names{
     "index.lock",   "HEAD.lock",      "config.lock",     "packed-refs.lock",
@@ -556,11 +558,21 @@ struct LockProbe {
 
 auto probe_flock_holder(std::filesystem::path const &path, ProcessRunner &runner) -> LockProbe {
   struct stat lst{};
-  if (::lstat(path.c_str(), &lst) != 0 || !S_ISREG(lst.st_mode)) {
+  if (::lstat(path.c_str(), &lst) != 0) {
+    // A holder's lock file that vanished mid-scan holds nothing.
+    return {.unverifiable = errno != ENOENT};
+  }
+  if (!S_ISREG(lst.st_mode)) {
     return {.unverifiable = true};
   }
   int const fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
   if (fd < 0) {
+    return {.unverifiable = errno != ENOENT};
+  }
+  // The path may have been swapped for a FIFO or device between lstat and open.
+  struct stat ost{};
+  if (::fstat(fd, &ost) != 0 || !S_ISREG(ost.st_mode)) {
+    ::close(fd);
     return {.unverifiable = true};
   }
   LockProbe probe;
@@ -640,7 +652,7 @@ auto preflight_retirement(GitClient const &git, ProcessRunner &runner,
         return err(ExitCode::refused, "Git lock prevents retirement: " + path.string());
       }
       if (tree != root && path.extension() == ".lock") {
-        if (is_git_exclusive_lock(path)) {
+        if (is_git_exclusive_lock(path.lexically_relative(tree))) {
           return err(ExitCode::refused, "Git lock prevents retirement: " + path.string() + " ("
                                           + lock_age(path) + ")");
         }

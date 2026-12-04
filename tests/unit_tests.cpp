@@ -281,7 +281,8 @@ suite shipkit_tests = [] {
         ScopedEnv home("HOME", tmp.path.string());
         ScopedEnv xdg("XDG_STATE_HOME", (tmp.path / "state").string());
         MockRunner runner;
-        auto repo = tmp.path / "repo";
+        // A repository under a directory named like a git lock directory must not be misclassified.
+        auto repo = tmp.path / "logs" / "repo";
         auto target = tmp.path / "topic";
         (void)git_cmd(runner.real, tmp.path, {"init", "-q", "-b", "main", repo.string()});
         commit_file(runner.real, repo, "README");
