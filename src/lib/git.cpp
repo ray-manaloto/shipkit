@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <unistd.h>
 #include <charconv>
+#include <ranges>
 #include <string>
 #include <utility>
 #include <vector>
@@ -579,12 +580,23 @@ auto preflight_retirement(GitClient const &git, std::filesystem::path const &roo
       return err(ExitCode::refused,
                  "cannot inspect submodule administration directory: " + ec.message());
     }
-    auto modes = git.git({"ls-files", "--format=%(objectmode)"}, {}, root);
-    if (!modes) {
-      return std::unexpected(modes.error());
+    auto index = git.git({"ls-files", "--stage", "-z"}, {}, root);
+    if (!index) {
+      return std::unexpected(index.error());
     }
-    if (std::ranges::contains(util::split_lines(*modes), std::string("160000"))) {
-      return err(ExitCode::refused, "worktree index contains a submodule gitlink");
+    for (auto bytes : std::views::split(*index, '\0')) {
+      std::string_view entry(bytes.begin(), bytes.end());
+      if (!entry.starts_with("160000 ")) {
+        continue;
+      }
+      auto tab = entry.find('\t');
+      if (tab == entry.npos || tab + 1 == entry.size()) {
+        return err(ExitCode::refused, "cannot read submodule path from Git index");
+      }
+      if (std::filesystem::exists(root / entry.substr(tab + 1) / ".git", ec) || ec) {
+        return err(ExitCode::refused,
+                   "cannot retire tabs with a populated or unreadable submodule gitlink");
+      }
     }
   }
   return {};
