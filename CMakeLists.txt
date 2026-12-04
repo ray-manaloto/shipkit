@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.31)
 
 include(cmake/prelude.cmake)
 
-project(shipkit VERSION 0.1.5 LANGUAGES CXX)
+project(shipkit VERSION 0.1.6 LANGUAGES CXX)
 
 include(cmake/project-is-top-level.cmake)
 include(cmake/variables.cmake)
