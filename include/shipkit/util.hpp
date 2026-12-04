@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <expected>
 #include <filesystem>
 #include <optional>
 #include <sstream>
@@ -239,6 +240,98 @@ namespace shipkit::util {
     return std::string(v);
   }
   return std::nullopt;
+}
+
+namespace detail {
+
+[[nodiscard]] inline auto copy_entry_merge(std::filesystem::path const &src,
+                                           std::filesystem::path const &dst)
+  -> std::expected<void, std::string> {
+  namespace fs = std::filesystem;
+  auto fail = [](fs::path const &where, std::string_view what, std::error_code const &ec) {
+    return std::unexpected(where.string() + ": " + std::string(what) + ": " + ec.message());
+  };
+  std::error_code ec;
+  auto const src_st = fs::symlink_status(src, ec);
+  if (ec) {
+    return fail(src, "cannot inspect", ec);
+  }
+  auto const dst_st = fs::symlink_status(dst, ec);
+  if (ec && ec != std::errc::no_such_file_or_directory) {
+    return fail(dst, "cannot inspect", ec);
+  }
+  ec.clear();
+  bool const dst_exists = fs::exists(dst_st);
+
+  if (fs::is_directory(src_st)) {
+    // A non-directory (file or symlink, even one pointing at a directory) is replaced.
+    // remove() unlinks a symlink without following it.
+    if (dst_exists && !fs::is_directory(dst_st)) {
+      fs::remove(dst, ec);
+      if (ec) {
+        return fail(dst, "cannot replace non-directory", ec);
+      }
+    }
+    fs::create_directories(dst, ec);
+    if (ec) {
+      return fail(dst, "cannot create directory", ec);
+    }
+    for (fs::directory_iterator it(src, ec), end; !ec && it != end; it.increment(ec)) {
+      if (auto sub = copy_entry_merge(it->path(), dst / it->path().filename()); !sub) {
+        return sub;
+      }
+    }
+    if (ec) {
+      return fail(src, "cannot list", ec);
+    }
+    return {};
+  }
+
+  // Anything that is not a directory replaces whatever the destination holds
+  // (remove_all unlinks a symlink itself, never its target).
+  if (dst_exists) {
+    fs::remove_all(dst, ec);
+    if (ec) {
+      return fail(dst, "cannot replace existing entry", ec);
+    }
+  }
+  if (fs::is_symlink(src_st)) {
+    auto const target = fs::read_symlink(src, ec);
+    if (ec) {
+      return fail(src, "cannot read symlink", ec);
+    }
+    fs::create_symlink(target, dst, ec);
+    if (ec) {
+      return fail(dst, "cannot create symlink", ec);
+    }
+    return {};
+  }
+  if (fs::is_regular_file(src_st)) {
+    fs::copy_file(src, dst, fs::copy_options::overwrite_existing, ec);
+    if (ec) {
+      return fail(dst, "cannot copy file", ec);
+    }
+    return {};
+  }
+  return std::unexpected(src.string() + ": unsupported file type");
+}
+
+} // namespace detail
+
+// Merge the plan tree `src` into `dst`: symlinks are recreated as symlinks (never
+// dereferenced or followed out of the tree), existing destination entries are
+// overwritten, and an entry whose type differs from the source is replaced. Files
+// that exist only in `dst` are kept (unless a directory there is replaced by a non-directory).
+// Symlink targets are copied verbatim. The error names the offending path.
+[[nodiscard]] inline auto copy_plan_tree(std::filesystem::path const &src,
+                                         std::filesystem::path const &dst)
+  -> std::expected<void, std::string> {
+  std::error_code ec;
+  auto const st = std::filesystem::symlink_status(src, ec);
+  if (ec || !std::filesystem::is_directory(st)) {
+    return std::unexpected(src.string() + ": not a plain directory");
+  }
+  return detail::copy_entry_merge(src, dst);
 }
 
 } // namespace shipkit::util

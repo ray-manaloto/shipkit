@@ -1806,6 +1806,107 @@ jobs:
       expect(st.ls_remote_calls == 0 && st.listens == 0);
     }
   };
+
+  "copy_plan_tree keeps symlinks and merges into an existing destination"_test = [] {
+    namespace fs = std::filesystem;
+    TempDir tmp("plan-copy");
+    auto const src = tmp.path / "wt" / "plan";
+    auto const dst = tmp.path / "main" / "plan";
+    auto const big = tmp.path / "big-binary";
+    write_file(big, "BIG");
+    write_file(src / "task_plan.md", "# plan v2\n");
+    write_file(src / "nested" / "deep" / "notes.md", "notes\n");
+    fs::create_directories(src / "ci-tools" / "shims");
+    fs::create_symlink(big, src / "ci-tools" / "shims" / "betterleaks");
+    fs::create_symlink("task_plan.md", src / "alias.md");
+
+    {
+      auto res = shipkit::util::copy_plan_tree(src, dst);
+      expect(res.has_value());
+      auto const link = dst / "ci-tools" / "shims" / "betterleaks";
+      expect(fs::is_symlink(link));
+      expect(fs::is_symlink(dst / "alias.md"));
+      expect(fs::read_symlink(link) == big);
+      expect(fs::read_symlink(dst / "alias.md") == fs::path("task_plan.md"));
+      expect(fs::is_regular_file(dst / "nested" / "deep" / "notes.md"));
+    }
+    {
+      // Idempotent: a second copy over the finished destination succeeds.
+      auto res = shipkit::util::copy_plan_tree(src, dst);
+      expect(res.has_value());
+      expect(fs::is_symlink(dst / "ci-tools" / "shims" / "betterleaks"));
+    }
+    {
+      // The #510 state: a regular file where the source has a symlink, a stale
+      // symlink where the source has a regular file, and a directory where the
+      // source has a file. The link target outside the tree must stay untouched.
+      auto const link = dst / "ci-tools" / "shims" / "betterleaks";
+      fs::remove(link);
+      write_file(link, "dereferenced copy");
+      auto const outside = tmp.path / "outside-target";
+      write_file(outside, "keep");
+      fs::remove(dst / "task_plan.md");
+      fs::create_symlink(outside, dst / "task_plan.md");
+      fs::remove(dst / "nested" / "deep" / "notes.md");
+      fs::create_directories(dst / "nested" / "deep" / "notes.md" / "sub");
+      write_file(dst / "extra-only.md", "kept: merge, not mirror");
+
+      auto res = shipkit::util::copy_plan_tree(src, dst);
+      expect(res.has_value());
+      expect(fs::is_symlink(link));
+      expect(fs::read_symlink(link) == big);
+      expect(!fs::is_symlink(dst / "task_plan.md"));
+      expect(fs::is_regular_file(dst / "task_plan.md"));
+      std::ifstream in(dst / "task_plan.md");
+      std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      expect(body == "# plan v2\n");
+      std::ifstream out_in(outside);
+      std::string outside_body((std::istreambuf_iterator<char>(out_in)),
+                               std::istreambuf_iterator<char>());
+      expect(outside_body == "keep");
+      expect(fs::is_regular_file(dst / "nested" / "deep" / "notes.md"));
+      expect(fs::is_regular_file(dst / "extra-only.md"));
+    }
+    {
+      // A destination symlink to a directory elsewhere is replaced, never written through,
+      // and a source symlink to a directory is copied as a link, not descended into.
+      auto const outside_dir = tmp.path / "outside-dir";
+      write_file(outside_dir / "victim.md", "untouched");
+      TempDir t2("plan-copy-escape");
+      auto const s2 = t2.path / "src";
+      auto const d2 = t2.path / "dst";
+      write_file(s2 / "nested" / "a.md", "a");
+      fs::create_symlink(outside_dir, s2 / "dirlink");
+      fs::create_directories(d2);
+      fs::create_symlink(outside_dir, d2 / "nested");
+      auto res = shipkit::util::copy_plan_tree(s2, d2);
+      expect(res.has_value());
+      expect(!fs::is_symlink(d2 / "nested"));
+      expect(fs::is_regular_file(d2 / "nested" / "a.md"));
+      expect(fs::is_symlink(d2 / "dirlink"));
+      expect(!fs::exists(outside_dir / "a.md"));
+      expect(fs::is_regular_file(outside_dir / "victim.md"));
+      // A symlinked source root is refused.
+      auto const root_link = t2.path / "rootlink";
+      fs::create_symlink(s2, root_link);
+      expect(!shipkit::util::copy_plan_tree(root_link, t2.path / "dst2").has_value());
+    }
+    {
+      // A genuine error names the conflicting path.
+      TempDir t3("plan-copy-ro");
+      auto const s3 = t3.path / "src";
+      write_file(s3 / "task_plan.md", "new");
+      auto const blocked = t3.path / "ro";
+      write_file(blocked / "task_plan.md", "old");
+      fs::permissions(blocked, fs::perms::owner_read | fs::perms::owner_exec);
+      auto res = shipkit::util::copy_plan_tree(s3, blocked);
+      fs::permissions(blocked, fs::perms::owner_all);
+      if (::geteuid() != 0) {
+        expect(!res.has_value());
+        expect(!res.has_value() && res.error().find("task_plan.md") != std::string::npos);
+      }
+    }
+  };
 };
 
 auto main() -> int {}
