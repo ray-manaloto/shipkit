@@ -322,13 +322,10 @@ auto run_pr_land(ProcessRunner &runner, PrLandOptions const &opts, std::ostream 
         return err(ExitCode::refused, "could not create " + (main_root / ".planning").string()
                                         + "; worktree left in place");
       }
-      std::filesystem::copy(plan_src, dst_dir,
-                            std::filesystem::copy_options::recursive
-                              | std::filesystem::copy_options::overwrite_existing,
-                            ec);
-      if (ec) {
+      if (auto copied = util::copy_plan_tree(plan_src, dst_dir); !copied.has_value()) {
         return err(ExitCode::refused, "could not copy .planning/" + plan_id + " to "
-                                        + dst_dir.string() + "; worktree left in place");
+                                        + dst_dir.string() + " (" + copied.error()
+                                        + "); worktree left in place");
       }
       report.kept_plan_dir = dst_dir;
       out << "pr:land: kept plan files in " << dst_dir.string() << '\n';
