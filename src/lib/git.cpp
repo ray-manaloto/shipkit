@@ -583,7 +583,7 @@ auto preflight_retirement(GitClient const &git, std::filesystem::path const &roo
     if (!modes) {
       return std::unexpected(modes.error());
     }
-    if (std::ranges::contains(util::split_lines(*modes), "160000")) {
+    if (std::ranges::contains(util::split_lines(*modes), std::string("160000"))) {
       return err(ExitCode::refused, "worktree index contains a submodule gitlink");
     }
   }
