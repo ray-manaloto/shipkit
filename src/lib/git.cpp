@@ -1,6 +1,11 @@
 #include "shipkit/git.hpp"
 
 #include <algorithm>
+#include <array>
+#include <chrono>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <charconv>
 #include <ranges>
@@ -523,8 +528,89 @@ auto GitClient::worktree_add(std::filesystem::path const &wt_dir, std::string_vi
 
 namespace {
 
-auto preflight_retirement(GitClient const &git, std::filesystem::path const &root, bool force)
-  -> Result<void> {
+// Git itself creates these with O_EXCL, so the file existing is the lock (an aborted git process
+// leaves it behind and git refuses until it is removed).
+auto is_git_exclusive_lock(std::filesystem::path const &path) -> bool {
+  static constexpr std::array<std::string_view, 8> names{
+    "index.lock",   "HEAD.lock",      "config.lock",     "packed-refs.lock",
+    "shallow.lock", "ORIG_HEAD.lock", "MERGE_HEAD.lock", "FETCH_HEAD.lock"};
+  auto const name = path.filename().string();
+  if (std::ranges::find(names, name) != names.end()) {
+    return true;
+  }
+  return std::ranges::any_of(path.parent_path(), [](auto const &part) {
+    return part == "refs" || part == "logs" || part == "modules";
+  });
+}
+
+// Any other *.lock file is a persistent flock(2) lock file (hk's output.lock, dotfiles-local gate
+// locks): the file stays on disk after its holder exits, so only a live flock holder counts.
+// hk takes it with Rust's File::lock (flock LOCK_EX) and the gate receipts with fcntl.flock, both
+// flock(2). A non-blocking LOCK_EX probe on a read-only descriptor detects either, and is dropped
+// at once. A POSIX (fcntl) record lock is probed with F_GETLK, which also names the holder.
+struct LockProbe {
+  bool held = false;
+  bool unverifiable = false;
+  std::optional<long> pid;
+};
+
+auto probe_flock_holder(std::filesystem::path const &path, ProcessRunner &runner) -> LockProbe {
+  struct stat lst{};
+  if (::lstat(path.c_str(), &lst) != 0 || !S_ISREG(lst.st_mode)) {
+    return {.unverifiable = true};
+  }
+  int const fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0) {
+    return {.unverifiable = true};
+  }
+  LockProbe probe;
+  struct flock fl{};
+  fl.l_type = F_WRLCK;
+  fl.l_whence = SEEK_SET;
+  if (::fcntl(fd, F_GETLK, &fl) == 0 && fl.l_type != F_UNLCK) {
+    probe.held = true;
+    if (fl.l_pid > 0) {
+      probe.pid = fl.l_pid;
+    }
+  }
+  if (!probe.held) {
+    if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
+      (void)::flock(fd, LOCK_UN);
+    } else if (errno == EWOULDBLOCK) {
+      probe.held = true;
+    } else {
+      probe.unverifiable = true;
+    }
+  }
+  ::close(fd);
+  if (probe.held && !probe.pid) {
+    // flock(2) records no owner; ask lsof (best effort) which process has the file open.
+    auto res = runner.run(
+      {.argv = {"lsof", "-t", "--", path.string()}, .timeout = std::chrono::milliseconds{3000}});
+    long value = 0;
+    auto const &out = res.stdout_str;
+    auto parsed = std::from_chars(out.data(), out.data() + out.size(), value);
+    if (res.exit_code == 0 && parsed.ec == std::errc{} && value > 0) {
+      probe.pid = value;
+    }
+  }
+  return probe;
+}
+
+auto lock_age(std::filesystem::path const &path) -> std::string {
+  std::error_code ec;
+  auto const mtime = std::filesystem::last_write_time(path, ec);
+  if (ec) {
+    return "unknown age";
+  }
+  auto const secs = std::chrono::duration_cast<std::chrono::seconds>(
+                      std::filesystem::file_time_type::clock::now() - mtime)
+                      .count();
+  return std::to_string(secs) + "s old";
+}
+
+auto preflight_retirement(GitClient const &git, ProcessRunner &runner,
+                          std::filesystem::path const &root, bool force) -> Result<void> {
   auto entries = git.list_worktrees();
   if (!entries || entries->empty()) {
     return err(ExitCode::refused, "cannot verify registered worktrees before closing tabs");
@@ -550,8 +636,23 @@ auto preflight_retirement(GitClient const &git, std::filesystem::path const &roo
     for (std::filesystem::recursive_directory_iterator it(tree, ec), end; it != end && !ec;
          it.increment(ec)) {
       auto const &path = it->path();
-      if (tree != root && (path.extension() == ".lock" || path.filename() == "locked")) {
+      if (tree != root && path.filename() == "locked") {
         return err(ExitCode::refused, "Git lock prevents retirement: " + path.string());
+      }
+      if (tree != root && path.extension() == ".lock") {
+        if (is_git_exclusive_lock(path)) {
+          return err(ExitCode::refused, "Git lock prevents retirement: " + path.string() + " ("
+                                          + lock_age(path) + ")");
+        }
+        auto const probe = probe_flock_holder(path, runner);
+        if (probe.held || probe.unverifiable) {
+          return err(ExitCode::refused,
+                     std::string(probe.held ? "Git lock prevents retirement: held by a running "
+                                              "process"
+                                            : "Git lock prevents retirement: cannot verify holder")
+                       + (probe.pid ? " (pid " + std::to_string(*probe.pid) + ")" : "") + ": "
+                       + path.string());
+        }
       }
       auto status = it->symlink_status(ec);
       if (ec || (std::filesystem::is_directory(status) && !writable(path))) {
@@ -607,7 +708,7 @@ auto preflight_retirement(GitClient const &git, std::filesystem::path const &roo
 auto GitClient::worktree_remove(std::filesystem::path const &wt_dir, bool force,
                                 std::ostream *land_output, bool force_live_tabs) const
   -> Result<void> {
-  auto preflight = [&] { return preflight_retirement(*this, wt_dir, force); };
+  auto preflight = [&] { return preflight_retirement(*this, runner_, wt_dir, force); };
   if (auto guard = guard_worktree_removal(runner_, wt_dir, land_output, force_live_tabs, preflight);
       !guard) {
     return guard;

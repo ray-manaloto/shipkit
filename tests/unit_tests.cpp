@@ -1,4 +1,6 @@
+#include <fcntl.h>
 #include <signal.h>
+#include <sys/file.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -263,6 +265,154 @@ suite shipkit_tests = [] {
       expect(!std::filesystem::exists(tmp.path / "state/shipkit/land/retired-tabs.log"));
       for (auto const &args : runner.recorded) {
         expect(args.front() != "hc" || args[1] == "ls" || args[1] == "get");
+      }
+    }
+  };
+
+  // G27: hk (flock LOCK_EX) and the dotfiles-local gates (fcntl.flock) leave persistent 0-byte lock
+  // files in the worktree gitdir. Only a live holder may block retirement.
+  "persistent flock lock files block retirement only while a process holds them"_test = [] {
+    using Rel = std::string;
+    for (std::string const mode : {"stale", "flock-held", "fcntl-held"}) {
+      for (Rel const rel :
+           {"hk/output.lock", "dotfiles-local-pytest-v2.lock", "dotfiles-local-gates-v2.lock"}) {
+        TempDir tmp("g27-flock-lock");
+        ScopedEnv caller("HC_TERMINAL_ID", "fixture-caller");
+        ScopedEnv home("HOME", tmp.path.string());
+        ScopedEnv xdg("XDG_STATE_HOME", (tmp.path / "state").string());
+        MockRunner runner;
+        auto repo = tmp.path / "repo";
+        auto target = tmp.path / "topic";
+        (void)git_cmd(runner.real, tmp.path, {"init", "-q", "-b", "main", repo.string()});
+        commit_file(runner.real, repo, "README");
+        (void)git_cmd(runner.real, repo,
+                      {"worktree", "add", "-q", "-b", "wt/topic", target.string()});
+        auto admin =
+          std::filesystem::path(git_cmd(runner.real, target, {"rev-parse", "--absolute-git-dir"}));
+        auto lock = admin / rel;
+        std::filesystem::create_directories(lock.parent_path());
+        write_file(lock, "");
+        bool closed = false;
+        int holder_fd = -1;
+        pid_t child = -1;
+        if (mode == "flock-held") {
+          holder_fd = ::open(lock.c_str(), O_RDWR | O_CLOEXEC);
+          expect(holder_fd >= 0 && ::flock(holder_fd, LOCK_EX | LOCK_NB) == 0);
+        } else if (mode == "fcntl-held") {
+          int ready[2];
+          expect(::pipe(ready) == 0);
+          child = ::fork();
+          if (child == 0) {
+            int fd = ::open(lock.c_str(), O_RDWR);
+            struct flock fl{};
+            fl.l_type = F_WRLCK;
+            fl.l_whence = SEEK_SET;
+            char ok = (fd >= 0 && ::fcntl(fd, F_SETLK, &fl) == 0) ? 'y' : 'n';
+            (void)!::write(ready[1], &ok, 1);
+            ::pause();
+            ::_exit(0);
+          }
+          char ok = 'n';
+          expect(::read(ready[0], &ok, 1) == 1 && ok == 'y');
+          ::close(ready[0]);
+          ::close(ready[1]);
+        }
+        runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+          auto const &args = spec.argv;
+          if (args[0] == "git" || args[0] == "lsof") {
+            return runner.real.run(spec);
+          }
+          if (args[0] == "ps") {
+            return {0, "1 0 S init\n", "", false};
+          }
+          if (args[0] == "mise") {
+            return {0, "session-id", "", false};
+          }
+          if (args[1] == "ls") {
+            return {0, closed ? "[]" : R"([{"address":"t2","agent":"codex","name":"busy"}])", "",
+                    false};
+          }
+          if (args[1] == "interrupt" || args[1] == "rm") {
+            closed = closed || args[1] == "rm";
+            return {0, "", "", false};
+          }
+          return {0,
+                  R"({"address":"t2","state":"live","foreground":{"cwd":")" + target.string()
+                    + R"("}})",
+                  "", false};
+        };
+        auto result =
+          shipkit::GitClient(runner, repo).worktree_remove(target, false, nullptr, true);
+        if (mode == "stale") {
+          expect(result.has_value()) << rel << (result ? "" : result.error().message);
+          expect(!std::filesystem::exists(target));
+          expect(!std::filesystem::exists(admin));
+        } else {
+          expect(!result.has_value()) << rel << " held by a live process must refuse";
+          if (!result) {
+            expect(result.error().message.find("held by a running process") != std::string::npos)
+              << result.error().message;
+            if (mode == "fcntl-held") {
+              expect(result.error().message.find("pid " + std::to_string(child))
+                     != std::string::npos)
+                << result.error().message;
+            }
+          }
+          expect(std::filesystem::is_directory(target));
+          expect(std::filesystem::exists(lock));
+        }
+        if (holder_fd >= 0) {
+          ::close(holder_fd);
+        }
+        if (child > 0) {
+          ::kill(child, SIGKILL);
+          (void)::waitpid(child, nullptr, 0);
+        }
+      }
+    }
+  };
+
+  "git exclusive lock files keep existence semantics and report their age"_test = [] {
+    for (std::string const rel : {"index.lock", "HEAD.lock", "refs/heads/topic.lock"}) {
+      TempDir tmp("g27-git-lock");
+      ScopedEnv caller("HC_TERMINAL_ID", "fixture-caller");
+      ScopedEnv home("HOME", tmp.path.string());
+      ScopedEnv xdg("XDG_STATE_HOME", (tmp.path / "state").string());
+      MockRunner runner;
+      auto repo = tmp.path / "repo";
+      auto target = tmp.path / "topic";
+      (void)git_cmd(runner.real, tmp.path, {"init", "-q", "-b", "main", repo.string()});
+      commit_file(runner.real, repo, "README");
+      (void)git_cmd(runner.real, repo,
+                    {"worktree", "add", "-q", "-b", "wt/topic", target.string()});
+      auto admin =
+        std::filesystem::path(git_cmd(runner.real, target, {"rev-parse", "--absolute-git-dir"}));
+      std::filesystem::create_directories((admin / rel).parent_path());
+      write_file(admin / rel, "");
+      runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+        auto const &args = spec.argv;
+        if (args[0] == "git") {
+          return runner.real.run(spec);
+        }
+        if (args[0] == "ps") {
+          return {0, "1 0 S init\n", "", false};
+        }
+        if (args[0] == "mise") {
+          return {0, "session-id", "", false};
+        }
+        if (args[1] == "ls") {
+          return {0, R"([{"address":"t2","agent":"codex","name":"busy"}])", "", false};
+        }
+        return {
+          0, R"({"address":"t2","state":"live","foreground":{"cwd":")" + target.string() + R"("}})",
+          "", false};
+      };
+      auto result = shipkit::GitClient(runner, repo).worktree_remove(target, false, nullptr, true);
+      expect(!result.has_value()) << rel;
+      if (!result) {
+        expect(result.error().message.find("Git lock prevents retirement") != std::string::npos
+               && result.error().message.find("s old") != std::string::npos)
+          << result.error().message;
       }
     }
   };
