@@ -184,6 +184,7 @@ suite shipkit_tests = [] {
            {"gitlink", "submodule gitlink"},
            {"uninitialized", ""}}) {
       TempDir tmp("force-preflight");
+      ScopedEnv caller("HC_TERMINAL_ID", "fixture-caller");
       ScopedEnv home("HOME", tmp.path.string());
       ScopedEnv xdg("XDG_STATE_HOME", (tmp.path / "state").string());
       MockRunner runner;
