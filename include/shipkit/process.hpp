@@ -66,4 +66,16 @@ void terminate_registered_children() noexcept;
 
 [[nodiscard]] auto parse_duration_seconds(std::string_view spec) -> Result<std::chrono::seconds>;
 
+// Names of the variables a landing process (the shipkit-land-gh helper, git, hooks, Herdr)
+// inherits; every other variable is dropped. `pr land --print-helper-env` prints this list.
+[[nodiscard]] auto landing_env_names() -> std::vector<std::string_view> const &;
+// The mise location variables the landing env and the Herdr handoff both keep. Only the
+// directory variables: other MISE_* names can carry tokens (MISE_GITHUB_TOKEN).
+[[nodiscard]] auto mise_location_env_names() -> std::vector<std::string_view> const &;
+// Debug lines (SHIPKIT_LOG=debug) for one landing process: redacted argv and the names, never
+// the values, of the `NAME=value` entries in `env`.
+[[nodiscard]] auto landing_debug_lines(std::vector<std::string> const &argv,
+                                       std::vector<std::string> const &env)
+  -> std::vector<std::string>;
+
 } // namespace shipkit

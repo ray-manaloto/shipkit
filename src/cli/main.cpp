@@ -153,6 +153,10 @@ auto main(int argc, char **argv) -> int {
     "Verify merged PR and learn review, fast-forward base, remove worktree, run herdr tidy");
   pr_land->add_flag("--print-self-tab", land_self_tab,
                     "Print the verified calling agent tab inside this worktree and exit");
+  bool land_print_helper_env = false;
+  pr_land->add_flag("--print-helper-env", land_print_helper_env,
+                    "Print the names of the environment variables the land helper may inherit "
+                    "(one per line, no values) and exit");
   auto *opt_land_pr = pr_land->add_option("--pr", land_pr_num,
                                           "PR number (default: merged PR for current wt/* branch)");
   pr_land->add_flag("--force-live-tabs", land_opts.force_live_tabs,
@@ -270,6 +274,13 @@ auto main(int argc, char **argv) -> int {
     }
     if (json_out) {
       emit_json_ok(*res);
+    }
+    return 0;
+  }
+
+  if (pr_land->parsed() && land_print_helper_env) {
+    for (auto name : shipkit::landing_env_names()) {
+      std::cout << name << '\n';
     }
     return 0;
   }

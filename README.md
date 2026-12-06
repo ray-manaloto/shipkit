@@ -32,7 +32,7 @@ output, other skips and neutral conclusions prevent READY. This flag takes prece
 Shipkit checks Herdr tabs and local agent processes immediately before removing a worktree.
 An occupied worktree or an incomplete scan stops removal. When an agent lands its own
 worktree, a separate Herdr terminal in the main checkout closes the calling tab, scans again, and completes removal.
-Self-land also requires `betterleaks` on PATH to check the Herdr launch request before dispatch. Landing requires `shipkit-land-gh` on the caller and worker PATH. It accepts GitHub CLI arguments, authenticates each call for the current repository, and returns gh's output and exit status. A failed lookup leaves the caller and worktree in place.
+Self-land also requires `betterleaks` on PATH to check the Herdr launch request before dispatch. Landing requires `shipkit-land-gh` on the caller and worker PATH. It accepts GitHub CLI arguments, authenticates each call for the current repository, and returns gh's output and exit status. A failed lookup leaves the caller and worktree in place. Landing processes inherit only an allowlist of environment variables; `shipkit pr land --print-helper-env` prints the names, and `SHIPKIT_LOG=debug` logs each landing process's argv and inherited variable names (never values) to stderr.
 
 Shipkit reports plain terminals using the worktree. Move their shell to another directory or close them before retrying. Before retiring agent tabs, Shipkit checks the registered worktree, Git locks, directory permissions and, for unforced Git removal, cleanliness and submodules.
 

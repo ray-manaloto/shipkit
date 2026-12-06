@@ -511,6 +511,47 @@ suite shipkit_tests = [] {
     }
   };
 
+  "landing env keeps the mise location variables and drops other MISE_* names"_test = [] {
+    auto contains = [](std::vector<std::string_view> const &names, std::string_view name) {
+      return std::ranges::find(names, name) != names.end();
+    };
+    for (auto const *names : {&shipkit::landing_env_names(), &shipkit::land_handoff_env_names()}) {
+      for (auto name : {"MISE_DATA_DIR", "MISE_CONFIG_DIR", "MISE_CACHE_DIR", "MISE_STATE_DIR",
+                        "MISE_ENV", "SHIPKIT_LOG"}) {
+        expect(contains(*names, name)) << name;
+      }
+      expect(!contains(*names, "MISE_GITHUB_TOKEN"));
+      expect(!contains(*names, "GH_TOKEN"));
+    }
+
+    ScopedEnv data("MISE_DATA_DIR", "/opt/mise");
+    ScopedEnv config("MISE_CONFIG_DIR", "/opt/mise-config");
+    ScopedEnv token("MISE_GITHUB_TOKEN", "not" + std::string("-a-real-one"));
+    shipkit::SystemProcessRunner landing(true);
+    shipkit::ProcessSpec spec;
+    spec.argv = {"sh", "-c",
+                 R"(printf '%s|%s|%s' "$MISE_DATA_DIR" "$MISE_CONFIG_DIR" )"
+                 R"("${MISE_GITHUB_TOKEN:-unset}")"};
+    auto res = landing.run(spec);
+    expect(res.exit_code == 0 && res.stdout_str == "/opt/mise|/opt/mise-config|unset")
+      << res.stdout_str << res.stderr_str;
+  };
+
+  "landing debug lines carry env names and redacted argv, never env values"_test = [] {
+    std::string const secret = "not" + std::string("-a-real-value");
+    auto lines = shipkit::landing_debug_lines(
+      {"shipkit-land-gh", "api", "repos/o/r"},
+      {"PATH=/usr/bin", "MISE_DATA_DIR=/opt/" + secret, "HOME=/home/" + secret});
+    expect(lines.size() == std::size_t{2});
+    auto joined = shipkit::util::join(lines, "\n");
+    expect(joined.find("landing argv: shipkit-land-gh api repos/o/r") != std::string::npos)
+      << joined;
+    expect(joined.find("landing env names: HOME MISE_DATA_DIR PATH") != std::string::npos)
+      << joined;
+    expect(joined.find(secret) == std::string::npos);
+    expect(joined.find("/usr/bin") == std::string::npos);
+  };
+
   "nested agent processes belong to their terminal until it disappears"_test = [] {
     MockRunner runner;
     auto pid = std::to_string(::getpid());

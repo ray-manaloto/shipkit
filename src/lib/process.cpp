@@ -7,6 +7,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cerrno>
@@ -130,6 +131,11 @@ auto is_executable_file(std::filesystem::path const &p) -> bool {
   return ::access(p.c_str(), X_OK) == 0;
 }
 
+auto debug_logging_enabled() -> bool {
+  auto level = util::getenv_opt("SHIPKIT_LOG");
+  return level.has_value() && *level == "debug";
+}
+
 auto build_env(bool landing, std::vector<std::string> const &unset_env,
                std::vector<std::pair<std::string, std::string>> const &set_env)
   -> std::vector<std::string> {
@@ -137,34 +143,8 @@ auto build_env(bool landing, std::vector<std::string> const &unset_env,
   if (landing) {
     // A landing spans independent terminals. Each GitHub call obtains its own
     // scoped credentials. Local hooks and Herdr get only their runtime context.
-    for (auto key : {"MISE_ENV",
-                     "container",
-                     "HOME",
-                     "USER",
-                     "LOGNAME",
-                     "PATH",
-                     "TMPDIR",
-                     "LANG",
-                     "LC_ALL",
-                     "XDG_RUNTIME_DIR",
-                     "XDG_CONFIG_HOME",
-                     "XDG_STATE_HOME",
-                     "XDG_DATA_HOME",
-                     "HC_SESSION",
-                     "HC_SOCKET",
-                     "HC_TERMINAL_ID",
-                     "HERDR_TERMINAL",
-                     "SHIPKIT_LAND_PARENT",
-                     "SHIPKIT_LAND_WORKTREE",
-                     "PLAN_ID",
-                     "GH_HOST",
-                     "GIT_CONFIG_GLOBAL",
-                     "GIT_CONFIG_NOSYSTEM",
-                     "GIT_SSH",
-                     "SSH_AUTH_SOCK",
-                     "SSL_CERT_FILE",
-                     "NODE_EXTRA_CA_CERTS"}) {
-      if (auto value = util::getenv_opt(key)) {
+    for (auto key : landing_env_names()) {
+      if (auto value = util::getenv_opt(std::string(key).c_str())) {
         env_map.emplace(key, *value);
       }
     }
@@ -192,6 +172,61 @@ auto build_env(bool landing, std::vector<std::string> const &unset_env,
 }
 
 } // namespace
+
+auto mise_location_env_names() -> std::vector<std::string_view> const & {
+  static std::vector<std::string_view> const kNames{"MISE_DATA_DIR", "MISE_CONFIG_DIR",
+                                                    "MISE_CACHE_DIR", "MISE_STATE_DIR"};
+  return kNames;
+}
+
+auto landing_env_names() -> std::vector<std::string_view> const & {
+  static std::vector<std::string_view> const kNames = [] {
+    std::vector<std::string_view> names{"MISE_ENV",
+                                        "container",
+                                        "HOME",
+                                        "USER",
+                                        "LOGNAME",
+                                        "PATH",
+                                        "TMPDIR",
+                                        "LANG",
+                                        "LC_ALL",
+                                        "XDG_RUNTIME_DIR",
+                                        "XDG_CONFIG_HOME",
+                                        "XDG_STATE_HOME",
+                                        "XDG_DATA_HOME",
+                                        "HC_SESSION",
+                                        "HC_SOCKET",
+                                        "HC_TERMINAL_ID",
+                                        "HERDR_TERMINAL",
+                                        "SHIPKIT_LAND_PARENT",
+                                        "SHIPKIT_LAND_WORKTREE",
+                                        "SHIPKIT_LOG",
+                                        "PLAN_ID",
+                                        "GH_HOST",
+                                        "GIT_CONFIG_GLOBAL",
+                                        "GIT_CONFIG_NOSYSTEM",
+                                        "GIT_SSH",
+                                        "SSH_AUTH_SOCK",
+                                        "SSL_CERT_FILE",
+                                        "NODE_EXTRA_CA_CERTS"};
+    auto const &mise = mise_location_env_names();
+    names.insert(names.begin() + 1, mise.begin(), mise.end());
+    return names;
+  }();
+  return kNames;
+}
+
+auto landing_debug_lines(std::vector<std::string> const &argv, std::vector<std::string> const &env)
+  -> std::vector<std::string> {
+  std::vector<std::string> names;
+  names.reserve(env.size());
+  for (auto const &entry : env) {
+    names.push_back(entry.substr(0, entry.find('=')));
+  }
+  std::ranges::sort(names);
+  return {"shipkit: debug: landing argv: " + util::redact_secrets(util::join(argv, " ")),
+          "shipkit: debug: landing env names: " + util::join(names, " ")};
+}
 
 auto SystemProcessRunner::find_in_path(std::string_view exe) const
   -> std::optional<std::filesystem::path> {
@@ -257,6 +292,11 @@ auto SystemProcessRunner::run(ProcessSpec const &spec) -> ProcessResult {
   }
 
   auto env_storage = build_env(landing_, spec.unset_env, spec.set_env);
+  if (landing_ && debug_logging_enabled()) {
+    for (auto const &line : landing_debug_lines(spec.argv, env_storage)) {
+      std::cerr << line << '\n';
+    }
+  }
   if (landing_ && spec.argv.size() > 1 && spec.argv[0] == "hc" && spec.argv[1] == "run") {
     ProcessSpec check;
     check.argv = {"betterleaks", "stdin", "--no-banner", "--redact", "--ignore-gitleaks-allow"};
