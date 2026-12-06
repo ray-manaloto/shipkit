@@ -550,6 +550,17 @@ suite shipkit_tests = [] {
       << joined;
     expect(joined.find(secret) == std::string::npos);
     expect(joined.find("/usr/bin") == std::string::npos);
+
+    // The Herdr handoff passes variables as `env NAME=value` arguments.
+    auto handoff = shipkit::util::join(
+      shipkit::landing_debug_lines({"hc", "run", "--", "env", "SSH_AUTH_SOCK=/run/" + secret, "-c",
+                                    "user.email=x@example.com", "shipkit", "pr", "land"},
+                                   {}),
+      "\n");
+    expect(handoff.find("env SSH_AUTH_SOCK=<hidden> -c user.email=x@example.com shipkit")
+           != std::string::npos)
+      << handoff;
+    expect(handoff.find(secret) == std::string::npos);
   };
 
   "nested agent processes belong to their terminal until it disappears"_test = [] {

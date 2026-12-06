@@ -224,7 +224,20 @@ auto landing_debug_lines(std::vector<std::string> const &argv, std::vector<std::
     names.push_back(entry.substr(0, entry.find('=')));
   }
   std::ranges::sort(names);
-  return {"shipkit: debug: landing argv: " + util::redact_secrets(util::join(argv, " ")),
+  // `env NAME=value` arguments (the Herdr handoff) keep their name and hide their value.
+  std::vector<std::string> shown;
+  shown.reserve(argv.size());
+  for (auto const &arg : argv) {
+    auto eq = arg.find('=');
+    bool const env_assignment =
+      eq != std::string::npos && eq > 0
+      && (std::isalpha(static_cast<unsigned char>(arg[0])) != 0 || arg[0] == '_')
+      && std::ranges::all_of(std::string_view(arg).substr(0, eq), [](char ch) {
+           return std::isalnum(static_cast<unsigned char>(ch)) != 0 || ch == '_';
+         });
+    shown.push_back(env_assignment ? arg.substr(0, eq) + "=<hidden>" : arg);
+  }
+  return {"shipkit: debug: landing argv: " + util::redact_secrets(util::join(shown, " ")),
           "shipkit: debug: landing env names: " + util::join(names, " ")};
 }
 

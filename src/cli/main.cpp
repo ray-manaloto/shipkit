@@ -279,6 +279,17 @@ auto main(int argc, char **argv) -> int {
   }
 
   if (pr_land->parsed() && land_print_helper_env) {
+    if (json_out) {
+      // Variable names are identifiers, so they need no JSON escaping.
+      std::cout << '[';
+      std::string_view sep;
+      for (auto name : shipkit::landing_env_names()) {
+        std::cout << sep << '"' << name << '"';
+        sep = ",";
+      }
+      std::cout << "]\n";
+      return 0;
+    }
     for (auto name : shipkit::landing_env_names()) {
       std::cout << name << '\n';
     }
