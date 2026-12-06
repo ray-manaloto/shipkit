@@ -511,6 +511,40 @@ suite shipkit_tests = [] {
     }
   };
 
+  "terminal occupancy refusal names the pid, live cwd and launch folder"_test = [] {
+    TempDir tmp("shipkit-occupancy");
+    auto const root = tmp.path / "wt";
+    std::filesystem::create_directories(root / "sub");
+    ScopedEnv no_term("HC_TERMINAL_ID", std::nullopt);
+    ScopedEnv no_herdr("HERDR_TERMINAL", std::nullopt);
+    ScopedEnv no_parent("SHIPKIT_LAND_PARENT", std::nullopt);
+    MockRunner runner;
+    runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+      if (spec.argv.front() == "ps") {
+        return {0, "1 0 S init\n", "", false};
+      }
+      if (spec.argv[1] == "ls") {
+        return {0, R"([{"address":"t4dr","agent":"","state":"live","where":"space / t4dr"}])", "",
+                false};
+      }
+      // The launch folder (top-level cwd) is elsewhere; the foreground shell is inside.
+      return {0,
+              R"({"address":"t4dr","state":"live","cwd":"/srv/launch","pid":66770,)"
+              R"("argv":["/bin/zsh"],"foreground":{"argv":["/usr/bin/zsh","-l"],"cwd":")"
+                + (root / "sub").string() + R"(","pid":66771}})",
+              "", false};
+    };
+    auto scan = shipkit::scan_live_agents(runner, root, false);
+    expect(scan.problems.size() == std::size_t{1});
+    if (!scan.problems.empty()) {
+      expect(scan.problems.front()
+             == "t4dr (t4dr): terminal occupies worktree (zsh pid 66771, live foreground cwd "
+                  + (root / "sub").string()
+                  + "; launched in /srv/launch); move it or close it first")
+        << scan.problems.front();
+    }
+  };
+
   "nested agent processes belong to their terminal until it disappears"_test = [] {
     MockRunner runner;
     auto pid = std::to_string(::getpid());

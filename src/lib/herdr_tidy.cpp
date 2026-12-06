@@ -38,6 +38,8 @@ struct Foreground {
 struct TerminalDetail {
   std::string address;
   std::string state;
+  // The folder the tab was launched in; never its live cwd.
+  std::string cwd;
   std::optional<Foreground> foreground;
   int pid = 0;
   std::vector<std::string> argv;
@@ -208,9 +210,16 @@ auto scan_live_agents(ProcessRunner &runner, std::filesystem::path const &root, 
       }
       std::filesystem::path cwd;
       int pid = 0;
+      // Which process matched and where its cwd came from, for the refusal's evidence.
+      std::string process;
+      std::string cwd_source;
       if (detail.foreground) {
         cwd = detail.foreground->cwd;
         pid = detail.foreground->pid;
+        cwd_source = "foreground";
+        if (!detail.foreground->argv.empty()) {
+          process = std::filesystem::path(detail.foreground->argv.front()).filename().string();
+        }
       }
       if (!util::is_inside(cwd, root) && detail.pid > 0
           && (!managed
@@ -226,6 +235,10 @@ auto scan_live_agents(ProcessRunner &runner, std::filesystem::path const &root, 
         if (cwd.empty() || util::is_inside(*native_cwd, root)) {
           cwd = *native_cwd;
           pid = detail.pid;
+          cwd_source = "native";
+          process = detail.argv.empty()
+                      ? std::string()
+                      : std::filesystem::path(detail.argv.front()).filename().string();
         }
       }
       if (!cwd.is_absolute()) {
@@ -235,8 +248,12 @@ auto scan_live_agents(ProcessRunner &runner, std::filesystem::path const &root, 
       if (util::is_inside(cwd, root)) {
         if (!managed) {
           // A foreground shell PID also covers builtins and shells with background jobs.
-          scan.problems.push_back(label
-                                  + ": terminal occupies worktree; move it or close it first");
+          std::string const launched = !detail.cwd.empty() ? detail.cwd : tab.cwd;
+          scan.problems.push_back(
+            label + ": terminal occupies worktree (" + (process.empty() ? "process" : process)
+            + " pid " + std::to_string(pid) + ", live " + cwd_source + " cwd " + cwd.string()
+            + "; launched in " + (launched.empty() ? std::string("unknown") : launched)
+            + "); move it or close it first");
         } else if (allow_self && me == tab.address) {
           scan.self_tab = tab.address;
           scan.self_pid = pid;
