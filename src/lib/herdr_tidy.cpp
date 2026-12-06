@@ -38,8 +38,9 @@ struct Foreground {
 struct TerminalDetail {
   std::string address;
   std::string state;
-  // The folder the tab was launched in; never its live cwd.
-  std::string cwd;
+  // The folder the tab was launched in; never its live cwd. Optional: it is evidence only, so
+  // a null or absent value must never fail the scan.
+  std::optional<std::string> cwd;
   std::optional<Foreground> foreground;
   int pid = 0;
   std::vector<std::string> argv;
@@ -248,11 +249,13 @@ auto scan_live_agents(ProcessRunner &runner, std::filesystem::path const &root, 
       if (util::is_inside(cwd, root)) {
         if (!managed) {
           // A foreground shell PID also covers builtins and shells with background jobs.
-          std::string const launched = !detail.cwd.empty() ? detail.cwd : tab.cwd;
+          std::string const launched = detail.cwd.value_or("").empty() ? tab.cwd : *detail.cwd;
           scan.problems.push_back(
-            label + ": terminal occupies worktree (" + (process.empty() ? "process" : process)
-            + " pid " + std::to_string(pid) + ", live " + cwd_source + " cwd " + cwd.string()
-            + "; launched in " + (launched.empty() ? std::string("unknown") : launched)
+            label + ": terminal occupies worktree ("
+            + (process.empty() ? std::string("unknown process") : process) + " pid "
+            + (pid > 0 ? std::to_string(pid) : std::string("unknown")) + ", live " + cwd_source
+            + " cwd " + cwd.string() + "; launched in "
+            + (launched.empty() ? std::string("unknown") : launched)
             + "); move it or close it first");
         } else if (allow_self && me == tab.address) {
           scan.self_tab = tab.address;

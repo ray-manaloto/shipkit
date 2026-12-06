@@ -543,6 +543,63 @@ suite shipkit_tests = [] {
                   + "; launched in /srv/launch); move it or close it first")
         << scan.problems.front();
     }
+
+    // Native cwd: the foreground cwd is elsewhere, the terminal process itself sits inside.
+    // `hc get` has a null launch folder, so the `hc ls` cwd is used; unknown pid and name show
+    // as unknown rather than as values.
+    auto const here = std::filesystem::current_path();
+    auto const me = std::to_string(::getpid());
+    for (bool with_argv : {true, false}) {
+      runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+        if (spec.argv.front() == "ps") {
+          return {0, "1 0 S init\n", "", false};
+        }
+        if (spec.argv[1] == "ls") {
+          return {
+            0,
+            R"([{"address":"t5","agent":"","state":"live","cwd":"/srv/from-ls","where":"s / t5"}])",
+            "", false};
+        }
+        return {0,
+                R"({"address":"t5","state":"live","cwd":null,"pid":)" + me + R"(,"argv":)"
+                  + (with_argv ? R"(["/bin/bash"])" : "[]")
+                  + R"(,"foreground":{"argv":[],"cwd":"/srv/elsewhere","pid":0}})",
+                "", false};
+      };
+      auto native = shipkit::scan_live_agents(runner, here, false);
+      expect(native.problems.size() == std::size_t{1});
+      if (!native.problems.empty()) {
+        expect(native.problems.front()
+               == "t5 (t5): terminal occupies worktree ("
+                    + std::string(with_argv ? "bash" : "unknown process") + " pid " + me
+                    + ", live native cwd " + here.string()
+                    + "; launched in /srv/from-ls); move it or close it first")
+          << native.problems.front();
+      }
+    }
+
+    // A foreground match with no pid or argv says so instead of printing pid 0.
+    runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+      if (spec.argv.front() == "ps") {
+        return {0, "1 0 S init\n", "", false};
+      }
+      if (spec.argv[1] == "ls") {
+        return {0, R"([{"address":"t6","agent":"","state":"live","where":"s / t6"}])", "", false};
+      }
+      return {0,
+              R"({"address":"t6","state":"live","foreground":{"argv":[],"cwd":")"
+                + (root / "sub").string() + R"("}})",
+              "", false};
+    };
+    auto unknown = shipkit::scan_live_agents(runner, root, false);
+    expect(unknown.problems.size() == std::size_t{1});
+    if (!unknown.problems.empty()) {
+      expect(unknown.problems.front()
+             == "t6 (t6): terminal occupies worktree (unknown process pid unknown, live foreground "
+                "cwd "
+                  + (root / "sub").string() + "; launched in unknown); move it or close it first")
+        << unknown.problems.front();
+    }
   };
 
   "nested agent processes belong to their terminal until it disappears"_test = [] {
