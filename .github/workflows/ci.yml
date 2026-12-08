@@ -22,7 +22,7 @@ jobs:
   hk:
     name: hk check
     runs-on: ubuntu-26.04
-    container: ubuntu:26.10@sha256:29ac5e68db830ab61b7d77c1ffdb78c73f0631de88a5d77bf4399868f64f38dd
+    container: ubuntu:stonking-20261117.1@sha256:29ac5e68db830ab61b7d77c1ffdb78c73f0631de88a5d77bf4399868f64f38dd
     timeout-minutes: 20
     permissions:
       contents: read
@@ -53,7 +53,7 @@ jobs:
   build-linux-gcc16:
     name: Build & Test (Linux GCC 16)
     runs-on: ubuntu-26.04
-    container: ubuntu:26.10@sha256:29ac5e68db830ab61b7d77c1ffdb78c73f0631de88a5d77bf4399868f64f38dd
+    container: ubuntu:stonking-20261117.1@sha256:29ac5e68db830ab61b7d77c1ffdb78c73f0631de88a5d77bf4399868f64f38dd
     timeout-minutes: 30
     permissions:
       contents: read
@@ -85,7 +85,7 @@ jobs:
 
   build-linux-gcc14-release:
     name: Build & Test (Linux GCC 14 Release)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     permissions:
       contents: read
