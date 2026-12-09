@@ -12,7 +12,7 @@ ghalint = "1.6.0"
 "github:microsoft/vcpkg-tool" = { version = "2026-10-29", additional_asset_patterns = [
   "vcpkg-standalone-bundle.tar.gz",
 ], rename_exe = "vcpkg", platforms = { macos-arm64 = { asset_pattern = "vcpkg-macos" }, linux-x64 = { asset_pattern = "vcpkg-glibc" }, linux-arm64 = { asset_pattern = "vcpkg-glibc-arm64" } } }
-hk = "2.14.0"
+hk = "2.16.0"
 jactionlint = "2.7.0"
 ninja = "1.13.2"
 node = "26.13.1"
