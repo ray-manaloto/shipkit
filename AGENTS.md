@@ -12,5 +12,7 @@
   - `cmake --workflow --preset clang23-debug`
   - `cmake --workflow --preset appleclang-release`
   - `hk check --all`
-- Repository auto-merge stays disabled (`allow_auto_merge = false`).
+- Repository auto-merge stays disabled (`allow_auto_merge = false`) for this repo. (`pr ship` warns
+  and proceeds when a target repo has `allow_auto_merge` enabled, but still refuses an actual
+  auto-merge request on the PR.)
 - Keep `skills/shipkit/SKILL.md` compatible with `ray-manaloto/skills` (`scripts/skills.py check`): only `name`, `description`, `license`, `metadata` frontmatter keys, no `LICENSE` inside `skills/shipkit/` (mirrors root `LICENSE`), and no shell-injection markdown syntax.

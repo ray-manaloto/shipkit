@@ -58,7 +58,7 @@ output, other skips and neutral conclusions prevent READY. This flag takes prece
 | `0` | Ready to merge (`pr ship`) or landed cleanly (`pr land`) |
 | `1` | Required check failed (`RED`) or local gate failed |
 | `2` | Wait timed out (re-run `shipkit pr ship` to resume) |
-| `3` | Preflight refused (dirty tree, non-`wt/*` branch, auto-merge on, disabled workflow blocker, head moved, missing learn review) |
+| `3` | Preflight refused (dirty tree, non-`wt/*` branch, auto-merge requested on the PR, disabled workflow blocker, head moved, missing learn review) |
 | `4` | GitHub API unavailable after retries |
 
 ## Repo Detection and Private Repos (HTTP 403 Fallback)
@@ -100,7 +100,9 @@ worktree_post = "mise run -q worktree:new:post"
 
 1. Create a worktree with `shipkit worktree new <slug>`.
 2. Run repository review gates, then `shipkit pr ship --title "<title>" --body-file <file>`.
-3. `shipkit pr ship` never merges automatically. Once `READY`, re-run `hk` on the exact head
+3. `shipkit pr ship` never merges automatically. Repository-level `allow_auto_merge` alone
+   only warns; an actual auto-merge request on the PR refuses (disable it with
+   `gh pr merge --disable-auto`). Once `READY`, re-run `hk` on the exact head
    and run the exact printed `gh pr merge <n> -R <repo> --merge --match-head-commit <sha> --author-email <noreply>` command.
 4. Record the `post-task-learn` review for `PLAN_ID`.
 5. Run `shipkit pr land` from the merged worktree (`--skip-learn-check` requires explicit owner approval).
