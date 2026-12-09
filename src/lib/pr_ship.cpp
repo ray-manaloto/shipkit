@@ -126,7 +126,9 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
     return std::unexpected(dur.error());
   }
 
-  // 1. Preflight: a clean wt/* branch, never main, allow_auto_merge=false.
+  // 1. Preflight: a clean wt/* branch, never main. Repository-level allow_auto_merge is only a
+  // capability: warn and proceed; the per-PR auto-merge check below still refuses an actual
+  // auto-merge request on this PR, because shipkit merges directly.
   auto branch_res = git.current_branch();
   if (!branch_res.has_value()) {
     return err(ExitCode::refused, branch_res.error().message);
@@ -149,7 +151,8 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
     return std::unexpected(repo_res.error());
   }
   if (repo_res->allow_auto_merge) {
-    return err(ExitCode::refused, "repo allow_auto_merge is on; it would bypass the gates");
+    err_out << "pr:ship: WARNING: repo allow_auto_merge is on; proceeding (an actual "
+               "auto-merge request on the PR still refuses below)\n";
   }
 
   std::string base_branch = opts.base_branch.value_or(cfg.base_branch);

@@ -1833,6 +1833,8 @@ jobs:
       int views = 0;
       int listens = 0;
       int ls_remote_calls = 0;
+      bool allow_auto_merge = false;
+      bool pr_auto_merge = false;
       std::string ls_remote_override;
       std::string issue_comments = "[]";
     } st;
@@ -1859,7 +1861,10 @@ jobs:
         }
         if (spec.argv.size() == 3 && spec.argv[1] == "api"
             && spec.argv[2] == "repos/ray-manaloto/demo") {
-          return {0, R"({"allow_auto_merge":false})", "", false};
+          return {0,
+                  std::string(R"({"allow_auto_merge":)") + (st.allow_auto_merge ? "true" : "false")
+                    + "}",
+                  "", false};
         }
         if (joined.find("gh api user") != std::string::npos) {
           return {0, R"({"id":1428022,"login":"sortakool"})", "", false};
@@ -1883,7 +1888,8 @@ jobs:
             0,
             R"({"state":"OPEN","url":"https://github.com/ray-manaloto/demo/pull/7","headRefName":"wt/feat","baseRefName":"main","headRefOid":")"
               + (lag ? stale : head)
-              + R"(","mergeCommit":null,"commits":[{"committedDate":"1970-01-01T00:00:00Z"}],"autoMergeRequest":null})",
+              + R"(","mergeCommit":null,"commits":[{"committedDate":"1970-01-01T00:00:00Z"}],"autoMergeRequest":)"
+              + (st.pr_auto_merge ? R"({"enabledBy":"x"})" : "null") + "}",
             "", false};
         }
         if (joined.find("/rules/branches/") != std::string::npos) {
@@ -1955,6 +1961,36 @@ jobs:
       auto res = ship(runner, out, err_out);
       expect(res.has_value());
       expect(st.ls_remote_calls == 0 && st.listens == 0);
+    }
+    {
+      // Repo-level allow_auto_merge is only a capability: warn and proceed when the PR
+      // itself has no auto-merge request.
+      MockRunner runner;
+      make_runner(runner);
+      st = State{};
+      st.stale_views = 0;
+      st.allow_auto_merge = true;
+      std::ostringstream out;
+      std::ostringstream err_out;
+      auto res = ship(runner, out, err_out);
+      expect(res.has_value()) << (res.has_value() ? "" : res.error().message);
+      expect(res.has_value() && res->verdict == "GREEN");
+      expect(err_out.str().find("allow_auto_merge is on") != std::string::npos);
+    }
+    {
+      // An actual auto-merge request on the PR still refuses, because shipkit merges directly.
+      MockRunner runner;
+      make_runner(runner);
+      st = State{};
+      st.stale_views = 0;
+      st.allow_auto_merge = true;
+      st.pr_auto_merge = true;
+      std::ostringstream out;
+      std::ostringstream err_out;
+      auto res = ship(runner, out, err_out);
+      expect(!res.has_value() && res.error().code == shipkit::ExitCode::refused);
+      expect(!res.has_value()
+             && res.error().message.find("auto-merge is set on #7") != std::string::npos);
     }
   };
 

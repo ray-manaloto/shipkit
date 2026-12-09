@@ -17,6 +17,11 @@ mise use -g "github:ray-manaloto/shipkit@0.1.6"
 - `shipkit worktree audit` — classify local branches/worktrees (`--prune-merged`, `--doctor`).
 - `shipkit herdr tidy` — list or close finished Herdr agent tabs whose worktree is gone.
 
+Repository-level `allow_auto_merge` alone does not refuse `pr ship`: shipkit warns once
+(`repo allow_auto_merge is on; proceeding ...`) and continues. It still refuses if the
+target PR itself has an auto-merge request, because shipkit merges directly via the
+printed `gh pr merge ...` command; disable it first with `gh pr merge --disable-auto`.
+
 Pass `--allow-docs-only-skips "Lint, Gates, and Tests" --allow-docs-only-skips "Bootstrap Convergence"`
 to allow just those two exact names. Repeat the option once per eligible check.
 Commas are part of the name. An empty allowlist makes no skip eligible.
