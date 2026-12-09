@@ -5,7 +5,7 @@ Shared PR ship/land, `wt/*` worktree lifecycle, branch audit, and Herdr tab clea
 ## Install
 
 ```sh
-mise use -g "github:ray-manaloto/shipkit@0.1.6"
+mise use -g "github:ray-manaloto/shipkit@0.1.7"
 ```
 
 ## Subcommands
