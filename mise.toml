@@ -8,7 +8,7 @@ betterleaks = "1.10.1"
 clang-format = "23.1.6"
 cmake = "4.5.1"
 ghalint = "1.6.0"
-"github:agent-sh/agnix" = "0.62.0"
+"github:agent-sh/agnix" = "v0.66.1"
 "github:microsoft/vcpkg-tool" = { version = "2026-10-29", additional_asset_patterns = [
   "vcpkg-standalone-bundle.tar.gz",
 ], rename_exe = "vcpkg", platforms = { macos-arm64 = { asset_pattern = "vcpkg-macos" }, linux-x64 = { asset_pattern = "vcpkg-glibc" }, linux-arm64 = { asset_pattern = "vcpkg-glibc-arm64" } } }
