@@ -39,6 +39,8 @@ root, the repository or a path inside it, `/`, and an empty `--root` or config v
 empty `SHIPKIT_WORKTREE_ROOT` counts as unset and prints a warning. With no root set nothing changes:
 the sibling path is used.
 
+The directory under the root is the repository checkout's directory name (the same name the legacy sibling path uses), so a root equal to the repository's parent directory is refused (it would nest the worktree in the checkout), as is any path inside the main checkout or another registered worktree. Two checkouts that share a directory name share `<root>/<name>/`; a clashing slug fails with "worktree directory already exists" before `git worktree add` runs.
+
 Setting a root does not strand older worktrees. `worktree rm <slug>` removes whatever worktree git lists
 on `wt/<slug>`, and `worktree audit --prune-merged` still treats `wt/<slug>` worktrees at the sibling
 path `<parent>/<repo>-<slug>` and at `<parent>/<repo>.worktrees/<slug>` as shipkit-managed. Branch

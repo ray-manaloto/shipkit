@@ -461,7 +461,11 @@ auto allowlist_blocker(std::filesystem::path const &main_root,
       return "";
     }
   }
-  return std::string(kNeedsOwner) + "; worktree is not " + known.front().string();
+  std::string accepted;
+  for (auto const &candidate : known) {
+    accepted += (accepted.empty() ? "" : ", ") + candidate.string();
+  }
+  return std::string(kNeedsOwner) + "; worktree is not at any shipkit location (" + accepted + ")";
 }
 
 auto prune_blocker(ProcessRunner &runner, GitClient const &main_git,
@@ -583,9 +587,9 @@ auto resolve_worktree_root(WorktreeRootInput const &input, std::filesystem::path
     raw = *input.flag;
     out.source = "--root";
   } else if (input.env.has_value()) {
-    if (input.env->empty()) {
+    if (util::trim(*input.env).empty()) {
       out.warnings.push_back(std::string(kWorktreeRootEnv)
-                             + " is set but empty; treating it as unset");
+                             + " is set but blank; treating it as unset");
     } else {
       raw = *input.env;
       out.source = std::string(kWorktreeRootEnv);
@@ -630,8 +634,31 @@ auto resolve_worktree_root(WorktreeRootInput const &input, std::filesystem::path
     return err(ExitCode::check_failed, "worktree root '" + root_path.string() + "' from " + where
                                          + " must be outside the repository " + main_root.string());
   }
+  // `<root>/<repo>/<slug>` lands inside the checkout when the root is the repository's parent.
+  if (auto const repo_dir = worktree_dir_for(main_root, "slug", root_path);
+      util::is_inside(repo_dir, main_root)) {
+    return err(ExitCode::check_failed, "worktree root '" + root_path.string() + "' from " + where
+                                         + " would put worktrees at " + repo_dir.string()
+                                         + ", inside the repository " + main_root.string()
+                                         + "; use a root that is not the repository's parent");
+  }
   out.root = std::move(root_path);
   return out;
+}
+
+auto worktree_nesting_conflict(std::filesystem::path const &wt_dir,
+                               std::vector<std::filesystem::path> const &registered)
+  -> std::optional<std::string> {
+  for (auto const &existing : registered) {
+    if (util::normalize_path(wt_dir) == util::normalize_path(existing)) {
+      continue; // an existing directory at the same path gets the clearer "already exists" error
+    }
+    if (util::is_inside(wt_dir, existing)) {
+      return "worktree directory " + wt_dir.string() + " is inside the existing checkout "
+             + existing.string() + "; choose a different worktree root";
+    }
+  }
+  return std::nullopt;
 }
 
 auto current_worktree_root(std::filesystem::path const &main_root,
@@ -707,6 +734,17 @@ auto run_worktree_new(ProcessRunner &runner, WorktreeNewOptions const &opts, std
   }
   std::filesystem::path const wt_dir = worktree_dir_for(main_root, opts.slug, wroot->root);
   std::string const branch = "wt/" + opts.slug;
+
+  // Never nest a worktree inside the main checkout or any other registered worktree.
+  if (auto trees = git.list_worktrees(); trees.has_value()) {
+    std::vector<std::filesystem::path> registered{main_root};
+    for (auto const &t : *trees) {
+      registered.push_back(t.path);
+    }
+    if (auto conflict = worktree_nesting_conflict(wt_dir, registered); conflict.has_value()) {
+      return err(ExitCode::check_failed, *conflict);
+    }
+  }
 
   std::error_code wt_ec;
   if (std::filesystem::exists(wt_dir, wt_ec) || wt_ec) {

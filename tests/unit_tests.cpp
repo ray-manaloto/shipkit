@@ -2152,13 +2152,13 @@ jobs:
       expect(!resolve({.env = "~other/wt"}).has_value());
     }
     {
-      // The repository itself and anything inside it are rejected; the parent and a sibling
-      // directory with a shared name prefix are fine.
+      // The repository itself and anything inside it are rejected; a sibling
+      // directory with a shared name prefix is fine; the parent is refused (see below).
       expect(!resolve({.env = "/srv/src/repo"}).has_value());
       expect(!resolve({.env = "/srv/src/repo/"}).has_value());
       expect(!resolve({.env = "/srv/src/repo/.worktrees"}).has_value());
       expect(!resolve({.flag = "/srv/src/repo/a/b"}).has_value());
-      expect(resolve({.env = "/srv/src"}).has_value());
+      expect(!resolve({.env = "/srv/src"}).has_value());
       expect(resolve({.env = "/srv/src/repo-worktrees"}).has_value());
     }
     {
@@ -2358,6 +2358,47 @@ jobs:
       expect(!fs::exists(sib2) && !fs::exists(new2));
     }
   };
+
+  "worktree root may not put worktrees inside the repository or another checkout"_test = [] {
+    namespace fs = std::filesystem;
+    fs::path const main_root = "/srv/src/repo";
+    auto resolve = [&](std::string const &root) {
+      return shipkit::resolve_worktree_root({.env = root, .home = "/srv/tester-home"}, main_root);
+    };
+    // The repository's parent would give <main_root>/<slug>, a nested worktree.
+    auto parent = resolve("/srv/src");
+    expect(!parent.has_value());
+    expect(!parent.has_value()
+           && parent.error().message.find("/srv/src/repo") != std::string::npos);
+    expect(!resolve("/srv/src/").has_value());
+    // A directory beside the repository, or elsewhere, is fine.
+    expect(resolve("/srv/src-worktrees").has_value());
+    expect(resolve("/srv/other").has_value());
+    expect(resolve("/srv").has_value());
+
+    // At the final path: inside the main checkout or another registered worktree is refused.
+    std::vector<fs::path> const registered{main_root, "/wt/repo/a"};
+    expect(shipkit::worktree_nesting_conflict("/srv/src/repo/slug", registered).has_value());
+    expect(shipkit::worktree_nesting_conflict("/wt/repo/a/b", registered).has_value());
+    expect(!shipkit::worktree_nesting_conflict("/wt/repo/a", registered).has_value());
+    expect(!shipkit::worktree_nesting_conflict("/wt/repo/b", registered).has_value());
+    expect(!shipkit::worktree_nesting_conflict("/srv/src/repo-b", registered).has_value());
+  };
+
+  "worktree root: blank env is unset, and WorktreeNewOptions keeps cwd in the fourth slot"_test =
+    [] {
+      namespace fs = std::filesystem;
+      fs::path const main_root = "/srv/src/repo";
+      auto blank = shipkit::resolve_worktree_root({.env = "   \t", .config = "/cfg/wt"}, main_root);
+      expect(blank.has_value() && blank->root == fs::path("/cfg/wt"));
+      expect(blank.has_value() && blank->warnings.size() == 1u);
+      auto only = shipkit::resolve_worktree_root({.env = " "}, main_root);
+      expect(only.has_value() && !only->root.has_value() && only->warnings.size() == 1u);
+
+      // Positional initialization written before `root` existed still means slug, base, issue, cwd.
+      shipkit::WorktreeNewOptions const opts{"slug", "HEAD", std::nullopt, fs::path("/x")};
+      expect(opts.cwd == fs::path("/x") && !opts.root.has_value());
+    };
 };
 
 auto main() -> int {}

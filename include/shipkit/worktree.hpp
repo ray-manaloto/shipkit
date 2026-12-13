@@ -17,9 +17,9 @@ struct WorktreeNewOptions {
   std::string slug;
   std::string base = "HEAD";
   std::optional<int> issue;
+  std::filesystem::path cwd;
   // `--root`: highest-precedence worktree root (see resolve_worktree_root).
   std::optional<std::string> root;
-  std::filesystem::path cwd;
 };
 
 struct WorktreeNewReport {
@@ -88,7 +88,7 @@ inline constexpr std::string_view kWorktreeRootEnv = "SHIPKIT_WORKTREE_ROOT";
 struct WorktreeRootInput {
   std::optional<std::string> flag = std::nullopt; // `worktree new --root <dir>`
   std::optional<std::string> env =
-    std::nullopt; // $SHIPKIT_WORKTREE_ROOT; an empty value means unset (warns)
+    std::nullopt; // $SHIPKIT_WORKTREE_ROOT; an empty or blank value means unset (warns)
   std::optional<std::string> config = std::nullopt; // `.shipkit.toml` `[worktree] root`
   std::optional<std::string> home = std::nullopt; // $HOME, for a leading `~/`
 };
@@ -126,6 +126,12 @@ struct WorktreeRoot {
                                         std::string_view slug,
                                         std::optional<std::filesystem::path> const &root)
   -> std::vector<std::filesystem::path>;
+
+// An error message when `wt_dir` equals or sits inside any of `registered` (the main checkout and
+// every other registered worktree), else std::nullopt.
+[[nodiscard]] auto worktree_nesting_conflict(std::filesystem::path const &wt_dir,
+                                             std::vector<std::filesystem::path> const &registered)
+  -> std::optional<std::string>;
 
 [[nodiscard]] auto run_worktree_new(ProcessRunner &runner, WorktreeNewOptions const &opts,
                                     std::ostream &out, std::ostream &err_out)
