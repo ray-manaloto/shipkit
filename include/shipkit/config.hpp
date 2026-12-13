@@ -21,6 +21,8 @@ struct ShipConfig {
   std::string ship_gates_hook;
   std::string land_post_hook;
   std::string worktree_post_hook;
+  // [worktree] root: directory that holds every worktree as <root>/<repo>/<slug>.
+  std::optional<std::string> worktree_root;
 };
 
 [[nodiscard]] auto load_repo_config(std::filesystem::path const &repo_root) -> Result<ShipConfig>;

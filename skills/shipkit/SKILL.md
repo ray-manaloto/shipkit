@@ -3,7 +3,7 @@ name: shipkit
 description: >
   Manages the shared wt/* worktree, PR shipping, post-learn landing, branch audit,
   and Herdr tab cleanup workflow via the shipkit CLI. Use when creating or removing
-  sibling worktrees, shipping or landing pull requests, auditing stale branches,
+  wt/* worktrees, shipping or landing pull requests, auditing stale branches,
   or tidying finished Herdr agent tabs.
 license: MIT
 metadata:
@@ -13,7 +13,7 @@ metadata:
 
 # shipkit
 
-`shipkit` provides one shared C++26 workflow for sibling `wt/*` git worktrees,
+`shipkit` provides one shared C++26 workflow for `wt/*` git worktrees,
 re-runnable PR shipping, post-learn PR landing, branch auditing, and Herdr tab cleanup.
 
 ## Setup
@@ -28,8 +28,8 @@ All commands accept `--json` for structured output.
 
 | Command | Purpose | Key Flags |
 |---|---|---|
-| `shipkit worktree new <slug>` | Create sibling `<repo>-<slug>` on `wt/<slug>` with `PLAN_ID` | `--base <ref>`, `--issue <n>` |
-| `shipkit worktree rm <slug>` | Remove `<repo>-<slug>` and delete `wt/<slug>` | `--force`, `--force-live-tabs` |
+| `shipkit worktree new <slug>` | Create `<root>/<repo>/<slug>` (root from `--root`, `$SHIPKIT_WORKTREE_ROOT` or `.shipkit.toml` `[worktree] root`; else sibling `<repo>-<slug>`) on `wt/<slug>` with `PLAN_ID` | `--base <ref>`, `--issue <n>`, `--root <dir>` |
+| `shipkit worktree rm <slug>` | Remove the worktree git lists on `wt/<slug>` (any layout) and delete the branch | `--force`, `--force-live-tabs` |
 | `shipkit worktree audit` | Classify branches/worktrees (`--doctor` always exits 0) | `--repo <dir>`, `--base <ref>`, `--prune-merged`, `--doctor`, `--stale-days <d>` |
 | `shipkit pr ship` | Local gates, push, open/view PR, event wait, bot sweep, READY line | `--title <t>`, `--body-file <f>`, `--skip-local-gates`, `--wait-timeout <d>`, `--max-waits <n>`, `--required <csv>`, `--allow-skipped`, `--allow-docs-only-skips <name>` (repeatable), `--base <ref>` |
 | `shipkit pr land` | Verify merge + `post-task-learn`, ff-pull base, `land:post`, keep `.planning`, remove worktree, `herdr tidy` | `--pr <n>`, `--skip-learn-check`, `--base <ref>`, `--force-live-tabs`, `--print-self-tab` |
@@ -89,10 +89,14 @@ allow_skipped_checks = false
 ship_gates = "mise run -q pr:ship:gates"
 land_post = "mise run -q pr:land:post"
 worktree_post = "mise run -q worktree:new:post"
+
+[worktree]
+root = "~/dev/worktrees" # optional; `--root` and `$SHIPKIT_WORKTREE_ROOT` take precedence
 ```
 
 - `ship:gates` receives `SHIPKIT_REPO`, `SHIPKIT_BRANCH`, `SHIPKIT_BASE`, `SHIPKIT_HEAD`,
   and (when provided) `SHIPKIT_PR_TITLE` and `SHIPKIT_PR_BODY_FILE`.
+- `[worktree] root` places new worktrees at `<root>/<repo>/<slug>` (see the README, "Worktree location"). Unset keeps the sibling `<repo>-<slug>` path; older sibling and `<repo>.worktrees/<slug>` worktrees stay recognised.
 - `land:post` runs in the fast-forwarded main checkout with `VIRTUAL_ENV`, `DOTFILES_DOCTOR_SCOPE`,
   `MISE_PROJECT_ROOT`, and `MISE_CONFIG_ROOT` unset (warn-only).
 

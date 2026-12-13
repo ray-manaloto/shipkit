@@ -12,10 +12,37 @@ mise use -g "github:ray-manaloto/shipkit@0.1.7"
 
 - `shipkit pr ship` — run repo gates, push `wt/*`, open or inspect PR, wait via `gh event listen`, sweep bot comments, and print `READY` with the sanctioned merge command.
 - `shipkit pr land` — verify merged state and `post-task-learn` review, fast-forward base, run repo post-land hooks, preserve `.planning/<PLAN_ID>`, remove worktree and branch, and tidy finished Herdr agent tabs.
-- `shipkit worktree new <slug>` — create `<repo>-<slug>` on `wt/<slug>`, initialize `planning-with-files`, optionally link `--issue`, and pin `mise.local.toml`.
-- `shipkit worktree rm <slug>` — remove sibling `<repo>-<slug>` and delete `wt/<slug>`.
+- `shipkit worktree new <slug>` — create the worktree (see [Worktree location](#worktree-location)) on `wt/<slug>`, initialize `planning-with-files`, optionally link `--issue`, and pin `mise.local.toml`.
+- `shipkit worktree rm <slug>` — remove the worktree checked out on `wt/<slug>` (wherever git lists it) and delete the branch.
 - `shipkit worktree audit` — classify local branches/worktrees (`--prune-merged`, `--doctor`).
 - `shipkit herdr tidy` — list or close finished Herdr agent tabs whose worktree is gone.
+
+## Worktree location
+
+By default `shipkit worktree new <slug>` creates the sibling `<parent>/<repo>-<slug>`. Declare a
+root and every worktree goes to `<root>/<repo>/<slug>` instead, with missing parent directories
+created. The root comes from the first of these that is set:
+
+1. `shipkit worktree new --root <dir>`
+
+2. the environment variable `SHIPKIT_WORKTREE_ROOT`
+
+3. `.shipkit.toml` in the repository root:
+
+   ```toml
+   [worktree]
+   root = "~/dev/worktrees"
+   ```
+
+The root must be absolute (a leading `~/` expands to `$HOME`) and outside the repository. A relative
+root, the repository or a path inside it, `/`, and an empty `--root` or config value are refused. An
+empty `SHIPKIT_WORKTREE_ROOT` counts as unset and prints a warning. With no root set nothing changes:
+the sibling path is used.
+
+Setting a root does not strand older worktrees. `worktree rm <slug>` removes whatever worktree git lists
+on `wt/<slug>`, and `worktree audit --prune-merged` still treats `wt/<slug>` worktrees at the sibling
+path `<parent>/<repo>-<slug>` and at `<parent>/<repo>.worktrees/<slug>` as shipkit-managed. Branch
+naming (`wt/<slug>`), `PLAN_ID` pinning and the post-create hook are unchanged.
 
 Repository-level `allow_auto_merge` alone does not refuse `pr ship`: shipkit warns once
 (`repo allow_auto_merge is on; proceeding ...`) and continues. It still refuses if the

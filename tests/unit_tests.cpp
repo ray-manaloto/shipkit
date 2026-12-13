@@ -2094,6 +2094,262 @@ jobs:
       }
     }
   };
+
+  "worktree root resolution: precedence, expansion and validation"_test = [] {
+    namespace fs = std::filesystem;
+    fs::path const main_root = "/srv/src/repo";
+    auto resolve = [&](shipkit::WorktreeRootInput in) {
+      if (!in.home.has_value()) {
+        in.home = "/srv/tester-home";
+      }
+      return shipkit::resolve_worktree_root(in, main_root);
+    };
+
+    {
+      // Root unset: no root, no warning.
+      auto r = resolve({});
+      expect(r.has_value() && !r->root.has_value() && r->warnings.empty());
+    }
+    {
+      // Root from env.
+      auto r = resolve({.env = "/wt"});
+      expect(r.has_value() && r->root == fs::path("/wt"));
+      expect(r.has_value() && r->source == "SHIPKIT_WORKTREE_ROOT");
+    }
+    {
+      // Root from config.
+      auto r = resolve({.config = "/cfg/wt"});
+      expect(r.has_value() && r->root == fs::path("/cfg/wt"));
+      expect(r.has_value() && r->source.find(".shipkit.toml") != std::string::npos);
+    }
+    {
+      // Flag beats env beats config.
+      auto all = resolve({.flag = "/from-flag", .env = "/from-env", .config = "/from-config"});
+      expect(all.has_value() && all->root == fs::path("/from-flag"));
+      auto env_cfg = resolve({.env = "/from-env", .config = "/from-config"});
+      expect(env_cfg.has_value() && env_cfg->root == fs::path("/from-env"));
+    }
+    {
+      // A leading ~/ expands to $HOME; so does a bare ~.
+      auto r = resolve({.env = "~/dev/worktrees"});
+      expect(r.has_value() && r->root == fs::path("/srv/tester-home/dev/worktrees"));
+      auto bare = resolve({.flag = "~"});
+      expect(bare.has_value() && bare->root == fs::path("/srv/tester-home"));
+      // ~/ without a usable $HOME is refused rather than guessed.
+      auto no_home = shipkit::resolve_worktree_root({.env = "~/wt"}, main_root);
+      expect(!no_home.has_value());
+    }
+    {
+      // Trailing slashes and dot segments normalize away.
+      auto r = resolve({.env = "/wt/./a/../b/"});
+      expect(r.has_value() && r->root == fs::path("/wt/b"));
+    }
+    {
+      // Relative roots are rejected, from any layer.
+      expect(!resolve({.flag = "relative/wt"}).has_value());
+      expect(!resolve({.env = "wt"}).has_value());
+      expect(!resolve({.config = "./wt"}).has_value());
+      expect(!resolve({.env = "~other/wt"}).has_value());
+    }
+    {
+      // The repository itself and anything inside it are rejected; the parent and a sibling
+      // directory with a shared name prefix are fine.
+      expect(!resolve({.env = "/srv/src/repo"}).has_value());
+      expect(!resolve({.env = "/srv/src/repo/"}).has_value());
+      expect(!resolve({.env = "/srv/src/repo/.worktrees"}).has_value());
+      expect(!resolve({.flag = "/srv/src/repo/a/b"}).has_value());
+      expect(resolve({.env = "/srv/src"}).has_value());
+      expect(resolve({.env = "/srv/src/repo-worktrees"}).has_value());
+    }
+    {
+      // The filesystem root is never a worktree root.
+      expect(!resolve({.env = "/"}).has_value());
+    }
+    {
+      // An empty env value is unset (with a warning) and falls through to config.
+      auto r = resolve({.env = ""});
+      expect(r.has_value() && !r->root.has_value());
+      expect(r.has_value() && r->warnings.size() == 1u);
+      auto cfg = resolve({.env = "", .config = "/cfg/wt"});
+      expect(cfg.has_value() && cfg->root == fs::path("/cfg/wt"));
+      expect(cfg.has_value() && cfg->warnings.size() == 1u);
+      // An empty flag or config value is an error, never a path at /.
+      expect(!resolve({.flag = ""}).has_value());
+      expect(!resolve({.config = ""}).has_value());
+    }
+  };
+
+  "worktree path helper: sibling by default, <root>/<repo>/<slug> with a root"_test = [] {
+    namespace fs = std::filesystem;
+    fs::path const main_root = "/srv/src/repo";
+    expect(shipkit::worktree_dir_for(main_root, "topic", std::nullopt)
+           == fs::path("/srv/src/repo-topic"));
+    expect(shipkit::worktree_dir_for(main_root, "topic", fs::path("/wt"))
+           == fs::path("/wt/repo/topic"));
+
+    auto unset = shipkit::worktree_known_paths(main_root, "topic", std::nullopt);
+    expect(unset == std::vector<fs::path>{"/srv/src/repo-topic"});
+
+    auto set = shipkit::worktree_known_paths(main_root, "topic", fs::path("/wt"));
+    expect(set.size() == 3u);
+    expect(set.front() == fs::path("/wt/repo/topic"));
+    expect(set[1] == fs::path("/srv/src/repo-topic"));
+    expect(set[2] == fs::path("/srv/src/repo.worktrees/topic"));
+  };
+
+  "worktree root from .shipkit.toml, env and flag via current_worktree_root"_test = [] {
+    namespace fs = std::filesystem;
+    TempDir tmp("shipkit-root-cfg");
+    auto const repo = tmp.path / "repo";
+    fs::create_directories(repo);
+    auto const base = shipkit::util::normalize_path(tmp.path);
+    auto const cfg_root = base / "cfg-root";
+    auto const env_root = base / "env-root";
+    auto const flag_root = base / "flag-root";
+    ScopedEnv home("HOME", base.string());
+
+    {
+      // No config, no env: unset.
+      ScopedEnv env("SHIPKIT_WORKTREE_ROOT", std::nullopt);
+      auto r = shipkit::current_worktree_root(repo);
+      expect(r.has_value() && !r->root.has_value());
+    }
+
+    write_file(repo / ".shipkit.toml", "[worktree]\nroot = \"~/cfg-root\" # declared once\n");
+    auto cfg = shipkit::load_repo_config(repo);
+    expect(cfg.has_value() && cfg->worktree_root == std::optional<std::string>("~/cfg-root"));
+
+    {
+      ScopedEnv env("SHIPKIT_WORKTREE_ROOT", std::nullopt);
+      auto r = shipkit::current_worktree_root(repo);
+      expect(r.has_value() && r->root == cfg_root) << (r.has_value() ? "" : r.error().message);
+    }
+    {
+      ScopedEnv env("SHIPKIT_WORKTREE_ROOT", env_root.string());
+      auto r = shipkit::current_worktree_root(repo);
+      expect(r.has_value() && r->root == env_root);
+      auto flagged = shipkit::current_worktree_root(repo, flag_root.string());
+      expect(flagged.has_value() && flagged->root == flag_root);
+    }
+    {
+      // Empty env: unset plus a warning, so the config root still applies.
+      ScopedEnv env("SHIPKIT_WORKTREE_ROOT", "");
+      auto r = shipkit::current_worktree_root(repo);
+      expect(r.has_value() && r->root == cfg_root && r->warnings.size() == 1u);
+    }
+    {
+      // A root inside the repository is refused even when it comes from the environment.
+      ScopedEnv env("SHIPKIT_WORKTREE_ROOT", (repo / "wt").string());
+      expect(!shipkit::current_worktree_root(repo).has_value());
+    }
+
+    write_file(repo / ".shipkit.toml", "[worktree]\nbogus = \"x\"\n");
+    expect(!shipkit::load_repo_config(repo).has_value());
+  };
+
+  "worktree rm and prune recognise legacy layouts with a root set"_test = [] {
+    namespace fs = std::filesystem;
+    TempDir tmp("shipkit-wt-root");
+    ScopedEnv git_no_sys("GIT_CONFIG_NOSYSTEM", "1");
+    ScopedEnv git_no_glob("GIT_CONFIG_GLOBAL", "/dev/null");
+    ScopedEnv xdg("XDG_STATE_HOME", (tmp.path / "state").string());
+    ScopedEnv home("HOME", tmp.path.string());
+    auto const root = tmp.path / "wt-root";
+    ScopedEnv env_root("SHIPKIT_WORKTREE_ROOT", root.string());
+    MockRunner runner;
+    runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+      if (spec.argv.front() == "hc") {
+        return {0, "[]", "", false};
+      }
+      if (spec.argv.front() == "ps") {
+        return {0, "1 0 S init\n", "", false};
+      }
+      return runner.real.run(spec);
+    };
+
+    auto origin = tmp.path / "origin.git";
+    auto main_repo = tmp.path / "src" / "repo";
+    (void)git_cmd(runner, tmp.path, {"init", "-q", "--bare", "-b", "main", origin.string()});
+    (void)git_cmd(runner, tmp.path, {"init", "-q", "-b", "main", main_repo.string()});
+    (void)git_cmd(runner, main_repo, {"remote", "add", "origin", origin.string()});
+    write_file(main_repo / ".gitignore", ".planning/\nmise.local.toml\n");
+    commit_file(runner, main_repo, "README");
+    (void)git_cmd(runner, main_repo, {"add", ".gitignore"});
+    (void)git_cmd(runner, main_repo, {"commit", "-q", "-m", "ignore plans"});
+    (void)git_cmd(runner, main_repo, {"push", "-q", "-u", "origin", "main"});
+    (void)git_cmd(runner, main_repo, {"remote", "set-head", "origin", "main"});
+
+    // Four merged wt/* worktrees: legacy sibling, legacy .worktrees, the new root, and one
+    // somewhere shipkit never put a worktree.
+    auto const sibling = main_repo.parent_path() / "repo-sib";
+    auto const dotwt = main_repo.parent_path() / "repo.worktrees" / "dot";
+    auto const rooted = root / "repo" / "new";
+    auto const stray = tmp.path / "elsewhere" / "stray";
+    std::string reviews;
+    auto add_merged = [&](std::string const &slug, fs::path const &where) {
+      fs::create_directories(where.parent_path());
+      (void)git_cmd(runner, main_repo,
+                    {"worktree", "add", "-q", "-b", "wt/" + slug, where.string()});
+      commit_file(runner, where, slug + ".txt");
+      write_file(where / "mise.local.toml", "[env]\nPLAN_ID = \"plan-" + slug + "\"\n");
+      reviews += "{\"plan_id\":\"plan-" + slug
+                 + "\",\"outcome\":\"applied\",\"timestamp_unix_ns\":1800000000000000000}\n";
+    };
+    add_merged("sib", sibling);
+    add_merged("dot", dotwt);
+    add_merged("new", rooted);
+    add_merged("stray", stray);
+    write_file(tmp.path / "state" / "agy-learn" / "reviews.jsonl", reviews);
+    for (auto const *slug : {"sib", "dot", "new", "stray"}) {
+      (void)git_cmd(
+        runner, main_repo,
+        {"merge", "-q", "--no-ff", "-m", std::string("merge ") + slug, std::string("wt/") + slug});
+    }
+    (void)git_cmd(runner, main_repo, {"push", "-q", "origin", "main"});
+
+    // Prune keeps only the stray one: location alone must not strand the two legacy layouts.
+    std::ostringstream out;
+    std::ostringstream err_out;
+    auto prune = shipkit::run_worktree_audit(runner, {main_repo, std::nullopt, true, false, 3.0},
+                                             out, err_out);
+    expect(prune.has_value()) << (prune.has_value() ? "" : prune.error().message);
+    expect(!fs::exists(sibling));
+    expect(!fs::exists(dotwt));
+    expect(!fs::exists(rooted));
+    expect(fs::exists(stray));
+    bool stray_kept = false;
+    if (prune.has_value() && prune->prune.has_value()) {
+      for (auto const &line : prune->prune->kept) {
+        stray_kept = stray_kept
+                     || (line.find("wt/stray") != std::string::npos
+                         && line.find("needs owner approval") != std::string::npos);
+      }
+    }
+    expect(stray_kept);
+
+    // rm finds each worktree through git, whichever layout it uses and whether or not the
+    // environment still names the root it was created under.
+    {
+      auto res = shipkit::run_worktree_rm(runner, {"stray", true, false, main_repo});
+      expect(res.has_value()) << (res.has_value() ? "" : res.error().message);
+      expect(res.has_value() && res->worktree_dir == stray && res->removed_worktree);
+      expect(!fs::exists(stray));
+    }
+    {
+      auto sib2 = main_repo.parent_path() / "repo-sib2";
+      auto new2 = root / "repo" / "new2";
+      (void)git_cmd(runner, main_repo, {"worktree", "add", "-q", "-b", "wt/sib2", sib2.string()});
+      (void)git_cmd(runner, main_repo, {"worktree", "add", "-q", "-b", "wt/new2", new2.string()});
+      auto r1 = shipkit::run_worktree_rm(runner, {"sib2", false, false, main_repo});
+      expect(r1.has_value() && r1->worktree_dir == sib2 && r1->removed_worktree
+             && r1->deleted_branch);
+      ScopedEnv unset_root("SHIPKIT_WORKTREE_ROOT", std::nullopt);
+      auto r2 = shipkit::run_worktree_rm(runner, {"new2", false, false, main_repo});
+      expect(r2.has_value() && r2->worktree_dir == new2 && r2->removed_worktree
+             && r2->deleted_branch);
+      expect(!fs::exists(sib2) && !fs::exists(new2));
+    }
+  };
 };
 
 auto main() -> int {}
