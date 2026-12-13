@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <format>
 #include <fstream>
 #include <map>
@@ -438,8 +439,9 @@ auto prune_base_ref(GitClient const &git) -> std::string {
            : "";
 }
 
-auto allowlist_blocker(std::filesystem::path const &main_root, WorktreeAuditEntry const &e)
-  -> std::string {
+auto allowlist_blocker(std::filesystem::path const &main_root,
+                       std::optional<std::filesystem::path> const &root,
+                       WorktreeAuditEntry const &e) -> std::string {
   if (!e.branch.has_value() || !e.branch->starts_with("wt/") || e.branch->size() <= 3) {
     return std::string(kNeedsOwner);
   }
@@ -450,19 +452,29 @@ auto allowlist_blocker(std::filesystem::path const &main_root, WorktreeAuditEntr
   if (!e.worktree.has_value()) {
     return std::string(kNeedsOwner) + "; no worktree, so no PLAN_ID to check";
   }
-  auto const sibling = main_root.parent_path() / (main_root.filename().string() + "-" + slug);
-  if (util::normalize_path(*e.worktree) != util::normalize_path(sibling)) {
-    return std::string(kNeedsOwner) + "; worktree is not " + sibling.string();
+  // The location comes from git (`git worktree list --porcelain`); the branch names the slug.
+  // Any known layout counts as shipkit-managed, so a declared root never strands older worktrees.
+  auto const known = worktree_known_paths(main_root, slug, root);
+  auto const actual = util::normalize_path(*e.worktree);
+  for (auto const &candidate : known) {
+    if (util::normalize_path(candidate) == actual) {
+      return "";
+    }
   }
-  return "";
+  std::string accepted;
+  for (auto const &candidate : known) {
+    accepted += (accepted.empty() ? "" : ", ") + candidate.string();
+  }
+  return std::string(kNeedsOwner) + "; worktree is not at any shipkit location (" + accepted + ")";
 }
 
 auto prune_blocker(ProcessRunner &runner, GitClient const &main_git,
-                   std::filesystem::path const &main_root, WorktreeAuditEntry const &e,
+                   std::filesystem::path const &main_root,
+                   std::optional<std::filesystem::path> const &root, WorktreeAuditEntry const &e,
                    std::set<std::filesystem::path> const &protected_paths,
                    std::unordered_map<std::string, std::filesystem::path> const &checked_out,
                    std::string_view prune_base) -> std::string {
-  if (auto b = allowlist_blocker(main_root, e); !b.empty()) {
+  if (auto b = allowlist_blocker(main_root, root, e); !b.empty()) {
     return b;
   }
   if (prune_base.empty()) {
@@ -546,6 +558,126 @@ auto write_mise_local(std::filesystem::path const &wt_dir, std::string_view plan
 
 } // namespace
 
+auto worktree_dir_for(std::filesystem::path const &main_root, std::string_view slug,
+                      std::optional<std::filesystem::path> const &root) -> std::filesystem::path {
+  std::string const repo = main_root.filename().string();
+  if (root.has_value()) {
+    return *root / repo / std::string(slug);
+  }
+  return main_root.parent_path() / (repo + "-" + std::string(slug));
+}
+
+auto worktree_known_paths(std::filesystem::path const &main_root, std::string_view slug,
+                          std::optional<std::filesystem::path> const &root)
+  -> std::vector<std::filesystem::path> {
+  std::vector<std::filesystem::path> paths{worktree_dir_for(main_root, slug, root)};
+  if (root.has_value()) {
+    paths.push_back(worktree_dir_for(main_root, slug, std::nullopt));
+    paths.push_back(main_root.parent_path() / (main_root.filename().string() + ".worktrees")
+                    / std::string(slug));
+  }
+  return paths;
+}
+
+auto resolve_worktree_root(WorktreeRootInput const &input, std::filesystem::path const &main_root)
+  -> Result<WorktreeRoot> {
+  WorktreeRoot out;
+  std::optional<std::string> raw;
+  if (input.flag.has_value()) {
+    raw = *input.flag;
+    out.source = "--root";
+  } else if (input.env.has_value()) {
+    if (util::trim(*input.env).empty()) {
+      out.warnings.push_back(std::string(kWorktreeRootEnv)
+                             + " is set but blank; treating it as unset");
+    } else {
+      raw = *input.env;
+      out.source = std::string(kWorktreeRootEnv);
+    }
+  }
+  if (!raw.has_value() && input.config.has_value()) {
+    raw = *input.config;
+    out.source = ".shipkit.toml [worktree] root";
+  }
+  if (!raw.has_value()) {
+    out.source.clear();
+    return out;
+  }
+  std::string const where = out.source;
+  if (raw->empty()) {
+    return err(ExitCode::check_failed, "worktree root from " + where + " is empty");
+  }
+  std::filesystem::path root_path;
+  if (*raw == "~" || raw->starts_with("~/")) {
+    if (!input.home.has_value() || input.home->empty()
+        || !std::filesystem::path(*input.home).is_absolute()) {
+      return err(ExitCode::check_failed,
+                 "worktree root '" + *raw + "' from " + where + " needs an absolute $HOME");
+    }
+    root_path = std::filesystem::path(*input.home);
+    if (raw->size() > 2) {
+      root_path /= raw->substr(2);
+    }
+  } else {
+    root_path = std::filesystem::path(*raw);
+  }
+  if (!root_path.is_absolute()) {
+    return err(ExitCode::check_failed, "worktree root '" + *raw + "' from " + where
+                                         + " must be an absolute path (or start with ~/)");
+  }
+  root_path = util::normalize_path(root_path);
+  if (!root_path.has_relative_path()) {
+    return err(ExitCode::check_failed,
+               "worktree root '" + *raw + "' from " + where + " must not be the filesystem root");
+  }
+  if (util::is_inside(root_path, main_root)) {
+    return err(ExitCode::check_failed, "worktree root '" + root_path.string() + "' from " + where
+                                         + " must be outside the repository " + main_root.string());
+  }
+  // `<root>/<repo>/<slug>` lands inside the checkout when the root is the repository's parent.
+  if (auto const repo_dir = worktree_dir_for(main_root, "slug", root_path);
+      util::is_inside(repo_dir, main_root)) {
+    return err(ExitCode::check_failed, "worktree root '" + root_path.string() + "' from " + where
+                                         + " would put worktrees at " + repo_dir.string()
+                                         + ", inside the repository " + main_root.string()
+                                         + "; use a root that is not the repository's parent");
+  }
+  out.root = std::move(root_path);
+  return out;
+}
+
+auto worktree_nesting_conflict(std::filesystem::path const &wt_dir,
+                               std::vector<std::filesystem::path> const &registered)
+  -> std::optional<std::string> {
+  for (auto const &existing : registered) {
+    if (util::normalize_path(wt_dir) == util::normalize_path(existing)) {
+      continue; // an existing directory at the same path gets the clearer "already exists" error
+    }
+    if (util::is_inside(wt_dir, existing)) {
+      return "worktree directory " + wt_dir.string() + " is inside the existing checkout "
+             + existing.string() + "; choose a different worktree root";
+    }
+  }
+  return std::nullopt;
+}
+
+auto current_worktree_root(std::filesystem::path const &main_root,
+                           std::optional<std::string> const &flag) -> Result<WorktreeRoot> {
+  WorktreeRootInput input;
+  input.flag = flag;
+  std::string const env_name(kWorktreeRootEnv);
+  if (char const *v = std::getenv(env_name.c_str()); v != nullptr) {
+    input.env = std::string(v);
+  }
+  input.home = util::getenv_opt("HOME");
+  auto cfg = load_repo_config(main_root);
+  if (!cfg.has_value()) {
+    return std::unexpected(cfg.error());
+  }
+  input.config = cfg->worktree_root;
+  return resolve_worktree_root(input, main_root);
+}
+
 auto run_worktree_new(ProcessRunner &runner, WorktreeNewOptions const &opts, std::ostream &out,
                       std::ostream &err_out) -> Result<WorktreeNewReport> {
   if (!util::is_valid_slug(opts.slug)) {
@@ -593,15 +725,39 @@ auto run_worktree_new(ProcessRunner &runner, WorktreeNewOptions const &opts, std
   }
   auto const &root = *root_res;
   auto const &main_root = *main_res;
-  std::string const repo_name = main_root.filename().string();
-  std::filesystem::path const wt_dir = main_root.parent_path() / (repo_name + "-" + opts.slug);
+  auto wroot = current_worktree_root(main_root, opts.root);
+  if (!wroot.has_value()) {
+    return err(ExitCode::check_failed, wroot.error().message);
+  }
+  for (auto const &warning : wroot->warnings) {
+    err_out << "warning: " << warning << '\n';
+  }
+  std::filesystem::path const wt_dir = worktree_dir_for(main_root, opts.slug, wroot->root);
   std::string const branch = "wt/" + opts.slug;
+
+  // Never nest a worktree inside the main checkout or any other registered worktree.
+  if (auto trees = git.list_worktrees(); trees.has_value()) {
+    std::vector<std::filesystem::path> registered{main_root};
+    for (auto const &t : *trees) {
+      registered.push_back(t.path);
+    }
+    if (auto conflict = worktree_nesting_conflict(wt_dir, registered); conflict.has_value()) {
+      return err(ExitCode::check_failed, *conflict);
+    }
+  }
 
   std::error_code wt_ec;
   if (std::filesystem::exists(wt_dir, wt_ec) || wt_ec) {
     return err(ExitCode::check_failed,
                wt_ec ? ("cannot check worktree directory: " + wt_ec.message())
                      : ("worktree directory already exists: " + wt_dir.string()));
+  }
+  if (wroot->root.has_value()) {
+    std::filesystem::create_directories(wt_dir.parent_path(), wt_ec);
+    if (wt_ec) {
+      return err(ExitCode::check_failed,
+                 "cannot create " + wt_dir.parent_path().string() + ": " + wt_ec.message());
+    }
   }
 
   auto branch_exists_res = git.show_ref_exists_checked("refs/heads/" + branch);
@@ -769,15 +925,37 @@ auto run_worktree_rm(ProcessRunner &runner, WorktreeRmOptions const &opts)
     return err(ExitCode::check_failed, main_res.error().message);
   }
   auto const &main_root = *main_res;
-  std::filesystem::path const wt_dir =
-    main_root.parent_path() / (main_root.filename().string() + "-" + opts.slug);
   std::string const branch = "wt/" + opts.slug;
+  GitClient main_git(runner, main_root);
+
+  // Identity comes from git: the worktree checked out on `wt/<slug>`, wherever it sits (a declared
+  // root, the legacy sibling or `<repo>.worktrees/`). Only when git knows none do we fall back to
+  // the computed path, which keeps the old "prune the stale record" behaviour.
+  std::optional<std::filesystem::path> registered;
+  if (auto trees = main_git.list_worktrees(); trees.has_value()) {
+    auto const main_norm = util::normalize_path(main_root);
+    for (auto const &t : *trees) {
+      if (t.branch == branch && !t.bare && util::normalize_path(t.path) != main_norm) {
+        registered = t.path;
+        break;
+      }
+    }
+  }
+  std::filesystem::path wt_dir;
+  if (registered.has_value()) {
+    wt_dir = *registered;
+  } else {
+    std::optional<std::filesystem::path> root;
+    if (auto root_res = current_worktree_root(main_root); root_res.has_value()) {
+      root = root_res->root;
+    }
+    wt_dir = worktree_dir_for(main_root, opts.slug, root);
+  }
 
   WorktreeRmReport report;
   report.worktree_dir = wt_dir;
   report.branch = branch;
 
-  GitClient main_git(runner, main_root);
   std::error_code wt_ec;
   if (std::filesystem::is_directory(wt_dir, wt_ec) && !wt_ec) {
     auto rm_res = main_git.worktree_remove(wt_dir, opts.force, nullptr, opts.force_live_tabs);
@@ -1034,13 +1212,21 @@ auto prune_merged_worktrees(ProcessRunner &runner, std::filesystem::path const &
   GitClient main_git(runner, main_root);
 
   WorktreePruneReport report;
+  // A root that cannot be resolved only narrows the allow-list to the legacy layouts (fail
+  // closed); say so once instead of failing the whole prune.
+  std::optional<std::filesystem::path> root;
+  if (auto root_res = current_worktree_root(main_root); root_res.has_value()) {
+    root = root_res->root;
+  } else {
+    report.kept.push_back("worktree root ignored: " + root_res.error().message);
+  }
   for (auto const &entry : entries) {
     if (entry.status != "merged") {
       continue;
     }
     std::string const label = entry_label(entry);
-    std::string const reason =
-      prune_blocker(runner, main_git, main_root, entry, protected_paths, checked_out, prune_base);
+    std::string const reason = prune_blocker(runner, main_git, main_root, root, entry,
+                                             protected_paths, checked_out, prune_base);
     if (!reason.empty()) {
       report.kept.push_back(label + ": " + reason);
       continue;

@@ -1,6 +1,6 @@
 # AGENTS.md — shipkit
 
-`shipkit` provides a shared PR ship/land, sibling `wt/*` worktree, and Herdr tab cleanup workflow as a C++26 static library (`shipkit::shipkit`), CLI (`shipkit`), and Agent Skill (`skills/shipkit/SKILL.md`).
+`shipkit` provides a shared PR ship/land, `wt/*` worktree, and Herdr tab cleanup workflow as a C++26 static library (`shipkit::shipkit`), CLI (`shipkit`), and Agent Skill (`skills/shipkit/SKILL.md`).
 
 ## Conventions
 
