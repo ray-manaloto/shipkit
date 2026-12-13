@@ -2332,7 +2332,11 @@ jobs:
     {
       auto res = shipkit::run_worktree_rm(runner, {"stray", true, false, main_repo});
       expect(res.has_value()) << (res.has_value() ? "" : res.error().message);
-      expect(res.has_value() && res->worktree_dir == stray && res->removed_worktree);
+      expect(res.has_value()
+             && (res.has_value()
+                 && shipkit::util::normalize_path(res->worktree_dir)
+                      == shipkit::util::normalize_path(stray))
+             && res->removed_worktree);
       expect(!fs::exists(stray));
     }
     {
@@ -2341,12 +2345,16 @@ jobs:
       (void)git_cmd(runner, main_repo, {"worktree", "add", "-q", "-b", "wt/sib2", sib2.string()});
       (void)git_cmd(runner, main_repo, {"worktree", "add", "-q", "-b", "wt/new2", new2.string()});
       auto r1 = shipkit::run_worktree_rm(runner, {"sib2", false, false, main_repo});
-      expect(r1.has_value() && r1->worktree_dir == sib2 && r1->removed_worktree
-             && r1->deleted_branch);
+      expect(r1.has_value()
+             && shipkit::util::normalize_path(r1->worktree_dir)
+                  == shipkit::util::normalize_path(sib2)
+             && r1->removed_worktree && r1->deleted_branch);
       ScopedEnv unset_root("SHIPKIT_WORKTREE_ROOT", std::nullopt);
       auto r2 = shipkit::run_worktree_rm(runner, {"new2", false, false, main_repo});
-      expect(r2.has_value() && r2->worktree_dir == new2 && r2->removed_worktree
-             && r2->deleted_branch);
+      expect(r2.has_value()
+             && shipkit::util::normalize_path(r2->worktree_dir)
+                  == shipkit::util::normalize_path(new2)
+             && r2->removed_worktree && r2->deleted_branch);
       expect(!fs::exists(sib2) && !fs::exists(new2));
     }
   };
