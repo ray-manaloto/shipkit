@@ -738,8 +738,12 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(skipped, [])
         self.assertEqual(len(chunks), 3)
         self.assertEqual(
-            [row["path"] for row in json.loads(chunks[0])],
-            ["small.py", "tests/test_hub.py"],
+            [[row["path"] for row in json.loads(chunk)] for chunk in chunks],
+            [
+                ["tests/test_hub.py"],
+                ["tests/test_hub.py", "lib/remote.py"],
+                ["lib/remote.py", "small.py"],
+            ],
         )
         for chunk in chunks:
             self.assertLessEqual(len(chunk), review.MAX_PATCH_BYTES)
@@ -763,8 +767,8 @@ class ReviewTests(unittest.TestCase):
                 files = [item(filename="a.py"), *blockers, item(filename="z.py")]
                 chunks, skipped = review.patch_chunks(files)
                 paths = [row["path"] for chunk in chunks for row in json.loads(chunk)]
-                self.assertEqual(paths[0], "a.py")
-                self.assertEqual(paths[-1], "z.py")
+                self.assertIn("a.py", paths)
+                self.assertIn("z.py", paths)
                 self.assertNotIn(last["filename"], paths)
                 self.assertEqual(
                     skipped,
@@ -780,6 +784,24 @@ class ReviewTests(unittest.TestCase):
                     self.assertEqual(
                         covered_lines(chunks, "lib/one.py"), set(range(1, 1201))
                     )
+
+    def test_added_code_is_packed_before_deletions(self):
+        removed = [
+            module(f"lib/old{index}.py", 700) | {"status": "removed"}
+            for index in range(5)
+        ]
+        for row in removed:
+            row["deletions"], row["additions"] = row["additions"], 0
+            row["patch"] = row["patch"].replace("-0,0 +1,700", "-1,700 +0,0")
+            row["patch"] = row["patch"].replace("\n+", "\n-")
+        files = [item(filename="a.py"), *removed, module("tasks/new.py", 700)]
+        chunks, skipped = review.patch_chunks(files)
+        paths = [row["path"] for chunk in chunks for row in json.loads(chunk)]
+        self.assertEqual(paths[0], "tasks/new.py")
+        self.assertIn("a.py", paths)
+        self.assertEqual({row["reason"] for row in skipped}, {"deleted"})
+        self.assertEqual(len(skipped), 5)
+        self.assertEqual(review.unreviewed_note(skipped), "")
 
     def test_merged_findings_are_capped_sorted_and_renumbered(self):
         output = Path(self.directory.name) / "output"

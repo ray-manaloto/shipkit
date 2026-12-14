@@ -71,6 +71,9 @@ default 1.0: findings scoring lower go to the run summary and artifact, not the 
 to post everything, as dotfiles-v2 does today).
 A private repository is skipped unless the caller sets `automatic_private_diff: true`.
 
+The request budget goes to files with added lines first, largest first. A removed file is listed as
+skipped with reason `deleted` and takes no budget.
+
 Add a `paths:` filter in the caller to skip documentation-only changes.
 
 ## Names other tools depend on

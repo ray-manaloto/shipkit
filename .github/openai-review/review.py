@@ -366,6 +366,7 @@ def patch_chunks(files, max_chunks=None):
     names = set()
     reviewable = 0
     over_budget = False
+    valid = []
     for item in files:
         name = item["filename"]
         old = item.get("previous_filename", "")
@@ -384,7 +385,18 @@ def patch_chunks(files, max_chunks=None):
         if name in names:
             raise ReviewError("GitHub returned a duplicate PR file.")
         names.add(name)
+        valid.append((name, old, patch, item))
+    # GitHub lists files by path. Spend the budget on added code first, largest first; files that
+    # only lose lines come last. The sort is stable.
+    valid.sort(key=lambda row: (row[3]["additions"] == 0, -row[3]["additions"]))
+    for name, old, patch, item in valid:
         reason = skip_reason(name, old, item, MAX_PATCH_BYTES * max_chunks)
+        # A removed file has no new code, so it never takes budget from one that has.
+        if item.get("status") == "removed" and reason not in (
+            "sensitive-path",
+            "generated-or-lockfile",
+        ):
+            reason = "deleted"
         if reason is None:
             reviewable += 1
             if reviewable > MAX_FILES:
