@@ -2952,6 +2952,41 @@ jobs:
     }
   };
 
+  "worktree new creates nothing when the worktrees cannot be listed"_test = [] {
+    ScopedEnv git_no_sys("GIT_CONFIG_NOSYSTEM", "1");
+    ScopedEnv git_no_glob("GIT_CONFIG_GLOBAL", "/dev/null");
+    ScopedEnv no_root("SHIPKIT_WORKTREE_ROOT", std::nullopt);
+    TempDir tmp("shipkit-nolist");
+    ScopedEnv home("HOME", tmp.path.string());
+    auto const release = tmp.path / ".local" / "share" / "agy-pwf" / "current";
+    write_file(release / ".agy-pwf-release.json", R"({"skill_pkg_rel":"p"})");
+    for (auto const *name : {"init-session", "resolve-plan-dir", "attest-plan", "plan-doctor"}) {
+      write_file(release / "p" / "scripts" / (std::string(name) + ".sh"), "exit 0\n");
+    }
+    shipkit::SystemProcessRunner real_runner;
+    auto const repo = tmp.path / "repo";
+    (void)git_cmd(real_runner, tmp.path, {"init", "-q", "-b", "main", repo.string()});
+    commit_file(real_runner, repo, "README");
+
+    MockRunner runner;
+    bool listed = false;
+    runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+      auto const joined = shipkit::util::join(spec.argv, " ");
+      if (joined.find("worktree list") != std::string::npos && listed) {
+        return {128, "", "fatal: cannot list", false};
+      }
+      listed = listed || joined.find("worktree list") != std::string::npos;
+      return real_runner.run(spec);
+    };
+    shipkit::WorktreeNewOptions opts{"feat", "HEAD", std::nullopt, repo};
+    std::ostringstream out;
+    std::ostringstream err_out;
+    auto const res = shipkit::run_worktree_new(runner, opts, out, err_out);
+    expect(!res.has_value() && res.error().message.find("cannot list") != std::string::npos)
+      << (res.has_value() ? "created" : res.error().message);
+    expect(!std::filesystem::exists(tmp.path / "repo-feat"));
+  };
+
   "worktree root may not put worktrees inside the repository or another checkout"_test = [] {
     namespace fs = std::filesystem;
     fs::path const main_root = "/srv/src/repo";
