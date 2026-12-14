@@ -338,7 +338,7 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
   auto const full_wait = parse_duration_seconds(wait_timeout).value_or(std::chrono::seconds{600});
   auto const total_wait = std::chrono::seconds{static_cast<long long>(std::min(
     static_cast<double>(max_waits) * static_cast<double>(full_wait.count()), 31'536'000.0))};
-  auto const wait_until = std::chrono::steady_clock::now() + total_wait;
+  auto const wait_until = runner.now() + total_wait;
   int wait_budget = max_waits;
   bool short_waits = false;
   for (int i = 0; i <= wait_budget; ++i) {
@@ -411,11 +411,11 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
       verdict = "GREEN";
       break;
     }
-    if (i >= wait_budget || (short_waits && std::chrono::steady_clock::now() >= wait_until)) {
+    if (i >= wait_budget || (short_waits && runner.now() >= wait_until)) {
       break;
     }
 
-    auto const waited_from = std::chrono::steady_clock::now();
+    auto const waited_from = runner.now();
     std::string next_wait = wait_timeout;
     if (short_waits) {
       auto const left = std::chrono::ceil<std::chrono::seconds>(wait_until - waited_from);
@@ -429,23 +429,17 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
       wait_budget = static_cast<int>(
         std::min<long long>(total_wait.count() + max_waits, std::numeric_limits<int>::max() - 1));
     }
-    // A listener that returns at once must not turn the deadline into a burst of API reads.
-    if (short_waits && (rc == 0 || rc == 8) && util::getenv_opt("SHIPKIT_NO_SLEEP") != "1") {
-      std::this_thread::sleep_until(std::min(waited_from + std::chrono::seconds{1}, wait_until));
-    }
     if (rc != 0 && rc != 8) {
       err_out << "pr:ship: gh event listen exited " << rc
               << " (event streams unavailable?); falling back to a 60s re-read\n";
-      auto no_sleep = util::getenv_opt("SHIPKIT_NO_SLEEP");
-      std::chrono::steady_clock::duration left =
-        std::chrono::seconds{60} - (std::chrono::steady_clock::now() - waited_from);
-      if (short_waits) {
-        left = std::min(left, wait_until - std::chrono::steady_clock::now());
-      }
-      if (!(no_sleep.has_value() && *no_sleep == "1") && left > left.zero()) {
-        std::this_thread::sleep_for(left);
-      }
     }
+    // Hold the next read back: 60s after a failed listener, else the floor between reads.
+    auto next_read =
+      waited_from + (rc != 0 && rc != 8 ? std::chrono::seconds{60} : kMinRereadInterval);
+    if (short_waits) {
+      next_read = std::min<std::chrono::steady_clock::time_point>(next_read, wait_until);
+    }
+    runner.pause_until(next_read);
 
     auto recheck = gh.view_pr(repo_res->name_with_owner, pr_number);
     if (!recheck.has_value()) {

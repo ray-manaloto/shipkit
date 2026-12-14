@@ -678,6 +678,16 @@ auto registered_child_count() noexcept -> std::size_t {
   return n;
 }
 
+auto ProcessRunner::now() const -> std::chrono::steady_clock::time_point {
+  return std::chrono::steady_clock::now();
+}
+
+void ProcessRunner::pause_until(std::chrono::steady_clock::time_point until) {
+  if (util::getenv_opt("SHIPKIT_NO_SLEEP") != "1") {
+    std::this_thread::sleep_until(until);
+  }
+}
+
 auto parse_duration_seconds(std::string_view spec) -> Result<std::chrono::seconds> {
   auto const trimmed = util::trim(spec);
   if (trimmed.empty()) {

@@ -65,20 +65,76 @@ auto failed_pre_push_hook(std::string const &trace) -> std::optional<int> {
 }
 
 // Who stopped a failed push.
-auto push_refusal(std::string const &trace, std::string_view stderr_text) -> std::string {
+struct PushRefusal {
+  std::string reason;
+  // Only a remote rejection is known to carry no local hook's failure output.
+  bool by_remote = false;
+};
+
+auto push_refusal(std::string const &trace, std::string_view stderr_text) -> PushRefusal {
   if (auto code = failed_pre_push_hook(trace); code.has_value()) {
-    return "a local pre-push hook failed (exit " + std::to_string(*code) + "); nothing was sent";
+    return {"a local pre-push hook failed (exit " + std::to_string(*code) + "); nothing was sent"};
   }
   if (stderr_text.contains("[remote rejected]")) {
-    return "the remote refused the update";
+    return {"the remote refused the update", !trace.empty()};
   }
   if (stderr_text.contains("[rejected]")) {
-    return "git refused the update before sending it; see the reason below";
+    return {"git refused the update before sending it; see the reason below"};
   }
   if (trace.empty()) {
-    return "no ref was rejected, and git left no trace to show whether a hook failed";
+    return {"no ref was rejected, and there is no trace to show whether a hook failed"};
   }
-  return "no pre-push hook failed and no ref was rejected; check the connection and credentials";
+  return {"no pre-push hook failed and no ref was rejected; check the connection and credentials"};
+}
+
+// The last lines of a failed push, each cut short, for a terminal or a transcript.
+auto output_tail(std::string_view text) -> std::string {
+  constexpr std::size_t kLines = 20;
+  constexpr std::size_t kWidth = 500;
+  auto const lines = util::split_lines(text);
+  std::string out;
+  for (std::size_t i = lines.size() > kLines ? lines.size() - kLines : 0; i < lines.size(); ++i) {
+    out += "\n" + lines[i].substr(0, kWidth);
+  }
+  return out;
+}
+
+// Writes the whole output where only its owner can read it, under the user's state directory.
+auto save_push_output(std::string_view text) -> std::optional<std::string> {
+  std::filesystem::path base;
+  if (auto xdg = util::getenv_opt("XDG_STATE_HOME");
+      xdg.has_value() && std::filesystem::path(*xdg).is_absolute()) {
+    base = *xdg;
+  } else if (auto home = util::getenv_opt("HOME"); home.has_value()) {
+    base = std::filesystem::path(*home) / ".local" / "state";
+  } else {
+    return std::nullopt;
+  }
+  auto const dir = base / "shipkit" / "push";
+  std::error_code ec;
+  std::filesystem::create_directories(dir, ec);
+  if (ec) {
+    return std::nullopt;
+  }
+  auto name = (dir / "failed-XXXXXX").string();
+  int const fd = ::mkstemp(name.data()); // mode 0600
+  if (fd < 0) {
+    return std::nullopt;
+  }
+  bool ok = true;
+  while (ok && !text.empty()) {
+    auto const n = ::write(fd, text.data(), text.size());
+    ok = n > 0;
+    if (ok) {
+      text.remove_prefix(static_cast<std::size_t>(n));
+    }
+  }
+  ok = ::close(fd) == 0 && ok;
+  if (!ok) {
+    std::filesystem::remove(name, ec);
+    return std::nullopt;
+  }
+  return name;
 }
 
 // An empty temporary file for git to append its trace to; removed with the object.
@@ -578,13 +634,24 @@ auto GitClient::push_head(std::string_view remote, std::string_view branch) cons
     return err(ExitCode::timeout, "git push timed out");
   }
   if (res.exit_code != 0) {
-    // Everything git and its hooks printed: the last line alone never says why.
-    std::string message = "git push failed (exit " + std::to_string(res.exit_code)
-                          + "): " + push_refusal(trace.read(), res.stderr_str);
-    for (auto const *text : {&res.stderr_str, &res.stdout_str}) {
+    auto const refusal = push_refusal(trace.read(), res.stderr_str);
+    std::string message =
+      "git push failed (exit " + std::to_string(res.exit_code) + "): " + refusal.reason;
+    // git's own closing lines are on stderr, so it goes last and survives the cut.
+    std::string output;
+    for (auto const *text : {&res.stdout_str, &res.stderr_str}) {
       if (auto const safe = util::redact_secrets(util::trim(*text)); !safe.empty()) {
-        message += "\n" + safe;
+        output += output.empty() ? safe : "\n" + safe;
       }
+    }
+    if (refusal.by_remote) {
+      message += "\n" + output;
+    } else if (!output.empty()) {
+      // A failing local check can print what it found: keep it out of the transcript.
+      message += "\nlast lines of the output:" + output_tail(output);
+      auto const saved = save_push_output(output + "\n");
+      message += saved.has_value() ? "\nfull output (only you can read it): " + *saved
+                                   : "\nthe full output could not be saved";
     }
     return err(ExitCode::refused, std::move(message));
   }

@@ -29,6 +29,10 @@ inline constexpr std::string_view kPrNoCheckEventTypes =
   "com.github.pull_request.state.changed.v1,"
   "com.github.pull_request.merge_conflict.v1";
 
+// The least time between two CI re-reads: a listener that returns at once must not spend the
+// API rate limit, which every agent on the token shares.
+inline constexpr std::chrono::seconds kMinRereadInterval{10};
+
 // The longest one wait lasts when no event can report that CI finished.
 inline constexpr std::chrono::seconds kRefusedCheckWait{60};
 
