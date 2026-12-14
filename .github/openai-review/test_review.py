@@ -2,7 +2,6 @@
 """Offline tests. No secrets, runners, package installs, or network calls."""
 
 import json
-import re
 import tempfile
 import unittest
 from pathlib import Path
