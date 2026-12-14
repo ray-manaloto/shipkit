@@ -71,14 +71,16 @@ jobs:
           test -n "${VCPKG_ROOT}"
           cmake --workflow --preset "${PRESET}"
           if [[ "${TARGET}" == macos-* ]]; then
-            otool -L "build/${PRESET}/shipkit"
-            if otool -L "build/${PRESET}/shipkit" | grep -qE '/opt/homebrew|/usr/local'; then
+            linked="$(otool -L "build/${PRESET}/shipkit")"
+            echo "${linked}"
+            if grep -qE '/opt/homebrew|/usr/local' <<< "${linked}"; then
               echo "ERROR: shipkit links Homebrew or /usr/local libraries" >&2
               exit 1
             fi
           else
-            ldd "build/${PRESET}/shipkit"
-            if ldd "build/${PRESET}/shipkit" | grep -qE 'libstdc\+\+|libgcc_s'; then
+            linked="$(ldd "build/${PRESET}/shipkit")"
+            echo "${linked}"
+            if grep -qE 'libstdc\+\+|libgcc_s' <<< "${linked}"; then
               echo "ERROR: shipkit dynamically links libstdc++ or libgcc_s" >&2
               exit 1
             fi
