@@ -250,6 +250,13 @@ def unread_marker(files):
     return [{"path": f"<{files} files>", "reason": "over-budget", "changes": 0}]
 
 
+def moved_out_of_generated(name, old):
+    """True when content that was never reviewed where it was now sits in a reviewed path."""
+    return (
+        bool(old) and generated_or_lockfile(old) and not generated_or_lockfile(name)
+    )
+
+
 def skip_reason(name, old, item, limit=MAX_PATCH_BYTES):
     if any(
         SENSITIVE_PATH.search(path) or SENSITIVE_TEXT.search(path)
@@ -430,7 +437,7 @@ def no_content_reason(old, item, base_blobs):
         return "empty"
     if item.get("status") == "renamed" and (base_blobs or {}).get(old) == item["sha"]:
         # Content moved out of a generated path was never reviewed where it was.
-        if generated_or_lockfile(old) and not generated_or_lockfile(item["filename"]):
+        if moved_out_of_generated(item["filename"], old):
             return None
         return "renamed"
     return None
@@ -526,6 +533,12 @@ def patch_chunks(files, max_chunks=None, blobs=None):
                 result = packed(chunks, entries, max_chunks) if entries else None
                 if result is not None:
                     chunks = result
+                    # The hunks are reviewed; the rest of the moved file never was.
+                    if moved_out_of_generated(name, old):
+                        changes = item["additions"] + item["deletions"]
+                        skipped.append(
+                            {"path": name, "reason": "missing-patch", "changes": changes}
+                        )
                     continue
                 # A file that fits one request missed only because the requests
                 # are full, so later files are skipped too. A file that needed

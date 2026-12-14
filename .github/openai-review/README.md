@@ -81,6 +81,8 @@ The request budget goes to files with added lines first, largest first. A remove
 skipped with reason `deleted` and takes no budget. A rename whose blob is unchanged is listed as
 `renamed` and an added empty file as `empty`. Anything else without a patch (a binary file, say)
 stays `missing-patch`.
+A file renamed out of a generated path into a reviewed one is also listed as `missing-patch`, with
+or without edits: its hunks are reviewed, but the rest of the file never was.
 
 Protected paths are never excused: `.github/**`, hook config, tests, mise config and task folders,
 and `CODEOWNERS`. A removal there is reviewed as its deletion patch, and an unchanged rename or an

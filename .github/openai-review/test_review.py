@@ -1023,11 +1023,17 @@ class ReviewTests(unittest.TestCase):
 
     def test_a_rename_is_excused_only_when_both_ends_are_generated(self):
         globs = ("gen/**",)
-        for old, new in (("gen/a.py", "src/a.py"), ("src/a.py", "gen/a.py")):
+        # With edits the hunks are sent either way; out of a generated path the rest
+        # of the file stays unread.
+        for old, new, unread in (
+            ("gen/a.py", "src/a.py", {"src/a.py": "missing-patch"}),
+            ("package-lock.json", "src/a.py", {"src/a.py": "missing-patch"}),
+            ("src/a.py", "gen/a.py", {}),
+        ):
             with self.subTest(old=old, new=new):
                 moved = item(filename=new, previous_filename=old, status="renamed")
                 self.assertEqual(
-                    self.skips(moved, generated_paths=globs), ([new], {})
+                    self.skips(moved, generated_paths=globs), ([new], unread)
                 )
         moved = item(
             filename="gen/b.py", previous_filename="gen/a.py", status="renamed"
