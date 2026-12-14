@@ -1580,6 +1580,18 @@ jobs:
                == (std::filesystem::perms::owner_read | std::filesystem::perms::owner_write));
       }
     }
+    // A long line of two-byte characters is cut between characters.
+    std::string wide = "x";
+    for (int i = 0; i < 300; ++i) {
+      wide += "\xC3\xA9";
+    }
+    script(local_hook, "echo '" + wide + "' >&2\nexit 3\n");
+    auto cut = git.push_head("origin", "wt/x");
+    expect(!cut.has_value());
+    if (!cut.has_value()) {
+      auto const &m = cut.error().message;
+      expect(m.find("\n" + wide.substr(0, 499) + "\n") != std::string::npos) << m;
+    }
     std::filesystem::remove(local_hook);
     auto const server_hook = origin / "hooks" / "pre-receive";
     script(server_hook, "echo branch-is-protected >&2\nexit 1\n");

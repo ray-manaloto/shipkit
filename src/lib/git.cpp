@@ -94,7 +94,13 @@ auto output_tail(std::string_view text) -> std::string {
   auto const lines = util::split_lines(text);
   std::string out;
   for (std::size_t i = lines.size() > kLines ? lines.size() - kLines : 0; i < lines.size(); ++i) {
-    out += "\n" + lines[i].substr(0, kWidth);
+    auto cut = std::min(lines[i].size(), kWidth);
+    // Back up over UTF-8 continuation bytes so the cut never splits a character.
+    while (cut < lines[i].size() && cut > 0
+           && (static_cast<unsigned char>(lines[i][cut]) & 0xC0U) == 0x80U) {
+      --cut;
+    }
+    out += "\n" + lines[i].substr(0, cut);
   }
   return out;
 }
