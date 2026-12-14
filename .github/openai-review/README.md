@@ -1,0 +1,73 @@
+# Shared OpenAI PR review
+
+`.github/workflows/openai-review.yml` is a reusable workflow. It reads a pull request's file
+patches through the GitHub API, reviews them, and posts one advisory comment. The calling
+repository is not checked out and carries none of the reviewer code.
+
+## What a caller needs
+
+1. The workflow below as `.github/workflows/openai-pr-review.yml` on the default branch, with
+   `<SHA>` replaced by a full commit of this repository.
+2. An environment named `openai-pr-review` holding the secret `OPENAI_REVIEW_API_KEY`.
+3. An Actions policy that allows this reusable workflow, `actions/checkout`,
+   `actions/upload-artifact` and `actions/download-artifact`.
+
+```yaml
+name: OpenAI PR review
+run-name: ${{ inputs.expected_head && format('OpenAI review PR {0} head {1}', inputs.pr_number, inputs.expected_head) || github.event.pull_request.title || 'Manual OpenAI review' }}
+
+on:
+  pull_request_target: # zizmor: ignore[dangerous-triggers] Runs pinned reviewer code; PR patches are data only.
+    types: [opened, ready_for_review, synchronize]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Open pull request targeting the default branch
+        required: true
+        type: string
+      allow_private_diff:
+        description: Allow sending patches if this repository is private
+        required: false
+        type: boolean
+        default: false
+      expected_head:
+        description: Review only this PR head
+        required: false
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: openai-pr-review-${{ github.event.pull_request.number || inputs.pr_number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    permissions:
+      contents: read # check out the reviewer
+      pull-requests: write # post the advisory comment
+    uses: ray-manaloto/shipkit/.github/workflows/openai-review.yml@<SHA> # <version or date of that commit>
+    with:
+      pr_number: ${{ inputs.pr_number }}
+      expected_head: ${{ inputs.expected_head }}
+      allow_private_diff: ${{ inputs.allow_private_diff || false }}
+    secrets:
+      # jactionlint ignore=secrets-outside-env
+      # The secret lives in the environment the called job declares; a caller job cannot name one.
+      OPENAI_REVIEW_API_KEY: ${{ secrets.OPENAI_REVIEW_API_KEY }}
+```
+
+Optional inputs: `focus` (what the reviewer should look for) and `triage_min_severity` (0 to 3).
+A private repository is skipped unless the caller sets `automatic_private_diff: true`.
+
+Add a `paths:` filter in the caller to skip documentation-only changes.
+
+## Names other tools depend on
+
+Keep the caller's file name, `name` and `run-name`. The reusable workflow keeps the artifact name
+`openai-review-{auto|manual}-{pr}-{base}-{head}-{ready|empty|untriaged}` and the comment heading.
+
+## Tests
+
+`python3 -B -m unittest discover -s .github/openai-review -p 'test_*.py'`

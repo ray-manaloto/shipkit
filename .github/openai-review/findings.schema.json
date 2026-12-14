@@ -1,0 +1,47 @@
+{
+  "$comment": "Source of truth: ray-manaloto/dotfiles-v2 .github/openai-review/; edit there and sync.",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "findings": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "claim": {
+            "maxLength": 400,
+            "minLength": 1,
+            "type": "string"
+          },
+          "file": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "id": {
+            "pattern": "^F[1-9][0-9]?$",
+            "type": "string"
+          },
+          "line": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "severity": {
+            "enum": ["low", "medium", "high", "critical"],
+            "type": "string"
+          },
+          "suggested_fix": {
+            "maxLength": 400,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": ["id", "file", "line", "severity", "claim", "suggested_fix"],
+        "type": "object"
+      },
+      "maxItems": 16,
+      "type": "array"
+    }
+  },
+  "required": ["findings"],
+  "type": "object"
+}

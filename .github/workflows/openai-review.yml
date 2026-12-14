@@ -1,0 +1,165 @@
+name: Reusable OpenAI PR review
+
+# Called by a thin workflow in each repository (see .github/openai-review/README.md). The reviewer
+# code is checked out from this repository at the commit the caller pinned; the calling repository
+# is never checked out. The `github` context and token are the caller's.
+on:
+  workflow_call:
+    inputs:
+      pr_number:
+        description: Pull request to review on workflow_dispatch; ignored for pull_request_target
+        required: false
+        type: string
+      expected_head:
+        description: Review only this PR head on workflow_dispatch
+        required: false
+        type: string
+      allow_private_diff:
+        description: Allow a manual run to send patches of a private repository
+        required: false
+        type: boolean
+        default: false
+      automatic_private_diff:
+        description: Allow automatic reviews to send patches of a private repository
+        required: false
+        type: boolean
+        default: false
+      focus:
+        description: Repository-specific review focus
+        required: false
+        type: string
+      triage_min_severity:
+        description: Severity floor from 0 to 3; empty keeps the reviewer default
+        required: false
+        type: string
+    secrets:
+      OPENAI_REVIEW_API_KEY:
+        required: true
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  review:
+    name: Advisory OpenAI review of one PR's patches
+    if: >-
+      ${{ (github.event_name == 'pull_request_target' &&
+      !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (!github.event.repository.private || inputs.automatic_private_diff)) ||
+      (github.event_name == 'workflow_dispatch' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) }}
+    permissions:
+      contents: read # check out the reviewer code
+      pull-requests: read # read PR metadata and file patches via the REST API
+    runs-on: ubuntu-26.04
+    # Up to four sequential review and triage requests (60 s HTTP timeout each).
+    timeout-minutes: 10
+    environment: openai-pr-review
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      decline_head: ${{ steps.review.outputs.decline_head }}
+      decline_note: ${{ steps.review.outputs.decline_note }}
+    steps:
+      # An empty value would make checkout fall back to the calling repository.
+      - name: Require the reusable workflow's own repository and commit
+        env:
+          REVIEWER_REPOSITORY: ${{ job.workflow_repository }}
+          REVIEWER_SHA: ${{ job.workflow_sha }}
+        run: |
+          [[ "${REVIEWER_REPOSITORY}" == */* && "${REVIEWER_SHA}" =~ ^[0-9a-f]{40}$ ]]
+      - name: Check out the reviewer at the pinned commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          sparse-checkout: .github/openai-review
+          persist-credentials: false
+      - name: Run offline reviewer unit tests
+        run: python3 -B -m unittest discover -s .github/openai-review -p 'test_*.py'
+      - name: Review file patches
+        id: review
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+          EXPECTED_BASE: ${{ github.event.pull_request.base.sha }}
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || inputs.expected_head }}
+          REPO_PRIVATE: ${{ github.event.repository.private }}
+          ALLOW_PRIVATE_DIFF: ${{ inputs.allow_private_diff }}
+          ALLOW_PRIVATE_AUTOMATIC: ${{ inputs.automatic_private_diff }}
+          REVIEW_FOCUS: ${{ inputs.focus }}
+          TRIAGE_MIN_SEVERITY: ${{ inputs.triage_min_severity }}
+          GITHUB_TOKEN: ${{ github.token }}
+          REVIEW_API_KEY: ${{ secrets.OPENAI_REVIEW_API_KEY }}
+          REVIEW_OUTPUT_DIR: ${{ runner.temp }}/openai-review
+        run: |
+          python3 -B .github/openai-review/review.py
+          if [[ -s "${REVIEW_OUTPUT_DIR}/findings.json" ]]; then
+            identity="$(jq -er '[.pr, .base, .head] | join("-")' "${REVIEW_OUTPUT_DIR}/findings.json")"
+            actionable="$(jq -er '
+              if .triage == "unavailable" then "untriaged"
+              elif (.findings | length) > 0 then "ready" else "empty" end
+            ' "${REVIEW_OUTPUT_DIR}/findings.json")"
+            printf 'identity=%s\nactionable=%s\n' "${identity}" "${actionable}" >> "${GITHUB_OUTPUT}"
+          fi
+      - name: Upload the reviewed head and triaged findings
+        id: upload
+        if: ${{ steps.review.outputs.identity != '' && steps.review.outputs.decline_note == '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: openai-review-${{ github.event_name == 'pull_request_target' && 'auto' || 'manual' }}-${{ steps.review.outputs.identity }}-${{ steps.review.outputs.actionable }}
+          path: ${{ runner.temp }}/openai-review/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  comment:
+    name: Post the reviewed head and findings
+    needs: review
+    if: ${{ needs.review.outputs.artifact != '' || needs.review.outputs.decline_note != '' }}
+    permissions:
+      pull-requests: write # post the advisory comment
+    runs-on: ubuntu-26.04
+    timeout-minutes: 3
+    steps:
+      - name: Download the review
+        if: ${{ needs.review.outputs.artifact != '' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.review.outputs.artifact }}
+          path: ${{ runner.temp }}/openai-review
+      - name: Post the advisory summary if the PR still matches
+        if: ${{ needs.review.outputs.artifact != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+          REVIEW_OUTPUT_DIR: ${{ runner.temp }}/openai-review
+        run: |
+          live="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"
+          if jq -e --argjson live "${live}" --arg pr "${PR_NUMBER}" \
+            '.pr == $pr and .head == $live.head.sha and .base == $live.base.sha and $live.state == "open"' \
+            "${REVIEW_OUTPUT_DIR}/findings.json" >/dev/null; then
+            gh pr comment "${PR_NUMBER}" --repo "${GITHUB_REPOSITORY}" --body-file "${REVIEW_OUTPUT_DIR}/comment.md"
+          fi
+      - name: Post the decline note if the PR is still open at the same head
+        if: ${{ needs.review.outputs.decline_note != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+          DECLINE_HEAD: ${{ needs.review.outputs.decline_head }}
+          DECLINE_NOTE: ${{ needs.review.outputs.decline_note }}
+        run: |
+          live="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"
+          revision="$(jq -er '
+            if (.state == "open" or .state == "closed") and
+              (.head.sha | test("^[0-9a-f]{40}$"))
+            then "\(.state) \(.head.sha)"
+            else error("invalid GitHub PR metadata")
+            end
+          ' <<< "${live}")"
+          if [[ "${revision}" == "open ${DECLINE_HEAD}" ]]; then
+            gh pr comment "${PR_NUMBER}" --repo "${GITHUB_REPOSITORY}" --body "${DECLINE_NOTE}"
+          fi
