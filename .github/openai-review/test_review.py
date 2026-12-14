@@ -638,8 +638,7 @@ class ReviewTests(unittest.TestCase):
                 {"path": "<redacted path>", "reason": "sensitive-path", "changes": 2},
             ],
         )
-        # A two-line skip is listed but does not mark the review as partial.
-        self.assertNotIn("Not reviewed", comment)
+        self.assertIn("**Not reviewed: 2 changed file(s) were skipped", comment)
 
     def test_skipped_files_do_not_count_toward_the_reviewable_file_limit(self):
         output = Path(self.directory.name) / "output"
@@ -712,10 +711,11 @@ class ReviewTests(unittest.TestCase):
             self.assertNotIn(".env", text)
         comment = (output / "comment.md").read_text()
         self.assertIn(
-            "**Not reviewed: 2 changed file(s) were skipped, largest first.**"
+            "**Not reviewed: 3 changed file(s) were skipped, largest first.**"
             " The results below cover only the other files.\n\n"
             "<pre>\nother.py (over-budget, 2 changed lines)\n"
-            "small.py (over-budget, 2 changed lines)\n</pre>",
+            "small.py (over-budget, 2 changed lines)\n"
+            "&lt;redacted path&gt; (sensitive-path, 2 changed lines)\n</pre>",
             comment,
         )
         self.assertLess(
@@ -1146,12 +1146,12 @@ class ReviewTests(unittest.TestCase):
             {"path": "lib/next.py", "reason": "sensitive-text", "changes": 40},
         ]
         note = (
-            "**Not reviewed: 4 changed file(s) were skipped, largest first.** "
+            "**Not reviewed: 5 changed file(s) were skipped, largest first.** "
             "The results below cover only the other files.\n\n<pre>\n"
             "lib/big.py (missing-patch, 4000 changed lines)\n"
             "lib/mid.py (oversized, 2500 changed lines)\n"
             "lib/next.py (sensitive-text, 40 changed lines)\n"
-            "and 1 more\n</pre>\n\n"
+            "and 2 more\n</pre>\n\n"
         )
         self.assertEqual(review.unreviewed_note(skipped), note)
         comment = review.safe_comment("5", "a" * 40, [], skipped)
@@ -1159,6 +1159,24 @@ class ReviewTests(unittest.TestCase):
         self.assertTrue(
             comment.endswith("No findings passed triage in the reviewed files.\n")
         )
+
+    def test_every_skip_outside_the_no_content_set_makes_the_review_partial(self):
+        for reason in (
+            "sensitive-path",
+            "sensitive-text",
+            "missing-patch",
+            "oversized",
+            "over-budget",
+        ):
+            with self.subTest(reason=reason):
+                rows = [{"path": "a.py", "reason": reason, "changes": 0}]
+                note = review.unreviewed_note(rows)
+                self.assertIn("**Not reviewed: 1 changed file(s)", note)
+                self.assertIn(f"a.py ({reason}, 0 changed lines)", note)
+        for reason in review.NO_CONTENT_REASONS:
+            with self.subTest(reason=reason):
+                rows = [{"path": "a.py", "reason": reason, "changes": 9000}]
+                self.assertEqual(review.unreviewed_note(rows), "")
 
     def test_split_patch_handles_deletion_only_hunks(self):
         rows = "\n".join(f"-removed line {i}" for i in range(1, 201))

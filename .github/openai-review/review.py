@@ -27,8 +27,6 @@ MAX_REVIEW_CHUNKS = 4
 MAX_SKIPPED_PATH_BYTES = 512
 # The widest part label ("99/99") reserved when sizing the pieces of a split file.
 MAX_PARTS = 99
-# Skip reasons that mean a reviewable file was too large to review.
-BUDGET_REASONS = ("oversized", "over-budget")
 # Removing or moving one of these changes behaviour with no new content, so it is reviewed rather
 # than excused. A caller replaces the list with the protected_paths input.
 PROTECTED_PATHS = (
@@ -47,12 +45,9 @@ PROTECTED_PATHS = (
     "**/tasks/**",
     "**/CODEOWNERS",
 )
-# Skips that leave nothing unread. A protected path never takes one of them.
+# Skips that leave nothing unread. A protected path never takes one of them. Every other skip
+# reason leaves changed content unreviewed, so it makes the review partial.
 NO_CONTENT_REASONS = ("deleted", "renamed", "empty", "generated-or-lockfile")
-# Other skips that leave changed code unreviewed. The headline names them when the
-# change has at least NOTABLE_CHANGES added and removed lines.
-UNREVIEWED_REASONS = ("missing-patch", "sensitive-text")
-NOTABLE_CHANGES = 20
 SEVERITIES = ("critical", "high", "medium", "low")
 MAX_NAMED_UNREVIEWED = 3
 MAX_NAMED_DISCARDED = 10
@@ -758,15 +753,7 @@ def skipped_section(skipped):
 def unreviewed_note(skipped):
     """Lead with the largest unreviewed changes, so "no findings" is not misread."""
     missed = sorted(
-        (
-            item
-            for item in skipped
-            if item["reason"] in BUDGET_REASONS
-            or (
-                item["reason"] in UNREVIEWED_REASONS
-                and item["changes"] >= NOTABLE_CHANGES
-            )
-        ),
+        (item for item in skipped if item["reason"] not in NO_CONTENT_REASONS),
         key=lambda item: -item["changes"],
     )
     if not missed:
