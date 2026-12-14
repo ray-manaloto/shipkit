@@ -35,6 +35,10 @@ def claude_ok():
     }
 
 
+def item_row(path, line):
+    return {"path": path, "previous_path": "", "patch": f"@@ -1 +1 @@\n{line}"}
+
+
 def item(**overrides):
     out = {
         "filename": "src/file.cpp",
@@ -868,6 +872,49 @@ class ReviewTests(unittest.TestCase):
             next(r for r in unproven if r["path"] == "new/moved.py")["reason"],
             "missing-patch",
         )
+
+    def test_protected_removals_and_renames_are_reviewed(self):
+        files = [
+            item(filename=".github/workflows/ci.yml", status="removed",
+                 additions=0, deletions=1, patch="@@ -1 +0,0 @@\n-run: tests"),
+            item(filename="docs/old.md", status="removed",
+                 additions=0, deletions=1, patch="@@ -1 +0,0 @@\n-words"),
+            item(filename="attic/ci.yml", previous_filename=".github/workflows/x.yml",
+                 status="renamed", sha="1" * 40, additions=0, deletions=0, patch=None),
+            item(filename="pkg/tests/logo.png", status="removed",
+                 additions=0, deletions=0, patch=None),
+        ]
+        chunks, skipped = review.patch_chunks(
+            files, blobs={".github/workflows/x.yml": "1" * 40}
+        )
+        sent = [row for chunk in chunks for row in json.loads(chunk)]
+        self.assertEqual(
+            [row["path"] for row in sent], [".github/workflows/ci.yml", "attic/ci.yml"]
+        )
+        self.assertIn("content unchanged", sent[1]["patch"])
+        self.assertEqual(
+            {row["path"]: row["reason"] for row in skipped},
+            {"docs/old.md": "deleted", "pkg/tests/logo.png": "missing-patch"},
+        )
+        self.assertEqual(
+            review.unanchored_paths(sent), {".github/workflows/ci.yml", "attic/ci.yml"}
+        )
+        self.assertEqual(review.unanchored_paths([item_row("src/a.py", "+x")]), set())
+        self.assertEqual(
+            review.unanchored_paths([item_row("src/a.py", "-x")]), {"src/a.py"}
+        )
+
+    def test_protected_path_globs(self):
+        for path in (".github/a/b.yml", "hk.pkl", "x/tests/a.py", "a/test_x.py",
+                     "a_test.go", ".config/mise/config.toml", "tasks/py/x.py",
+                     "docs/CODEOWNERS", "lefthook.yml", ".pre-commit-config.yaml"):
+            self.assertTrue(review.is_protected(path), path)
+        for path in ("src/a.py", "contests/a.py", "github/x.yml", "mytasks/x"):
+            self.assertFalse(review.is_protected(path), path)
+
+    def test_oversized_file_list_is_a_partial_review(self):
+        send = Mock(side_effect=[pr(), review.ResponseTooLarge("too large"), pr()])
+        self.assert_unread(send)
 
     def test_merged_findings_are_capped_sorted_and_renumbered(self):
         output = Path(self.directory.name) / "output"

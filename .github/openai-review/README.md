@@ -76,6 +76,11 @@ skipped with reason `deleted` and takes no budget. A rename whose blob is unchan
 `renamed` and an added empty file as `empty`. Anything else without a patch (a binary file, say)
 stays `missing-patch`.
 
+Protected paths are never excused as `deleted` or `renamed`: `.github/**`, hook config, tests, mise
+config and task folders, and `CODEOWNERS`. A removal there is reviewed as its deletion patch and an
+unchanged rename as a note. The `protected_paths` input (globs separated by spaces or newlines)
+replaces the list.
+
 When files changed but no request could read any of them (too many files, all oversized, binary or
 sensitive), the reviewer posts a partial review with no findings instead of declining, so a merge
 gate does not take it for an unavailable service.

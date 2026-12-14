@@ -44,7 +44,7 @@ def partition(findings, patches, key, send, min_severity=None):
                     "name": f"{identifier}_defect",
                     "instructions": (
                         f"Does the patch directly substantiate finding {identifier} as a real "
-                        "regression on the cited changed line?"
+                        "regression on the cited line, or in what the patch removes or moves?"
                     ),
                 },
                 {
