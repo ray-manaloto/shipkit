@@ -2039,6 +2039,36 @@ jobs:
       expect(out.str().find("mise run pr:land") == std::string::npos);
     }
     {
+      // A refused check event shortens the waits without shortening the total: CI that needs more
+      // than max_waits re-reads still ends GREEN.
+      MockRunner runner;
+      make_runner(runner);
+      st = State{};
+      st.stale_views = 0;
+      int reads = 0;
+      auto const gh_and_git = runner.handler;
+      runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+        auto const joined = shipkit::util::join(spec.argv, " ");
+        if (joined.find("event listen") != std::string::npos) {
+          if (spec.argv[6] == std::string(shipkit::kPrEventTypes)) {
+            return {1, "", "HTTP 422: Unsupported event types: check_suite", false};
+          }
+          return {8, "", "", false};
+        }
+        if (joined.find("/check-runs") != std::string::npos && ++reads <= 20) {
+          return {0, R"({"check_runs":[{"name":"ci","status":"in_progress","conclusion":null}]})",
+                  "", false};
+        }
+        return gh_and_git(spec);
+      };
+      std::ostringstream out;
+      std::ostringstream err_out;
+      auto res = ship(runner, out, err_out);
+      expect(res.has_value() && res->verdict == "GREEN")
+        << (res.has_value() ? res->verdict : res.error().message);
+      expect(reads > 13);
+    }
+    {
       // A repository with its own pr:land task is told to run it.
       MockRunner runner;
       make_runner(runner);

@@ -17,7 +17,7 @@
 namespace shipkit {
 namespace {
 
-// A branch name as one shell word; quoted only when it has something a shell would read.
+// A branch name as one shell word. Single quotes, so an interactive shell expands nothing.
 auto shell_word(std::string_view word) -> std::string {
   auto const plain = [](unsigned char c) {
     return std::isalnum(c) != 0 || c == '-' || c == '_' || c == '.' || c == '/';
@@ -25,14 +25,15 @@ auto shell_word(std::string_view word) -> std::string {
   if (!word.empty() && std::ranges::all_of(word, plain)) {
     return std::string(word);
   }
-  std::string quoted = "\"";
+  std::string quoted = "'";
   for (char const c : word) {
-    if (c == '"' || c == '\\' || c == '$' || c == '`') {
-      quoted += '\\';
+    if (c == '\'') {
+      quoted += "'\\''";
+    } else {
+      quoted += c;
     }
-    quoted += c;
   }
-  return quoted + '"';
+  return quoted + "'";
 }
 
 auto short_sha(std::string_view sha) -> std::string {
@@ -332,6 +333,12 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
   std::vector<std::string> failed;
   std::vector<std::string> not_started;
 
+  // The configured total is max_waits waits of wait_timeout. When the check event is refused the
+  // waits get short, so that total is then held as a deadline instead of a count.
+  auto const full_wait = parse_duration_seconds(wait_timeout).value_or(std::chrono::seconds{600});
+  auto const total_wait = std::chrono::seconds{static_cast<long long>(std::min(
+    static_cast<double>(max_waits) * static_cast<double>(full_wait.count()), 31'536'000.0))};
+  auto const wait_until = std::chrono::steady_clock::now() + total_wait;
   int wait_budget = max_waits;
   bool short_waits = false;
   for (int i = 0; i <= wait_budget; ++i) {
@@ -404,23 +411,24 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
       verdict = "GREEN";
       break;
     }
-    if (i >= wait_budget) {
+    if (i >= wait_budget || (short_waits && std::chrono::steady_clock::now() >= wait_until)) {
       break;
     }
 
     auto const waited_from = std::chrono::steady_clock::now();
-    int rc = gh.listen_pr_events(pr_view->url, wait_timeout, &err_out);
-    // A wait that cannot see CI finish lasts 60s at most. Allow enough of them to keep the
-    // configured total time. Other listener errors keep the full-length waits and the budget.
+    std::string next_wait = wait_timeout;
+    if (short_waits) {
+      auto const left = std::chrono::ceil<std::chrono::seconds>(wait_until - waited_from);
+      next_wait =
+        std::to_string(std::clamp(left, std::chrono::seconds{1}, full_wait).count()) + "s";
+    }
+    int rc = gh.listen_pr_events(pr_view->url, next_wait, &err_out);
     if (!short_waits && gh.check_events_refused()) {
       short_waits = true;
-      auto const full = parse_duration_seconds(wait_timeout);
-      auto const step = kRefusedCheckWait.count();
-      if (full.has_value() && full->count() > step) {
-        auto const scaled = static_cast<long long>(max_waits) * ((full->count() + step - 1) / step);
-        wait_budget =
-          static_cast<int>(std::min<long long>(scaled, std::numeric_limits<int>::max() - 1));
-      }
+      // The deadline ends the wait; this only stops a listener that returns at once forever.
+      auto const slices = full_wait.count() / kRefusedCheckWait.count() + 1;
+      wait_budget = static_cast<int>(
+        std::min<long long>(4LL * max_waits * slices, std::numeric_limits<int>::max() - 1));
     }
     if (rc != 0 && rc != 8) {
       err_out << "pr:ship: gh event listen exited " << rc
@@ -515,8 +523,9 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
             << ", not a failure): " << util::join(not_started, "; ")
             << "; check that the workflow triggers on this PR and is enabled\n";
   }
-  return err(ExitCode::timeout, "pr:ship: TIMEOUT after " + std::to_string(wait_budget)
-                                  + " waits; re-run pr:ship to resume");
+  std::string const spent =
+    short_waits ? std::to_string(total_wait.count()) + "s" : std::to_string(max_waits) + " waits";
+  return err(ExitCode::timeout, "pr:ship: TIMEOUT after " + spent + "; re-run pr:ship to resume");
 }
 
 } // namespace shipkit
