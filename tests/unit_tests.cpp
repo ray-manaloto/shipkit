@@ -1515,6 +1515,7 @@ jobs:
   "a failed push says who stopped it and keeps everything git printed"_test = [] {
     ScopedEnv git_no_sys("GIT_CONFIG_NOSYSTEM", "1");
     ScopedEnv git_no_glob("GIT_CONFIG_GLOBAL", "/dev/null");
+    ScopedEnv no_trace("GIT_TRACE2_EVENT", std::nullopt);
     TempDir tmp("shipkit-push");
     shipkit::SystemProcessRunner runner;
     auto const origin = tmp.path / "origin.git";

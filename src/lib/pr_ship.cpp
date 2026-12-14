@@ -425,9 +425,13 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
     int rc = gh.listen_pr_events(pr_view->url, next_wait, &err_out);
     if (!short_waits && gh.check_events_refused()) {
       short_waits = true;
-      // The deadline ends the wait. This only stops a listener that returns at once forever:
-      // every real turn reads GitHub, so there is never more than one a second.
-      wait_budget = static_cast<int>(total_wait.count()) + max_waits;
+      // The deadline ends the wait; this count only has to be larger than the turns it allows.
+      wait_budget = static_cast<int>(
+        std::min<long long>(total_wait.count() + max_waits, std::numeric_limits<int>::max() - 1));
+    }
+    // A listener that returns at once must not turn the deadline into a burst of API reads.
+    if (short_waits && (rc == 0 || rc == 8) && util::getenv_opt("SHIPKIT_NO_SLEEP") != "1") {
+      std::this_thread::sleep_until(std::min(waited_from + std::chrono::seconds{1}, wait_until));
     }
     if (rc != 0 && rc != 8) {
       err_out << "pr:ship: gh event listen exited " << rc
