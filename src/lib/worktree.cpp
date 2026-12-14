@@ -734,6 +734,11 @@ auto run_worktree_new(ProcessRunner &runner, WorktreeNewOptions const &opts, std
   }
   std::filesystem::path const wt_dir = worktree_dir_for(main_root, opts.slug, wroot->root);
   std::string const branch = "wt/" + opts.slug;
+  if (!wroot->root.has_value()) {
+    err_out << "note: no worktree root is set (--root, " << kWorktreeRootEnv
+            << " or .shipkit.toml [worktree] root); using the sibling path " << wt_dir.string()
+            << '\n';
+  }
 
   // Never nest a worktree inside the main checkout or any other registered worktree.
   if (auto trees = git.list_worktrees(); trees.has_value()) {

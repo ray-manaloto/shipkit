@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -312,7 +313,9 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
   std::vector<std::string> failed;
   std::vector<std::string> not_started;
 
-  for (int i = 0; i <= max_waits; ++i) {
+  int wait_budget = max_waits;
+  bool short_waits = false;
+  for (int i = 0; i <= wait_budget; ++i) {
     auto runs_res = gh.fetch_check_runs(repo_res->name_with_owner, head);
     if (!runs_res.has_value()) {
       return std::unexpected(runs_res.error());
@@ -382,11 +385,23 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
       verdict = "GREEN";
       break;
     }
-    if (i >= max_waits) {
+    if (i >= wait_budget) {
       break;
     }
 
-    int rc = gh.listen_pr_events(pr_view->url, wait_timeout);
+    int rc = gh.listen_pr_events(pr_view->url, wait_timeout, &err_out);
+    // A wait that cannot see CI finish lasts 60s at most. Allow enough of them to keep the
+    // configured total time.
+    if (!short_waits && (gh.check_events_refused() || (rc != 0 && rc != 8))) {
+      short_waits = true;
+      auto const full = parse_duration_seconds(wait_timeout);
+      auto const step = kRefusedCheckWait.count();
+      if (full.has_value() && full->count() > step) {
+        auto const scaled = static_cast<long long>(max_waits) * ((full->count() + step - 1) / step);
+        wait_budget =
+          static_cast<int>(std::min<long long>(scaled, std::numeric_limits<int>::max() - 1));
+      }
+    }
     if (rc != 0 && rc != 8) {
       err_out << "pr:ship: gh event listen exited " << rc
               << " (event streams unavailable?); falling back to a 60s re-read\n";
@@ -456,8 +471,13 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
         << head.substr(0, std::min<std::size_t>(7, head.size()))
         << ". Re-run hk on this exact head, then merge with:\n";
     out << "  " << ready_cmd << '\n';
-    out
-      << "pr:ship: after the merge: record the post-task-learn review, then run 'mise run pr:land' here (no owner prompt)\n";
+    // Only a repository with its own pr:land task can be told to run it.
+    out << "pr:ship: after the merge: record the post-task-learn review, then run '";
+    if (discover_mise_hook(runner, repo_root, {"pr:land"}).has_value()) {
+      out << "mise run pr:land' here (no owner prompt)\n";
+    } else {
+      out << "shipkit pr land --pr " << pr_number << "' here\n";
+    }
     return report;
   }
   if (verdict == "RED") {
@@ -469,7 +489,7 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
             << ", not a failure): " << util::join(not_started, "; ")
             << "; check that the workflow triggers on this PR and is enabled\n";
   }
-  return err(ExitCode::timeout, "pr:ship: TIMEOUT after " + std::to_string(max_waits)
+  return err(ExitCode::timeout, "pr:ship: TIMEOUT after " + std::to_string(wait_budget)
                                   + " waits; re-run pr:ship to resume");
 }
 
