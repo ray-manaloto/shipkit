@@ -1552,6 +1552,37 @@ jobs:
     expect(git.push_head("origin", "wt/x").has_value());
   };
 
+  "the head wait switches to the accepted events when the check event is refused"_test = [] {
+    ScopedEnv no_sleep("SHIPKIT_NO_SLEEP", "1");
+    std::string const head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    MockRunner runner;
+    std::vector<std::string> types;
+    int views = 0;
+    runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+      if (spec.argv[1] == "event") {
+        types.push_back(spec.argv[6]);
+        if (spec.argv[6] == std::string(shipkit::kPrEventTypes)) {
+          return {1, "", "HTTP 422: Unsupported event types: check_suite", false};
+        }
+        return {0, "", "", false};
+      }
+      ++views;
+      return {
+        0,
+        R"({"state":"OPEN","url":"u","headRefName":"wt/x","baseRefName":"main","headRefOid":")"
+          + head + R"(","mergeCommit":null,"commits":[],"autoMergeRequest":null})",
+        "", false};
+    };
+    shipkit::GitHubClient gh(runner, std::filesystem::temp_directory_path());
+    std::ostringstream log;
+    auto res = gh.wait_for_pr_head("ray-manaloto/demo", 7, "u", head, std::string(40, 'a'),
+                                   std::chrono::seconds{60}, log);
+    expect(res.has_value()) << log.str();
+    expect(types.size() == std::size_t{2}
+           && types[1] == std::string(shipkit::kPrNoCheckEventTypes));
+    expect(gh.check_events_refused() && views == 1);
+  };
+
   "a refused check event still waits on the accepted events, 60s at most"_test = [] {
     MockRunner runner;
     std::vector<std::vector<std::string>> listens;
@@ -1752,7 +1783,7 @@ jobs:
         expect(sc.listen_args[3] == "--resource"
                && sc.listen_args[4] == "https://github.com/ray-manaloto/demo/pull/7");
         expect(sc.listen_args[5] == "--event"
-               && sc.listen_args[6] == std::string(shipkit::kPrNoCheckEventTypes));
+               && sc.listen_args[6] == std::string(shipkit::kPrEventTypes));
         expect(sc.listen_args[7] == "--timeout");
       }
     }

@@ -22,7 +22,7 @@ inline constexpr std::string_view kPrEventTypes =
   "com.github.pull_request.state.changed.v1";
 
 // Every PR event the service accepts where it refuses the check event (HTTP 422). The CI wait
-// and the post-push head wait share it, so gh reuses one subscription per PR.
+// and the post-push head wait always ask for the same list, so gh reuses one subscription per PR.
 inline constexpr std::string_view kPrNoCheckEventTypes =
   "com.github.pull_request.review.submitted.v1,"
   "com.github.pull_request.head.changed.v1,"
@@ -132,6 +132,8 @@ public:
   // without it for at most kRefusedCheckWait, so the caller re-reads the checks each time.
   [[nodiscard]] auto listen_pr_events(std::string_view pr_url, std::string_view timeout,
                                       std::ostream *log = nullptr) const -> int;
+  // Records a refused check event from gh's result, saying so (with gh's stderr) once.
+  auto note_check_refusal(ProcessResult const &res, std::ostream *log) const -> bool;
   [[nodiscard]] auto check_events_refused() const noexcept -> bool { return check_events_refused_; }
 
   [[nodiscard]] auto fetch_bot_comments(std::string_view repo, int pr_number) const

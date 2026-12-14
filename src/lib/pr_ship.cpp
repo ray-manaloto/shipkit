@@ -1,6 +1,7 @@
 #include "shipkit/pr_ship.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <fstream>
 #include <limits>
@@ -15,6 +16,24 @@
 
 namespace shipkit {
 namespace {
+
+// A branch name as one shell word; quoted only when it has something a shell would read.
+auto shell_word(std::string_view word) -> std::string {
+  auto const plain = [](unsigned char c) {
+    return std::isalnum(c) != 0 || c == '-' || c == '_' || c == '.' || c == '/';
+  };
+  if (!word.empty() && std::ranges::all_of(word, plain)) {
+    return std::string(word);
+  }
+  std::string quoted = "\"";
+  for (char const c : word) {
+    if (c == '"' || c == '\\' || c == '$' || c == '`') {
+      quoted += '\\';
+    }
+    quoted += c;
+  }
+  return quoted + '"';
+}
 
 auto short_sha(std::string_view sha) -> std::string {
   return std::string(sha.substr(0, std::min<std::size_t>(7, sha.size())));
@@ -389,10 +408,11 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
       break;
     }
 
+    auto const waited_from = std::chrono::steady_clock::now();
     int rc = gh.listen_pr_events(pr_view->url, wait_timeout, &err_out);
     // A wait that cannot see CI finish lasts 60s at most. Allow enough of them to keep the
-    // configured total time.
-    if (!short_waits && (gh.check_events_refused() || (rc != 0 && rc != 8))) {
+    // configured total time. Other listener errors keep the full-length waits and the budget.
+    if (!short_waits && gh.check_events_refused()) {
       short_waits = true;
       auto const full = parse_duration_seconds(wait_timeout);
       auto const step = kRefusedCheckWait.count();
@@ -406,8 +426,9 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
       err_out << "pr:ship: gh event listen exited " << rc
               << " (event streams unavailable?); falling back to a 60s re-read\n";
       auto no_sleep = util::getenv_opt("SHIPKIT_NO_SLEEP");
-      if (!(no_sleep.has_value() && *no_sleep == "1")) {
-        std::this_thread::sleep_for(std::chrono::seconds{60});
+      auto const left = std::chrono::seconds{60} - (std::chrono::steady_clock::now() - waited_from);
+      if (!(no_sleep.has_value() && *no_sleep == "1") && left > left.zero()) {
+        std::this_thread::sleep_for(left);
       }
     }
 
@@ -476,7 +497,12 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
     if (discover_mise_hook(runner, repo_root, {"pr:land"}).has_value()) {
       out << "mise run pr:land' here (no owner prompt)\n";
     } else {
-      out << "shipkit pr land --pr " << pr_number << "' here\n";
+      out << "shipkit pr land --pr " << pr_number;
+      // Land resolves the base on its own, so an explicit one has to travel with the command.
+      if (opts.base_branch.has_value()) {
+        out << " --base " << shell_word(base_branch);
+      }
+      out << "' here\n";
     }
     return report;
   }

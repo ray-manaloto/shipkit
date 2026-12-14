@@ -634,7 +634,7 @@ auto GitHubClient::wait_for_pr_head(std::string_view repo, int pr_number, std::s
                  "--resource",
                  std::string(pr_url),
                  "--event",
-                 std::string(kPrNoCheckEventTypes),
+                 std::string(check_events_refused_ ? kPrNoCheckEventTypes : kPrEventTypes),
                  "--timeout",
                  std::to_string(slice.count()) + "s"};
     spec.cwd = cwd_;
@@ -654,6 +654,9 @@ auto GitHubClient::wait_for_pr_head(std::string_view repo, int pr_number, std::s
     auto const res = runner_.run(spec);
     if (decided.has_value()) {
       break;
+    }
+    if (note_check_refusal(res, &log)) {
+      continue; // listen again on the accepted events
     }
     if (res.timed_out || (res.exit_code != 0 && res.exit_code != 8)) {
       log << "pr:ship: gh event listen exited " << res.exit_code
@@ -1074,6 +1077,20 @@ auto GitHubClient::docs_only_verdict(std::string_view repo, std::string_view hea
   return found ? DocsOnlyVerdict::passed : DocsOnlyVerdict::failed;
 }
 
+auto GitHubClient::note_check_refusal(ProcessResult const &res, std::ostream *log) const -> bool {
+  if (check_events_refused_ || !res.stderr_str.contains("Unsupported event types")) {
+    return false;
+  }
+  check_events_refused_ = true;
+  if (log != nullptr) {
+    *log << "pr:ship: GitHub refused the check event, so CI finishing cannot wake the wait; "
+            "re-reading at least every "
+         << kRefusedCheckWait.count() << "s. gh said:\n"
+         << util::redact_secrets(util::trim(res.stderr_str)) << '\n';
+  }
+  return true;
+}
+
 auto GitHubClient::listen_pr_events(std::string_view pr_url, std::string_view timeout,
                                     std::ostream *log) const -> int {
   auto const asked = parse_duration_seconds(timeout);
@@ -1084,7 +1101,8 @@ auto GitHubClient::listen_pr_events(std::string_view pr_url, std::string_view ti
       std::string(types), "--timeout", limit};
     spec.cwd = cwd_;
     if (auto dur = parse_duration_seconds(limit); dur.has_value()) {
-      spec.timeout = *dur + std::chrono::seconds{30};
+      // A stalled listener must not stretch the short re-read interval by much.
+      spec.timeout = *dur + std::chrono::seconds{check_events_refused_ ? 10 : 30};
     }
     return runner_.run(spec);
   };
@@ -1096,16 +1114,9 @@ auto GitHubClient::listen_pr_events(std::string_view pr_url, std::string_view ti
 
   if (!check_events_refused_) {
     auto const res = listen(kPrEventTypes, std::string(timeout));
-    if (!res.stderr_str.contains("Unsupported event types")) {
+    if (!note_check_refusal(res, log)) {
       report(res);
       return res.exit_code;
-    }
-    check_events_refused_ = true;
-    if (log != nullptr) {
-      *log << "pr:ship: GitHub refused the check event, so CI finishing cannot wake the wait; "
-              "re-reading at least every "
-           << kRefusedCheckWait.count() << "s. gh said:\n"
-           << util::redact_secrets(util::trim(res.stderr_str)) << '\n';
     }
   }
   auto const limit = asked.has_value() ? std::min(*asked, kRefusedCheckWait) : kRefusedCheckWait;
