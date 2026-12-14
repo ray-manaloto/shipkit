@@ -399,7 +399,10 @@ def base_blobs(send, repo_url, base, token, files):
         for row in files
     ):
         return {}
-    tree = send(f"{repo_url}/git/trees/{base}?recursive=1", token)
+    try:
+        tree = send(f"{repo_url}/git/trees/{base}?recursive=1", token)
+    except ReviewError:
+        return {}
     if not isinstance(tree, dict) or tree.get("truncated") is not False:
         return {}
     return {

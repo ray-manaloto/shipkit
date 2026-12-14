@@ -859,6 +859,10 @@ class ReviewTests(unittest.TestCase):
             },
         )
         self.assertEqual(len(requests), 1)
+        broken = Mock(side_effect=review.ReviewError("GitHub request failed."))
+        self.assertEqual(
+            review.base_blobs(broken, "https://example.invalid/r", "b", "t", files), {}
+        )
         _, unproven = review.patch_chunks(files)
         self.assertEqual(
             next(r for r in unproven if r["path"] == "new/moved.py")["reason"],
