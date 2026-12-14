@@ -1142,7 +1142,9 @@ def run(env, send=None):
 
 
 def write_decline(env, number, base, head, reason, usage):
-    note = f"not reviewed: {reason}"
+    # One line: the note goes to GITHUB_OUTPUT, where a newline would start another key.
+    # Merge gates match the "not reviewed: " prefix.
+    note = f"not reviewed: {' '.join(reason.split())} (head `{head}`)"
     write_summary(env, note, usage)
     if env.get("REVIEW_PROVIDER", "openai") != "openai":
         return

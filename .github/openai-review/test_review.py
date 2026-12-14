@@ -152,7 +152,7 @@ class ReviewTests(unittest.TestCase):
             mock_patch.object(review, "request_json", send),
         ):
             self.assertIsNone(review.main())
-        note = f"not reviewed: {reason}"
+        note = f"not reviewed: {reason} (head `{head}`)"
         self.assertIn(note, self.summary.read_text())
         self.assertIn("OpenAI usage", self.summary.read_text())
         self.assertEqual(
@@ -476,6 +476,25 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("src/file.cpp:99", comment)
         self.assertNotIn("nested/.env", comment)
         self.assertEqual(len(triaged), 1)
+
+    def test_decline_note_is_one_line_naming_the_head(self):
+        head = "a" * 40
+        note = f"not reviewed: first decline_head=x (head `{head}`)"
+        output = Path(self.directory.name) / "output"
+        job_output = Path(self.directory.name) / "job-output"
+        env = dict(
+            self.env,
+            GITHUB_OUTPUT=str(job_output),
+            REVIEW_OUTPUT_DIR=str(output),
+        )
+        review.write_decline(env, "5", "b" * 40, head, "first\ndecline_head=x", {})
+        self.assertEqual(
+            job_output.read_text().splitlines(),
+            [f"decline_head={head}", f"decline_note={note}"],
+        )
+        with mock_patch.dict(review.REPO_CONFIG, decline_channel="artifact"):
+            review.write_decline(env, "5", "b" * 40, head, "first\ndecline_head=x", {})
+        self.assertEqual((output / "comment.md").read_text(), note + "\n")
 
     def test_findings_reject_duplicate_ids_and_non_integer_locations(self):
         schema = json.loads(review.FINDINGS_SCHEMA.read_text())
