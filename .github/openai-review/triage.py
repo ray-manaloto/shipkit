@@ -26,14 +26,14 @@ class TriageError(Exception):
 
 
 def select(findings, patches, key, send, min_severity=None):
-    posted, _ = partition(findings, patches, key, send, min_severity)
-    return posted
+    posted, _, refused = partition(findings, patches, key, send, min_severity)
+    return posted + refused
 
 
 def partition(findings, patches, key, send, min_severity=None):
     floor = MIN_SEVERITY if min_severity is None else min_severity
     if not findings:
-        return [], []
+        return [], [], []
     questions = []
     for finding in findings:
         identifier = finding["id"]
@@ -108,8 +108,13 @@ def partition(findings, patches, key, send, min_severity=None):
         values[name] = value
     posted = []
     shadow = []
+    refused = []
     for finding in findings:
         identifier = finding["id"]
+        # A refusal is no verdict: the finding is untriaged, never rejected.
+        if -1 in (values[f"{identifier}_defect"], values[f"{identifier}_severity"]):
+            refused.append(finding)
+            continue
         if values[f"{identifier}_defect"] < MIN_PROBABILITY:
             continue
         severity = values[f"{identifier}_severity"]
@@ -117,4 +122,4 @@ def partition(findings, patches, key, send, min_severity=None):
             posted.append(finding)
         elif severity >= SHADOW_MIN_SEVERITY:
             shadow.append(finding)
-    return posted, shadow
+    return posted, shadow, refused

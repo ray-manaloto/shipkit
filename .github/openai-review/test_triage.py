@@ -21,7 +21,7 @@ class TriageTests(unittest.TestCase):
         send = Mock(return_value={"answers": self.answers})
         self.assertEqual(
             triage.partition(self.candidates, ["evidence"], "test", send),
-            ([{"id": "F3"}], [{"id": "F1"}]),
+            ([{"id": "F3"}], [{"id": "F1"}], []),
         )
         send.assert_called_once()
         self.assertEqual(send.call_args.args, (triage.ENDPOINT, "test"))
@@ -33,7 +33,7 @@ class TriageTests(unittest.TestCase):
             {"patches": ["evidence"], "findings": self.candidates},
         )
 
-    def test_refused_question_rejects_only_that_finding(self):
+    def test_refused_question_leaves_that_finding_untriaged(self):
         for index in (0, 1):
             with self.subTest(question=self.answers[index]["name"]):
                 answers = self.answers.copy()
@@ -41,7 +41,11 @@ class TriageTests(unittest.TestCase):
                 send = Mock(return_value={"answers": answers})
                 self.assertEqual(
                     triage.partition(self.candidates, [], "test", send),
-                    ([{"id": "F3"}], []),
+                    ([{"id": "F3"}], [], [{"id": "F1"}]),
+                )
+                self.assertEqual(
+                    triage.select(self.candidates, [], "test", send),
+                    [{"id": "F3"}, {"id": "F1"}],
                 )
 
     def test_lowering_posting_floor_promotes_shadow(self):
@@ -49,7 +53,7 @@ class TriageTests(unittest.TestCase):
         with patch.object(triage, "MIN_SEVERITY", triage.SHADOW_MIN_SEVERITY):
             self.assertEqual(
                 triage.partition(self.candidates, [], "test", send),
-                ([{"id": "F1"}, {"id": "F3"}], []),
+                ([{"id": "F1"}, {"id": "F3"}], [], []),
             )
             self.assertEqual(
                 triage.select(self.candidates, [], "test", send),
@@ -60,11 +64,11 @@ class TriageTests(unittest.TestCase):
         send = Mock(return_value={"answers": self.answers})
         self.assertEqual(
             triage.partition(self.candidates, [], "test", send, 0.0),
-            ([{"id": "F1"}, {"id": "F3"}], []),
+            ([{"id": "F1"}, {"id": "F3"}], [], []),
         )
         self.assertEqual(
             triage.partition(self.candidates, [], "test", send, 3),
-            ([], [{"id": "F1"}, {"id": "F3"}]),
+            ([], [{"id": "F1"}, {"id": "F3"}], []),
         )
         self.assertEqual(
             triage.select(self.candidates, [], "test", send, 0.0),

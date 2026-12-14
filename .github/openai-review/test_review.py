@@ -401,7 +401,7 @@ class ReviewTests(unittest.TestCase):
         # 1.2M fresh * $2 + 0.8M cached * $0.10 + 0.2M out * $10 + 2M luna * $0.10
         self.assertEqual(review.usage_cost(usage), 4.68)
 
-    def test_triage_failure_writes_note_with_usage_and_no_findings(self):
+    def test_triage_failure_posts_findings_marked_untriaged(self):
         proposed = dict(openai_ok(finding()), usage={"input_tokens": 42})
         for error in (
             review.triage.TriageError("bad answer"),
@@ -409,9 +409,36 @@ class ReviewTests(unittest.TestCase):
         ):
             with self.subTest(error=error):
                 send = Mock(side_effect=[pr(), [item()], pr(), proposed, error])
-                self.assert_decline("Triage unavailable.", send)
+                output = Path(self.directory.name) / "untriaged"
+                env = dict(self.env, REVIEW_OUTPUT_DIR=str(output))
+                with (
+                    mock_patch.object(review.os, "environ", env),
+                    mock_patch.object(review, "request_json", send),
+                ):
+                    review.main()
+                artifact = json.loads((output / "findings.json").read_text())
+                self.assertEqual(artifact["triage"], "unavailable")
+                self.assertEqual([row["id"] for row in artifact["findings"]], ["F1"])
+                self.assertIn("are untriaged", (output / "comment.md").read_text())
                 self.assertIn('"input_tokens": 42', self.summary.read_text())
                 self.assertNotIn("HTTP 503", self.summary.read_text())
+
+    def test_refused_triage_posts_the_finding_as_untriaged(self):
+        output = Path(self.directory.name) / "output"
+        decisions = {
+            "answers": [
+                {"type": "refusal", "name": "F1_defect"},
+                {"type": "score", "name": "F1_severity", "score": 2.0},
+            ]
+        }
+        send = Mock(
+            side_effect=[pr(), [item()], pr(), openai_ok(finding()), decisions]
+        )
+        review.run(dict(self.env, REVIEW_OUTPUT_DIR=str(output)), send)
+        artifact = json.loads((output / "findings.json").read_text())
+        self.assertEqual(artifact["triage"], "unavailable")
+        self.assertEqual([row["id"] for row in artifact["findings"]], ["F1"])
+        self.assertIn("are untriaged", (output / "comment.md").read_text())
 
     def test_findings_reject_duplicate_ids_and_non_integer_locations(self):
         schema = json.loads(review.FINDINGS_SCHEMA.read_text())
@@ -994,7 +1021,7 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("<pre>First &lt;part&gt;.\n\nSecond part.</pre>", summary)
         self.assertNotIn("Not reviewed", summary)
 
-    def test_triage_failure_on_a_later_request_declines_the_run(self):
+    def test_triage_failure_on_a_later_request_keeps_every_finding(self):
         files = [module("lib/remote.py", 600)]
         revision = dict(pr(), changed_files=len(files))
         github = [revision, files, revision]
@@ -1012,10 +1039,17 @@ class ReviewTests(unittest.TestCase):
                 return decide(kwargs["body"])
             return github.pop(0)
 
-        # The first request's posted finding is dropped with the decline.
-        self.assert_decline("Triage unavailable.", send)
+        output = Path(self.directory.name) / "output"
+        env = dict(self.env, REVIEW_OUTPUT_DIR=str(output))
+        with (
+            mock_patch.object(review.os, "environ", env),
+            mock_patch.object(review, "request_json", send),
+        ):
+            review.main()
+        artifact = json.loads((output / "findings.json").read_text())
         self.assertEqual(len(triaged), 2)
-        self.assertNotIn("Fix the boundary", self.summary.read_text())
+        self.assertEqual(artifact["triage"], "unavailable")
+        self.assertEqual([row["id"] for row in artifact["findings"]], ["F1", "F2"])
 
     def test_headline_names_the_largest_unreviewed_changes_first(self):
         skipped = [

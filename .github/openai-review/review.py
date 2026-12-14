@@ -734,10 +734,15 @@ def shadow_section(shadow):
     return f"\n### Shadow triage ({len(shadow)})\n\n<pre>\n{rows}</pre>\n"
 
 
-def safe_comment(number, head, findings, skipped, omitted=0):
+def safe_comment(number, head, findings, skipped, omitted=0, untriaged=0):
     heading = f"## Advisory OpenAI review for #{number}\n\nHead: `{head}`\n\n"
     partial = unreviewed_note(skipped)
     heading += partial + skipped_section(skipped)
+    if untriaged:
+        heading += (
+            f"**Triage unavailable: {untriaged} finding(s) from the model are untriaged.**"
+            "\n\n"
+        )
     if omitted:
         heading += (
             f"{omitted} lower-severity finding(s) omitted by the finding limit.\n\n"
@@ -986,6 +991,7 @@ def run(env, send=None):
     if provider == "openai":
         schema = json.loads(FINDINGS_SCHEMA.read_text(encoding="utf-8"))
         findings, shadow_candidates = [], []
+        untriaged = 0
         for data in chunks:
             patches = json.loads(data)
             lines = changed_lines(patches)
@@ -1002,16 +1008,19 @@ def run(env, send=None):
                 or finding["line"] in lines.get(finding["file"], set())
             ]
             try:
-                posted, held = triage.partition(
+                posted, held, refused = triage.partition(
                     candidates,
                     patches,
                     key,
                     send,
                     REPO_CONFIG.get("triage_min_severity"),
                 )
+                posted += refused
+                untriaged += len(refused)
             except (triage.TriageError, ReviewError):
-                write_decline(env, number, base, head, "Triage unavailable.", usage)
-                return
+                # Never drop what the model found: post it unfiltered and mark it.
+                posted, held = candidates, []
+                untriaged += len(candidates)
             findings += posted
             shadow_candidates += held
         omitted = 0
@@ -1035,7 +1044,7 @@ def run(env, send=None):
             }
             for finding in shadow_candidates
         ]
-        comment = safe_comment(number, head, findings, skipped, omitted)
+        comment = safe_comment(number, head, findings, skipped, omitted, untriaged)
         if not chunks:
             comment = comment.replace(
                 f"Head: `{head}`\n\n",
@@ -1051,7 +1060,7 @@ def run(env, send=None):
                         "pr": number,
                         "head": head,
                         "base": base,
-                        "triage": "completed",
+                        "triage": "unavailable" if untriaged else "completed",
                         "findings": findings,
                         "shadow": shadow,
                         "skipped": skipped,
