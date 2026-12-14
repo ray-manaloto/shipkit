@@ -440,6 +440,43 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual([row["id"] for row in artifact["findings"]], ["F1"])
         self.assertIn("are untriaged", (output / "comment.md").read_text())
 
+    def test_findings_on_any_shown_line_are_kept_and_others_counted(self):
+        output = Path(self.directory.name) / "output"
+        changed = item(patch="@@ -40,2 +10,2 @@\n keep\n-gone\n+new")
+        proposed = openai_ok(
+            finding(line=41),
+            finding(id="F2", line=10),
+            finding(id="F3", line=99),
+            finding(id="F4", file="not/sent.py"),
+            finding(id="F5", file="nested/.env"),
+        )
+        triaged = []
+
+        def send(url, token, **kwargs):
+            if url == review.OPENAI_ENDPOINT:
+                return proposed
+            if url == review.triage.ENDPOINT:
+                triaged.append(kwargs["body"])
+                return decide(kwargs["body"])
+            return [changed] if "/files" in url else pr()
+
+        review.run(dict(self.env, REVIEW_OUTPUT_DIR=str(output)), send)
+        artifact = json.loads((output / "findings.json").read_text())
+        self.assertEqual([row["line"] for row in artifact["findings"]], [41, 10])
+        self.assertEqual(
+            artifact["discarded"],
+            [
+                {"path": "src/file.cpp", "line": 99},
+                {"path": "not/sent.py", "line": 1},
+                {"path": "<redacted path>", "line": 1},
+            ],
+        )
+        comment = (output / "comment.md").read_text()
+        self.assertIn("3 model finding(s) discarded", comment)
+        self.assertIn("src/file.cpp:99", comment)
+        self.assertNotIn("nested/.env", comment)
+        self.assertEqual(len(triaged), 1)
+
     def test_findings_reject_duplicate_ids_and_non_integer_locations(self):
         schema = json.loads(review.FINDINGS_SCHEMA.read_text())
         for findings in ([finding(), finding()], [finding(line=True)]):

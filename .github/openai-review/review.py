@@ -55,6 +55,7 @@ UNREVIEWED_REASONS = ("missing-patch", "sensitive-text")
 NOTABLE_CHANGES = 20
 SEVERITIES = ("critical", "high", "medium", "low")
 MAX_NAMED_UNREVIEWED = 3
+MAX_NAMED_DISCARDED = 10
 LOCKFILES = {"package-lock.json", "npm-shrinkwrap.json"}
 MAX_HTTP_BYTES = 4_000_000
 MAX_OUTPUT_TOKENS = 6000
@@ -624,6 +625,53 @@ def changed_lines(patches):
     return lines
 
 
+def shown_lines(patches):
+    """Path to every line number the sent patch shows.
+
+    Added and context lines have new-file numbers. A removed line has only its
+    old-file number.
+    """
+    lines = {}
+    for item in patches:
+        shown = lines.setdefault(item["path"], set())
+        old_number = new_number = 0
+        for line in item["patch"].split("\n"):
+            if hunk := HUNK_HEADER.match(line):
+                old_number, new_number = int(hunk[1]), int(hunk[3])
+            elif line.startswith("-"):
+                shown.add(old_number)
+                old_number += 1
+            elif line.startswith(("+", " ")):
+                shown.add(new_number)
+                new_number += 1
+                old_number += line.startswith(" ")
+    return lines
+
+
+def discarded_row(finding):
+    path = finding["file"]
+    if SENSITIVE_PATH.search(path) or SENSITIVE_TEXT.search(path):
+        path = "<redacted path>"
+    elif len(json.dumps(path)) > MAX_SKIPPED_PATH_BYTES:
+        path = "<path omitted: too long>"
+    return {"path": path, "line": finding["line"]}
+
+
+def discarded_section(discarded):
+    if not discarded:
+        return ""
+    rows = "".join(
+        f"{safe_cell(item['path'])}:{item['line']}\n"
+        for item in discarded[:MAX_NAMED_DISCARDED]
+    )
+    if len(discarded) > MAX_NAMED_DISCARDED:
+        rows += f"and {len(discarded) - MAX_NAMED_DISCARDED} more\n"
+    return (
+        f"{len(discarded)} model finding(s) discarded: the cited line is not in the "
+        f"patch sent.\n\n<pre>\n{rows}</pre>\n\n"
+    )
+
+
 def unanchored_paths(patches):
     """Paths where a finding may cite any line.
 
@@ -747,10 +795,12 @@ def shadow_section(shadow):
     return f"\n### Shadow triage ({len(shadow)})\n\n<pre>\n{rows}</pre>\n"
 
 
-def safe_comment(number, head, findings, skipped, omitted=0, untriaged=0):
+def safe_comment(
+    number, head, findings, skipped, omitted=0, untriaged=0, discarded=()
+):
     heading = f"## Advisory OpenAI review for #{number}\n\nHead: `{head}`\n\n"
     partial = unreviewed_note(skipped)
-    heading += partial + skipped_section(skipped)
+    heading += partial + skipped_section(skipped) + discarded_section(discarded)
     if untriaged:
         heading += (
             f"**Triage unavailable: {untriaged} finding(s) from the model are untriaged.**"
@@ -1005,21 +1055,24 @@ def run(env, send=None):
         schema = json.loads(FINDINGS_SCHEMA.read_text(encoding="utf-8"))
         findings, shadow_candidates = [], []
         untriaged = 0
+        discarded = []
         for data in chunks:
             patches = json.loads(data)
-            lines = changed_lines(patches)
+            lines = shown_lines(patches)
             anywhere = unanchored_paths(patches)
-            candidates = [
-                finding
-                for finding in under_new_paths(
-                    parse_findings(
-                        model_review(provider, key, data, send, schema), schema
-                    ),
-                    patches,
-                )
-                if finding["file"] in anywhere
-                or finding["line"] in lines.get(finding["file"], set())
-            ]
+            candidates = []
+            for finding in under_new_paths(
+                parse_findings(
+                    model_review(provider, key, data, send, schema), schema
+                ),
+                patches,
+            ):
+                if finding["file"] in anywhere or finding["line"] in lines.get(
+                    finding["file"], set()
+                ):
+                    candidates.append(finding)
+                else:
+                    discarded.append(discarded_row(finding))
             try:
                 posted, held, refused = triage.partition(
                     candidates,
@@ -1057,7 +1110,9 @@ def run(env, send=None):
             }
             for finding in shadow_candidates
         ]
-        comment = safe_comment(number, head, findings, skipped, omitted, untriaged)
+        comment = safe_comment(
+            number, head, findings, skipped, omitted, untriaged, discarded
+        )
         if not chunks:
             comment = comment.replace(
                 f"Head: `{head}`\n\n",
@@ -1077,6 +1132,7 @@ def run(env, send=None):
                         "findings": findings,
                         "shadow": shadow,
                         "skipped": skipped,
+                        "discarded": discarded,
                         # Findings dropped by the multi-chunk cap (maxItems), most severe kept.
                         "omitted": omitted,
                         "usage": usage,
