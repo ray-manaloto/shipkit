@@ -1043,6 +1043,17 @@ class ReviewTests(unittest.TestCase):
             ([], {"gen/b.py": "generated-or-lockfile"}),
         )
 
+    def test_a_move_into_a_protected_path_the_globs_also_match_is_partial(self):
+        moved = item(
+            filename=".github/gen/a.py",
+            previous_filename="gen/a.py",
+            status="renamed",
+        )
+        self.assertEqual(
+            self.skips(moved, generated_paths=("**/gen/**",)),
+            ([".github/gen/a.py"], {".github/gen/a.py": "missing-patch"}),
+        )
+
     def test_folder_names_and_lock_suffixes_are_not_evidence(self):
         for name in ("src/generated/evil.py", "nested/other.lock", "mise.lock"):
             with self.subTest(name=name):

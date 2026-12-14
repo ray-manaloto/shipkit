@@ -250,11 +250,21 @@ def unread_marker(files):
     return [{"path": f"<{files} files>", "reason": "over-budget", "changes": 0}]
 
 
+def excused_path(path):
+    """True when changes at path are skipped as generated. Protected wins."""
+    return generated_or_lockfile(path) and not is_protected(path)
+
+
 def moved_out_of_generated(name, old):
     """True when content that was never reviewed where it was now sits in a reviewed path."""
-    return (
-        bool(old) and generated_or_lockfile(old) and not generated_or_lockfile(name)
-    )
+    return bool(old) and excused_path(old) and not excused_path(name)
+
+
+def skipped_name(name):
+    """name, or a placeholder when it would bloat the artifact."""
+    if len(json.dumps(name)) > MAX_SKIPPED_PATH_BYTES:
+        return "<path omitted: too long>"
+    return name
 
 
 def skip_reason(name, old, item, limit=MAX_PATCH_BYTES):
@@ -266,7 +276,7 @@ def skip_reason(name, old, item, limit=MAX_PATCH_BYTES):
     # A rename is excused only when both ends are generated: the new content is
     # otherwise hand-written, and so is what an old source path took away.
     paths = [path for path in (name, old) if path]
-    if not any(map(is_protected, paths)) and all(map(generated_or_lockfile, paths)):
+    if not any(map(is_protected, paths)) and all(map(excused_path, paths)):
         return "generated-or-lockfile"
     patch = item.get("patch")
     if not isinstance(patch, str) or not patch.startswith("@@ "):
@@ -536,9 +546,8 @@ def patch_chunks(files, max_chunks=None, blobs=None):
                     # The hunks are reviewed; the rest of the moved file never was.
                     if moved_out_of_generated(name, old):
                         changes = item["additions"] + item["deletions"]
-                        skipped.append(
-                            {"path": name, "reason": "missing-patch", "changes": changes}
-                        )
+                        row = {"path": skipped_name(name), "reason": "missing-patch"}
+                        skipped.append(dict(row, changes=changes))
                     continue
                 # A file that fits one request missed only because the requests
                 # are full, so later files are skipped too. A file that needed
@@ -547,8 +556,8 @@ def patch_chunks(files, max_chunks=None, blobs=None):
             reason = "over-budget"
         if reason == "sensitive-path":
             name = "<redacted path>"
-        elif len(json.dumps(name)) > MAX_SKIPPED_PATH_BYTES:
-            name = "<path omitted: too long>"
+        else:
+            name = skipped_name(name)
         changes = item["additions"] + item["deletions"]
         skipped.append({"path": name, "reason": reason, "changes": changes})
     if not chunks:
