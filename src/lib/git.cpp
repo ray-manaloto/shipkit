@@ -8,7 +8,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <charconv>
+#include <cstdlib>
+#include <fstream>
+#include <glaze/glaze.hpp>
 #include <ranges>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -17,7 +21,157 @@
 #include "shipkit/herdr_tidy.hpp"
 
 namespace shipkit {
+namespace detail {
+
+// The fields of a GIT_TRACE2_EVENT line that identify a hook and its exit code.
+struct GitTraceEvent {
+  std::string event;
+  std::string sid;
+  std::string child_class;
+  std::string hook_name;
+  int child_id = -1;
+  int code = 0;
+};
+
+} // namespace detail
+
 namespace {
+
+// The exit code of a pre-push hook that failed in the traced push, if one did. Only the first
+// process's events count: hooks and a local remote append their own git runs to the same file.
+auto failed_pre_push_hook(std::string const &trace) -> std::optional<int> {
+  constexpr glz::opts kOpts{.error_on_unknown_keys = false};
+  std::string top;
+  std::set<int> hooks;
+  for (auto const &line : util::split_lines(trace)) {
+    detail::GitTraceEvent event;
+    if (glz::read<kOpts>(event, line)) {
+      continue;
+    }
+    if (top.empty()) {
+      top = event.sid;
+    }
+    if (event.sid != top) {
+      continue;
+    }
+    if (event.event == "child_start" && event.child_class == "hook"
+        && event.hook_name == "pre-push") {
+      hooks.insert(event.child_id);
+    } else if (event.event == "child_exit" && event.code != 0 && hooks.contains(event.child_id)) {
+      return event.code;
+    }
+  }
+  return std::nullopt;
+}
+
+// Who stopped a failed push.
+struct PushRefusal {
+  std::string reason;
+  // Only a remote rejection is known to carry no local hook's failure output.
+  bool by_remote = false;
+};
+
+auto push_refusal(std::string const &trace, std::string_view stderr_text) -> PushRefusal {
+  if (auto code = failed_pre_push_hook(trace); code.has_value()) {
+    return {"a local pre-push hook failed (exit " + std::to_string(*code) + "); nothing was sent"};
+  }
+  if (stderr_text.contains("[remote rejected]")) {
+    return {"the remote refused the update", !trace.empty()};
+  }
+  if (stderr_text.contains("[rejected]")) {
+    return {"git refused the update before sending it; see the reason below"};
+  }
+  if (trace.empty()) {
+    return {"no ref was rejected, and there is no trace to show whether a hook failed"};
+  }
+  return {"no pre-push hook failed and no ref was rejected; check the connection and credentials"};
+}
+
+// The last lines of a failed push, each cut short, for a terminal or a transcript.
+auto output_tail(std::string_view text) -> std::string {
+  constexpr std::size_t kLines = 20;
+  constexpr std::size_t kWidth = 500;
+  auto const lines = util::split_lines(text);
+  std::string out;
+  for (std::size_t i = lines.size() > kLines ? lines.size() - kLines : 0; i < lines.size(); ++i) {
+    auto cut = std::min(lines[i].size(), kWidth);
+    // Back up over UTF-8 continuation bytes so the cut never splits a character.
+    while (cut < lines[i].size() && cut > 0
+           && (static_cast<unsigned char>(lines[i][cut]) & 0xC0U) == 0x80U) {
+      --cut;
+    }
+    out += "\n" + lines[i].substr(0, cut);
+  }
+  return out;
+}
+
+// Writes the whole output where only its owner can read it, under the user's state directory.
+auto save_push_output(std::string_view text) -> std::optional<std::string> {
+  std::filesystem::path base;
+  if (auto xdg = util::getenv_opt("XDG_STATE_HOME");
+      xdg.has_value() && std::filesystem::path(*xdg).is_absolute()) {
+    base = *xdg;
+  } else if (auto home = util::getenv_opt("HOME"); home.has_value()) {
+    base = std::filesystem::path(*home) / ".local" / "state";
+  } else {
+    return std::nullopt;
+  }
+  auto const dir = base / "shipkit" / "push";
+  std::error_code ec;
+  std::filesystem::create_directories(dir, ec);
+  if (ec) {
+    return std::nullopt;
+  }
+  auto name = (dir / "failed-XXXXXX").string();
+  int const fd = ::mkstemp(name.data()); // mode 0600
+  if (fd < 0) {
+    return std::nullopt;
+  }
+  bool ok = true;
+  while (ok && !text.empty()) {
+    auto const n = ::write(fd, text.data(), text.size());
+    ok = n > 0;
+    if (ok) {
+      text.remove_prefix(static_cast<std::size_t>(n));
+    }
+  }
+  ok = ::close(fd) == 0 && ok;
+  if (!ok) {
+    std::filesystem::remove(name, ec);
+    return std::nullopt;
+  }
+  return name;
+}
+
+// An empty temporary file for git to append its trace to; removed with the object.
+struct TraceFile {
+  std::string path;
+
+  TraceFile() {
+    std::error_code ec;
+    auto name = (std::filesystem::temp_directory_path(ec) / "shipkit-push-XXXXXX").string();
+    if (ec) {
+      return;
+    }
+    if (int const fd = ::mkstemp(name.data()); fd >= 0) {
+      ::close(fd);
+      path = std::move(name);
+    }
+  }
+  TraceFile(TraceFile const &) = delete;
+  auto operator=(TraceFile const &) -> TraceFile & = delete;
+  ~TraceFile() {
+    if (!path.empty()) {
+      std::error_code ec;
+      std::filesystem::remove(path, ec);
+    }
+  }
+
+  [[nodiscard]] auto read() const -> std::string {
+    std::ifstream in(path);
+    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+  }
+};
 
 auto git_unset_env() -> std::vector<std::string> {
   return {
@@ -60,7 +214,9 @@ void GitClient::set_deadline(
 }
 
 auto GitClient::run_raw(std::vector<std::string> args, std::string stdin_data,
-                        std::optional<std::filesystem::path> override_cwd) const -> ProcessResult {
+                        std::optional<std::filesystem::path> override_cwd,
+                        std::vector<std::pair<std::string, std::string>> const &extra_env) const
+  -> ProcessResult {
   if (deadline_.has_value()) {
     auto const now = std::chrono::steady_clock::now();
     if (now >= *deadline_) {
@@ -87,6 +243,7 @@ auto GitClient::run_raw(std::vector<std::string> args, std::string stdin_data,
   spec.stdin_data = std::move(stdin_data);
   spec.unset_env = git_unset_env();
   spec.set_env = git_set_env();
+  spec.set_env.insert(spec.set_env.end(), extra_env.begin(), extra_env.end());
   if (deadline_.has_value()) {
     auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
       *deadline_ - std::chrono::steady_clock::now());
@@ -470,14 +627,39 @@ auto GitClient::pull_ff_only(std::string_view remote, std::string_view branch) c
 }
 
 auto GitClient::push_head(std::string_view remote, std::string_view branch) const -> Result<void> {
-  auto res = run_raw({"push", std::string(remote), "HEAD:refs/heads/" + std::string(branch)});
+  // Traced through the environment, not arguments: callers may match the exact push command.
+  TraceFile const trace;
+  std::vector<std::pair<std::string, std::string>> env;
+  // A caller's own trace destination wins; the failure then says less about hooks.
+  if (!trace.path.empty() && !util::getenv_opt("GIT_TRACE2_EVENT").has_value()) {
+    env.emplace_back("GIT_TRACE2_EVENT", trace.path);
+  }
+  auto res = run_raw({"push", std::string(remote), "HEAD:refs/heads/" + std::string(branch)}, {},
+                     std::nullopt, env);
   if (res.timed_out) {
     return err(ExitCode::timeout, "git push timed out");
   }
   if (res.exit_code != 0) {
-    return err(ExitCode::refused, "git push failed: "
-                                    + util::truncate_for_error(
-                                      res.stderr_str.empty() ? res.stdout_str : res.stderr_str));
+    auto const refusal = push_refusal(trace.read(), res.stderr_str);
+    std::string message =
+      "git push failed (exit " + std::to_string(res.exit_code) + "): " + refusal.reason;
+    // git's own closing lines are on stderr, so it goes last and survives the cut.
+    std::string output;
+    for (auto const *text : {&res.stdout_str, &res.stderr_str}) {
+      if (auto const safe = util::redact_secrets(util::trim(*text)); !safe.empty()) {
+        output += output.empty() ? safe : "\n" + safe;
+      }
+    }
+    if (refusal.by_remote) {
+      message += "\n" + output;
+    } else if (!output.empty()) {
+      // A failing local check can print what it found: keep it out of the transcript.
+      message += "\nlast lines of the output:" + output_tail(output);
+      auto const saved = save_push_output(output + "\n");
+      message += saved.has_value() ? "\nfull output (only you can read it): " + *saved
+                                   : "\nthe full output could not be saved";
+    }
+    return err(ExitCode::refused, std::move(message));
   }
   return {};
 }

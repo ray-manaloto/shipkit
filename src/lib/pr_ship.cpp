@@ -1,8 +1,10 @@
 #include "shipkit/pr_ship.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -14,6 +16,25 @@
 
 namespace shipkit {
 namespace {
+
+// A branch name as one shell word. Single quotes, so an interactive shell expands nothing.
+auto shell_word(std::string_view word) -> std::string {
+  auto const plain = [](unsigned char c) {
+    return std::isalnum(c) != 0 || c == '-' || c == '_' || c == '.' || c == '/';
+  };
+  if (!word.empty() && std::ranges::all_of(word, plain)) {
+    return std::string(word);
+  }
+  std::string quoted = "'";
+  for (char const c : word) {
+    if (c == '\'') {
+      quoted += "'\\''";
+    } else {
+      quoted += c;
+    }
+  }
+  return quoted + "'";
+}
 
 auto short_sha(std::string_view sha) -> std::string {
   return std::string(sha.substr(0, std::min<std::size_t>(7, sha.size())));
@@ -312,7 +333,15 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
   std::vector<std::string> failed;
   std::vector<std::string> not_started;
 
-  for (int i = 0; i <= max_waits; ++i) {
+  // The configured total is max_waits waits of wait_timeout. When the check event is refused the
+  // waits get short, so that total is then held as a deadline instead of a count.
+  auto const full_wait = parse_duration_seconds(wait_timeout).value_or(std::chrono::seconds{600});
+  auto const total_wait = std::chrono::seconds{static_cast<long long>(std::min(
+    static_cast<double>(max_waits) * static_cast<double>(full_wait.count()), 31'536'000.0))};
+  auto const wait_until = runner.now() + total_wait;
+  int wait_budget = max_waits;
+  bool short_waits = false;
+  for (int i = 0; i <= wait_budget; ++i) {
     auto runs_res = gh.fetch_check_runs(repo_res->name_with_owner, head);
     if (!runs_res.has_value()) {
       return std::unexpected(runs_res.error());
@@ -382,19 +411,35 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
       verdict = "GREEN";
       break;
     }
-    if (i >= max_waits) {
+    if (i >= wait_budget || (short_waits && runner.now() >= wait_until)) {
       break;
     }
 
-    int rc = gh.listen_pr_events(pr_view->url, wait_timeout);
+    auto const waited_from = runner.now();
+    std::string next_wait = wait_timeout;
+    if (short_waits) {
+      auto const left = std::chrono::ceil<std::chrono::seconds>(wait_until - waited_from);
+      next_wait =
+        std::to_string(std::clamp(left, std::chrono::seconds{1}, full_wait).count()) + "s";
+    }
+    int rc = gh.listen_pr_events(pr_view->url, next_wait, &err_out);
+    if (!short_waits && gh.check_events_refused()) {
+      short_waits = true;
+      // The deadline ends the wait; this count only has to be larger than the turns it allows.
+      wait_budget = static_cast<int>(
+        std::min<long long>(total_wait.count() + max_waits, std::numeric_limits<int>::max() - 1));
+    }
     if (rc != 0 && rc != 8) {
       err_out << "pr:ship: gh event listen exited " << rc
               << " (event streams unavailable?); falling back to a 60s re-read\n";
-      auto no_sleep = util::getenv_opt("SHIPKIT_NO_SLEEP");
-      if (!(no_sleep.has_value() && *no_sleep == "1")) {
-        std::this_thread::sleep_for(std::chrono::seconds{60});
-      }
     }
+    // Hold the next read back: 60s after a failed listener, else the floor between reads.
+    auto next_read =
+      waited_from + (rc != 0 && rc != 8 ? std::chrono::seconds{60} : kMinRereadInterval);
+    if (short_waits) {
+      next_read = std::min<std::chrono::steady_clock::time_point>(next_read, wait_until);
+    }
+    runner.pause_until(next_read);
 
     auto recheck = gh.view_pr(repo_res->name_with_owner, pr_number);
     if (!recheck.has_value()) {
@@ -456,8 +501,18 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
         << head.substr(0, std::min<std::size_t>(7, head.size()))
         << ". Re-run hk on this exact head, then merge with:\n";
     out << "  " << ready_cmd << '\n';
-    out
-      << "pr:ship: after the merge: record the post-task-learn review, then run 'mise run pr:land' here (no owner prompt)\n";
+    // Only a repository with its own pr:land task can be told to run it.
+    out << "pr:ship: after the merge: record the post-task-learn review, then run '";
+    if (discover_mise_hook(runner, repo_root, {"pr:land"}).has_value()) {
+      out << "mise run pr:land' here (no owner prompt)\n";
+    } else {
+      out << "shipkit pr land --pr " << pr_number;
+      // Land resolves the base on its own, so an explicit one has to travel with the command.
+      if (opts.base_branch.has_value()) {
+        out << " --base " << shell_word(base_branch);
+      }
+      out << "' here\n";
+    }
     return report;
   }
   if (verdict == "RED") {
@@ -469,8 +524,9 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
             << ", not a failure): " << util::join(not_started, "; ")
             << "; check that the workflow triggers on this PR and is enabled\n";
   }
-  return err(ExitCode::timeout, "pr:ship: TIMEOUT after " + std::to_string(max_waits)
-                                  + " waits; re-run pr:ship to resume");
+  std::string const spent =
+    short_waits ? std::to_string(total_wait.count()) + "s" : std::to_string(max_waits) + " waits";
+  return err(ExitCode::timeout, "pr:ship: TIMEOUT after " + spent + "; re-run pr:ship to resume");
 }
 
 } // namespace shipkit

@@ -101,6 +101,20 @@ public:
   std::vector<std::string> tools_on_path{"git", "gh", "shipkit-land-gh", "hc", "sh", "hk"};
   std::vector<std::vector<std::string>> recorded;
   shipkit::SystemProcessRunner real;
+  // When set, time stands still except for the pauses the code under test asks for.
+  std::optional<std::chrono::steady_clock::time_point> fake_now;
+
+  auto now() const -> std::chrono::steady_clock::time_point override {
+    return fake_now.has_value() ? *fake_now : shipkit::ProcessRunner::now();
+  }
+
+  void pause_until(std::chrono::steady_clock::time_point until) override {
+    if (fake_now.has_value()) {
+      fake_now = std::max(*fake_now, until);
+    } else {
+      shipkit::ProcessRunner::pause_until(until);
+    }
+  }
 
   auto run(shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult override {
     recorded.push_back(spec.argv);
@@ -1512,6 +1526,146 @@ jobs:
     expect(!failed.has_value());
   };
 
+  "a failed push says who stopped it and keeps everything git printed"_test = [] {
+    ScopedEnv git_no_sys("GIT_CONFIG_NOSYSTEM", "1");
+    ScopedEnv git_no_glob("GIT_CONFIG_GLOBAL", "/dev/null");
+    ScopedEnv no_trace("GIT_TRACE2_EVENT", std::nullopt);
+    TempDir tmp("shipkit-push");
+    ScopedEnv state("XDG_STATE_HOME", (tmp.path / "state").string());
+    shipkit::SystemProcessRunner runner;
+    auto const origin = tmp.path / "origin.git";
+    auto const repo = tmp.path / "repo";
+    (void)git_cmd(runner, tmp.path, {"init", "-q", "--bare", "-b", "main", origin.string()});
+    (void)git_cmd(runner, tmp.path, {"init", "-q", "-b", "main", repo.string()});
+    (void)git_cmd(runner, repo, {"remote", "add", "origin", origin.string()});
+    commit_file(runner, repo, "README");
+    auto script = [](std::filesystem::path const &p, std::string_view body) {
+      write_file(p, std::string("#!/bin/sh\n") + std::string(body));
+      std::filesystem::permissions(p, std::filesystem::perms::owner_all);
+    };
+    shipkit::GitClient git(runner, repo);
+    auto const local_hook = repo / ".git" / "hooks" / "pre-push";
+    script(local_hook, "echo first-hook-line >&2\necho last-hook-line >&2\nexit 7\n");
+    auto by_hook = git.push_head("origin", "wt/x");
+    expect(!by_hook.has_value());
+    if (!by_hook.has_value()) {
+      auto const &m = by_hook.error().message;
+      expect(m.find("local pre-push hook failed (exit 7)") != std::string::npos) << m;
+      expect(m.find("first-hook-line") != std::string::npos) << m;
+      expect(m.find("last-hook-line") != std::string::npos) << m;
+    }
+    // A long hook output: only its end is shown, redacted; the whole goes to a private file.
+    std::string const token = std::string("gh") + "p_" + "1234567890abcdefghijklmnop";
+    script(local_hook, "i=1\nwhile [ $i -le 30 ]; do echo \"hook-line-$i.\" >&2; i=$((i+1)); done\n"
+                       "echo 'found "
+                         + token + "' >&2\nexit 3\n");
+    auto noisy = git.push_head("origin", "wt/x");
+    expect(!noisy.has_value());
+    if (!noisy.has_value()) {
+      auto const &m = noisy.error().message;
+      expect(m.find("hook-line-30.") != std::string::npos) << m;
+      expect(m.find("hook-line-5.") == std::string::npos) << m;
+      expect(m.find(token) == std::string::npos) << m;
+      std::string const marker = "full output (only you can read it): ";
+      auto const at = m.find(marker);
+      expect(at != std::string::npos) << m;
+      if (at != std::string::npos) {
+        std::filesystem::path const saved = m.substr(at + marker.size());
+        std::ifstream in(saved);
+        std::string const whole{std::istreambuf_iterator<char>(in),
+                                std::istreambuf_iterator<char>()};
+        expect(whole.find("hook-line-1.") != std::string::npos) << whole;
+        expect(whole.find(token) == std::string::npos);
+        expect(std::filesystem::status(saved).permissions()
+               == (std::filesystem::perms::owner_read | std::filesystem::perms::owner_write));
+      }
+    }
+    // A long line of two-byte characters is cut between characters.
+    std::string wide = "x";
+    for (int i = 0; i < 300; ++i) {
+      wide += "\xC3\xA9";
+    }
+    script(local_hook, "echo '" + wide + "' >&2\nexit 3\n");
+    auto cut = git.push_head("origin", "wt/x");
+    expect(!cut.has_value());
+    if (!cut.has_value()) {
+      auto const &m = cut.error().message;
+      expect(m.find("\n" + wide.substr(0, 499) + "\n") != std::string::npos) << m;
+    }
+    std::filesystem::remove(local_hook);
+    auto const server_hook = origin / "hooks" / "pre-receive";
+    script(server_hook, "echo branch-is-protected >&2\nexit 1\n");
+    auto by_remote = git.push_head("origin", "wt/x");
+    expect(!by_remote.has_value());
+    if (!by_remote.has_value()) {
+      auto const &m = by_remote.error().message;
+      expect(m.find("the remote refused the update") != std::string::npos) << m;
+      expect(m.find("branch-is-protected") != std::string::npos) << m;
+      expect(m.find("full output") == std::string::npos) << m;
+    }
+    std::filesystem::remove(server_hook);
+    expect(git.push_head("origin", "wt/x").has_value());
+  };
+
+  "the head wait switches to the accepted events when the check event is refused"_test = [] {
+    ScopedEnv no_sleep("SHIPKIT_NO_SLEEP", "1");
+    std::string const head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    MockRunner runner;
+    std::vector<std::string> types;
+    int views = 0;
+    runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+      if (spec.argv[1] == "event") {
+        types.push_back(spec.argv[6]);
+        if (spec.argv[6] == std::string(shipkit::kPrEventTypes)) {
+          return {1, "", "HTTP 422: Unsupported event types: check_suite", false};
+        }
+        return {0, "", "", false};
+      }
+      ++views;
+      return {
+        0,
+        R"({"state":"OPEN","url":"u","headRefName":"wt/x","baseRefName":"main","headRefOid":")"
+          + head + R"(","mergeCommit":null,"commits":[],"autoMergeRequest":null})",
+        "", false};
+    };
+    shipkit::GitHubClient gh(runner, std::filesystem::temp_directory_path());
+    std::ostringstream log;
+    auto res = gh.wait_for_pr_head("ray-manaloto/demo", 7, "u", head, std::string(40, 'a'),
+                                   std::chrono::seconds{60}, log);
+    expect(res.has_value()) << log.str();
+    expect(types.size() == std::size_t{2}
+           && types[1] == std::string(shipkit::kPrNoCheckEventTypes));
+    expect(gh.check_events_refused() && views == 1);
+  };
+
+  "a refused check event still waits on the accepted events, 60s at most"_test = [] {
+    MockRunner runner;
+    std::vector<std::vector<std::string>> listens;
+    runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+      listens.push_back(spec.argv);
+      if (spec.argv[6] == std::string(shipkit::kPrEventTypes)) {
+        return {1, "", "HTTP 422: Unsupported event types: check_suite", false};
+      }
+      return {8, "", "Listening for events.", false};
+    };
+    shipkit::GitHubClient gh(runner, std::filesystem::temp_directory_path());
+    std::ostringstream log;
+    auto const url = "https://github.com/ray-manaloto/demo/pull/7";
+    expect(gh.listen_pr_events(url, "10m", &log) == 8);
+    expect(gh.listen_pr_events(url, "30s", &log) == 8);
+    expect(gh.check_events_refused());
+    expect(listens.size() == std::size_t{3});
+    if (listens.size() == 3) {
+      expect(listens[1][6] == std::string(shipkit::kPrNoCheckEventTypes));
+      expect(listens[1][8] == "60s");
+      expect(listens[2][6] == std::string(shipkit::kPrNoCheckEventTypes));
+      expect(listens[2][8] == "30s");
+    }
+    auto const said = log.str();
+    expect(said.find("Unsupported event types") != std::string::npos) << said;
+    expect(said.find("Unsupported event types") == said.rfind("Unsupported event types")) << said;
+  };
+
   "gh pr create stdout url supplies the PR number without re-listing"_test = [] {
     ScopedEnv pin_host("GH_HOST", "github.com");
     MockRunner runner;
@@ -1935,6 +2089,102 @@ jobs:
       expect(res.has_value() && res->pr_number == 7);
       expect(res.has_value() && res->bot_comments.size() == std::size_t{1});
       expect(out.str().find("https://x/openai") != std::string::npos);
+      // No pr:land task here, so the hint names the shipkit command.
+      expect(out.str().find("shipkit pr land --pr 7") != std::string::npos) << out.str();
+      expect(out.str().find("mise run pr:land") == std::string::npos);
+    }
+    {
+      // A refused check event shortens the waits without shortening the total: CI that needs more
+      // than max_waits re-reads still ends GREEN.
+      MockRunner runner;
+      make_runner(runner);
+      st = State{};
+      st.stale_views = 0;
+      int reads = 0;
+      auto const gh_and_git = runner.handler;
+      runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+        auto const joined = shipkit::util::join(spec.argv, " ");
+        if (joined.find("event listen") != std::string::npos) {
+          if (spec.argv[6] == std::string(shipkit::kPrEventTypes)) {
+            return {1, "", "HTTP 422: Unsupported event types: check_suite", false};
+          }
+          return {8, "", "", false};
+        }
+        if (joined.find("/check-runs") != std::string::npos && ++reads <= 20) {
+          return {0, R"({"check_runs":[{"name":"ci","status":"in_progress","conclusion":null}]})",
+                  "", false};
+        }
+        return gh_and_git(spec);
+      };
+      std::ostringstream out;
+      std::ostringstream err_out;
+      auto res = ship(runner, out, err_out);
+      expect(res.has_value() && res->verdict == "GREEN")
+        << (res.has_value() ? res->verdict : res.error().message);
+      expect(reads > 13);
+    }
+    // A listener that returns at once: reads stay 10s apart, on both wait paths.
+    for (bool const refused : {false, true}) {
+      MockRunner runner;
+      make_runner(runner);
+      st = State{};
+      st.stale_views = 0;
+      runner.fake_now = std::chrono::steady_clock::time_point{};
+      int reads = 0;
+      auto const gh_and_git = runner.handler;
+      runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+        auto const joined = shipkit::util::join(spec.argv, " ");
+        if (joined.find("event listen") != std::string::npos) {
+          if (refused && spec.argv[6] == std::string(shipkit::kPrEventTypes)) {
+            return {1, "", "HTTP 422: Unsupported event types: check_suite", false};
+          }
+          return {0, "", "", false};
+        }
+        if (joined.find("/check-runs") != std::string::npos) {
+          ++reads;
+          return {0, R"({"check_runs":[{"name":"ci","status":"in_progress","conclusion":null}]})",
+                  "", false};
+        }
+        return gh_and_git(spec);
+      };
+      shipkit::PrShipOptions opts;
+      opts.title = "Add feature";
+      opts.body_file = body_file;
+      opts.cwd = feature;
+      opts.wait_timeout = "60s";
+      opts.max_waits = 6;
+      std::ostringstream out;
+      std::ostringstream err_out;
+      auto res = shipkit::run_pr_ship(runner, opts, out, err_out);
+      expect(!res.has_value() && res.error().code == shipkit::ExitCode::timeout);
+      auto const elapsed =
+        std::chrono::duration_cast<std::chrono::seconds>(runner.fake_now->time_since_epoch())
+          .count();
+      // Not refused: 6 waits, so 7 reads, 60s. Refused: the 360s total, one read per 10s.
+      expect(elapsed == (refused ? 360 : 60)) << elapsed;
+      expect(reads == (refused ? 37 : 7)) << reads;
+    }
+    {
+      // A repository with its own pr:land task is told to run it.
+      MockRunner runner;
+      make_runner(runner);
+      st = State{};
+      st.stale_views = 0;
+      runner.tools_on_path.emplace_back("mise");
+      auto const gh_and_git = runner.handler;
+      runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+        if (spec.argv[0] == "mise") {
+          return {0,
+                  R"([{"name":"pr:land","source":")" + (feature / "mise.toml").string() + R"("}])",
+                  "", false};
+        }
+        return gh_and_git(spec);
+      };
+      std::ostringstream out;
+      std::ostringstream err_out;
+      auto res = ship(runner, out, err_out);
+      expect(res.has_value()) << (res.has_value() ? "" : res.error().message);
+      expect(out.str().find("mise run pr:land") != std::string::npos) << out.str();
     }
     {
       // Someone else moved the branch: fail closed with no listen at all.

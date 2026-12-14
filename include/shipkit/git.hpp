@@ -42,8 +42,10 @@ public:
     return deadline_;
   }
 
-  [[nodiscard]] auto run_raw(std::vector<std::string> args, std::string stdin_data = {},
-                             std::optional<std::filesystem::path> override_cwd = std::nullopt) const
+  [[nodiscard]] auto
+  run_raw(std::vector<std::string> args, std::string stdin_data = {},
+          std::optional<std::filesystem::path> override_cwd = std::nullopt,
+          std::vector<std::pair<std::string, std::string>> const &extra_env = {}) const
     -> ProcessResult;
 
   [[nodiscard]] auto git(std::vector<std::string> args, std::string stdin_data = {},
