@@ -47,7 +47,7 @@ PROTECTED_PATHS = (
     "**/tasks/**",
     "**/CODEOWNERS",
 )
-# Skips that leave nothing unread.
+# Skips that leave nothing unread. A protected path never takes one of them.
 NO_CONTENT_REASONS = ("deleted", "renamed", "empty", "generated-or-lockfile")
 # Other skips that leave changed code unreviewed. The headline names them when the
 # change has at least NOTABLE_CHANGES added and removed lines.
@@ -82,6 +82,7 @@ def repo_config(env):
         "focus": env.get("REVIEW_FOCUS") or DEFAULT_FOCUS,
         "protected_paths": tuple(env.get("PROTECTED_PATHS", "").split())
         or PROTECTED_PATHS,
+        "generated_paths": tuple(env.get("GENERATED_PATHS", "").split()),
     }
     if floor := env.get("TRIAGE_MIN_SEVERITY", ""):
         value = float(floor)
@@ -223,11 +224,12 @@ def error_type(exc):
 
 
 def generated_or_lockfile(path):
-    parts = path.split("/")
-    return (
-        parts[-1] in LOCKFILES
-        or parts[-1].endswith(".lock")
-        or "generated" in parts[:-1]
+    """A known lockfile name, or a path the caller declares generated.
+
+    The PR author chooses folder names and suffixes, so neither is evidence.
+    """
+    return path.rsplit("/", 1)[-1] in LOCKFILES or matches(
+        path, REPO_CONFIG.get("generated_paths", ())
     )
 
 
@@ -238,9 +240,12 @@ def glob_regex(pattern):
     return "".join(wild.get(part, re.escape(part)) for part in parts)
 
 
-def is_protected(path):
-    patterns = REPO_CONFIG.get("protected_paths", PROTECTED_PATHS)
+def matches(path, patterns):
     return any(re.fullmatch(glob_regex(pattern), path) for pattern in patterns)
+
+
+def is_protected(path):
+    return matches(path, REPO_CONFIG.get("protected_paths", PROTECTED_PATHS))
 
 
 def unread_marker(files):
@@ -254,7 +259,10 @@ def skip_reason(name, old, item, limit=MAX_PATCH_BYTES):
         for path in (name, old)
     ):
         return "sensitive-path"
-    if any(generated_or_lockfile(path) for path in (name, old)):
+    # A rename is excused only when both ends are generated: the new content is
+    # otherwise hand-written, and so is what an old source path took away.
+    paths = [path for path in (name, old) if path]
+    if not any(map(is_protected, paths)) and all(map(generated_or_lockfile, paths)):
         return "generated-or-lockfile"
     patch = item.get("patch")
     if not isinstance(patch, str) or not patch.startswith("@@ "):
@@ -490,8 +498,13 @@ def patch_chunks(files, max_chunks=None, blobs=None):
             reason = "deleted"
         if reason == "missing-patch":
             reason = no_content_reason(old, item, blobs) or reason
-        if reason == "renamed" and protected:
-            patch = f"@@ -0,0 +0,0 @@\nRenamed {old} -> {name}, content unchanged."
+        if reason in ("renamed", "empty") and protected:
+            note = (
+                f"Renamed {old} -> {name}, content unchanged."
+                if reason == "renamed"
+                else f"Added empty file {name}."
+            )
+            patch = f"@@ -0,0 +0,0 @@\n{note}"
             reason = None
         if reason is None:
             reviewable += 1

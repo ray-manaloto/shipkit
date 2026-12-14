@@ -32,6 +32,10 @@ on:
         description: Path globs whose removal or rename is reviewed; empty keeps the default list
         required: false
         type: string
+      generated_paths:
+        description: Path globs of generated files, skipped like lockfiles; empty excuses none
+        required: false
+        type: string
       triage_min_severity:
         description: Severity floor from 0 to 3; empty keeps the reviewer default
         required: false
@@ -97,6 +101,7 @@ jobs:
           REVIEW_FOCUS: ${{ inputs.focus }}
           TRIAGE_MIN_SEVERITY: ${{ inputs.triage_min_severity }}
           PROTECTED_PATHS: ${{ inputs.protected_paths }}
+          GENERATED_PATHS: ${{ inputs.generated_paths }}
           GITHUB_TOKEN: ${{ github.token }}
           REVIEW_API_KEY: ${{ secrets.OPENAI_REVIEW_API_KEY }}
           REVIEW_OUTPUT_DIR: ${{ runner.temp }}/openai-review

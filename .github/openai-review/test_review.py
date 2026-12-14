@@ -496,12 +496,6 @@ class ReviewTests(unittest.TestCase):
                 "src/file.cpp",
                 "oversized",
             ),
-            ({"filename": "mise.lock"}, "mise.lock", "generated-or-lockfile"),
-            (
-                {"filename": "nested/other.lock"},
-                "nested/other.lock",
-                "generated-or-lockfile",
-            ),
             (
                 {"filename": "nested/package-lock.json"},
                 "nested/package-lock.json",
@@ -510,16 +504,6 @@ class ReviewTests(unittest.TestCase):
             (
                 {"filename": "nested/npm-shrinkwrap.json"},
                 "nested/npm-shrinkwrap.json",
-                "generated-or-lockfile",
-            ),
-            (
-                {"filename": "src/generated/output.py"},
-                "src/generated/output.py",
-                "generated-or-lockfile",
-            ),
-            (
-                {"previous_filename": "src/generated/output.py"},
-                "src/file.cpp",
                 "generated-or-lockfile",
             ),
             ({"filename": "nested/.env"}, "<redacted path>", "sensitive-path"),
@@ -548,7 +532,7 @@ class ReviewTests(unittest.TestCase):
     def test_mixed_pr_reviews_fourteen_files_and_skips_the_large_lockfile(self):
         output = Path(self.directory.name) / "output"
         normal = [item(filename=f"src/file_{i}.py") for i in range(14)]
-        lockfile = item(filename="uv.lock", patch="@@ -1 +1 @@\n-old\n+" + "z" * 99_758)
+        lockfile = item(filename="package-lock.json", patch="@@ -1 +1 @@\n-old\n+" + "z" * 99_758)
         revision = dict(pr(), changed_files=15)
         send = Mock(side_effect=[revision, [*normal, lockfile], revision, openai_ok()])
         review.run(dict(self.env, REVIEW_OUTPUT_DIR=str(output)), send)
@@ -557,13 +541,13 @@ class ReviewTests(unittest.TestCase):
             [patch["path"] for patch in json.loads(body["input"])],
             [row["filename"] for row in normal],
         )
-        self.assertNotIn("uv.lock", json.dumps(body))
+        self.assertNotIn("package-lock.json", json.dumps(body))
         self.assertIn(
-            "uv.lock (generated-or-lockfile)", (output / "comment.md").read_text()
+            "package-lock.json (generated-or-lockfile)", (output / "comment.md").read_text()
         )
         self.assertEqual(
             json.loads((output / "findings.json").read_text())["skipped"],
-            [{"path": "uv.lock", "reason": "generated-or-lockfile", "changes": 2}],
+            [{"path": "package-lock.json", "reason": "generated-or-lockfile", "changes": 2}],
         )
 
     def test_skipped_content_never_reaches_requests_or_outputs(self):
@@ -622,7 +606,7 @@ class ReviewTests(unittest.TestCase):
 
     def test_skipped_files_do_not_count_toward_the_reviewable_file_limit(self):
         output = Path(self.directory.name) / "output"
-        first_page = [item(filename=f"locks/{i}.lock") for i in range(31)]
+        first_page = [item(filename=f"locks/{i}/package-lock.json") for i in range(31)]
         revision = dict(pr(), changed_files=32)
         send = Mock(side_effect=[revision, first_page, [item()], revision, openai_ok()])
         review.run(dict(self.env, REVIEW_OUTPUT_DIR=str(output)), send)
@@ -935,6 +919,70 @@ class ReviewTests(unittest.TestCase):
             review.unanchored_paths([item_row("src/a.py", "-x")]), {"src/a.py"}
         )
 
+    def skips(self, *files, **config):
+        """Reasons patch_chunks gives beside one ordinary file."""
+        with mock_patch.dict(review.REPO_CONFIG, config):
+            data, skipped = review.patch_data([item(filename="normal.py"), *files])
+        sent = [row["path"] for row in json.loads(data)][1:]
+        return sent, {row["path"]: row["reason"] for row in skipped}
+
+    def test_protected_paths_are_never_excused_as_generated(self):
+        names = (
+            ".github/actions/generated/action.yml",
+            "tests/generated/x.py",
+            "tasks/package-lock.json",
+        )
+        for name in names:
+            with self.subTest(name=name):
+                self.assertEqual(
+                    self.skips(
+                        item(filename=name),
+                        generated_paths=("**/generated/**", "tasks/**"),
+                    ),
+                    ([name], {}),
+                )
+
+    def test_a_rename_is_excused_only_when_both_ends_are_generated(self):
+        globs = ("gen/**",)
+        for old, new in (("gen/a.py", "src/a.py"), ("src/a.py", "gen/a.py")):
+            with self.subTest(old=old, new=new):
+                moved = item(filename=new, previous_filename=old, status="renamed")
+                self.assertEqual(
+                    self.skips(moved, generated_paths=globs), ([new], {})
+                )
+        moved = item(
+            filename="gen/b.py", previous_filename="gen/a.py", status="renamed"
+        )
+        self.assertEqual(
+            self.skips(moved, generated_paths=globs),
+            ([], {"gen/b.py": "generated-or-lockfile"}),
+        )
+
+    def test_folder_names_and_lock_suffixes_are_not_evidence(self):
+        for name in ("src/generated/evil.py", "nested/other.lock", "mise.lock"):
+            with self.subTest(name=name):
+                self.assertEqual(self.skips(item(filename=name)), ([name], {}))
+                self.assertEqual(
+                    self.skips(item(filename=name), generated_paths=(name,)),
+                    ([], {name: "generated-or-lockfile"}),
+                )
+
+    def test_an_added_empty_protected_file_is_reviewed(self):
+        blank = {"additions": 0, "deletions": 0, "patch": None, "status": "added"}
+        files = [
+            item(filename="CODEOWNERS", sha=review.EMPTY_BLOB, **blank),
+            item(filename="pkg/__init__.py", sha=review.EMPTY_BLOB, **blank),
+        ]
+        data, skipped = review.patch_data(files)
+        self.assertEqual(
+            [(row["path"], row["patch"]) for row in json.loads(data)],
+            [("CODEOWNERS", "@@ -0,0 +0,0 @@\nAdded empty file CODEOWNERS.")],
+        )
+        self.assertEqual(
+            [(row["path"], row["reason"]) for row in skipped],
+            [("pkg/__init__.py", "empty")],
+        )
+
     def test_protected_path_globs(self):
         for path in (".github/a/b.yml", "hk.pkl", "x/tests/a.py", "a/test_x.py",
                      "a_test.go", ".config/mise/config.toml", "tasks/py/x.py",
@@ -1170,7 +1218,7 @@ class ReviewTests(unittest.TestCase):
     def test_skipped_path_metadata_fits_the_artifact_cap(self):
         files = [item()]
         for index in range(review.GITHUB_FILE_LIMIT - 1):
-            files.append(item(filename=f"{'é' * 280}/{index}.lock"))
+            files.append(item(filename=f"{'é' * 280}/{index}/package-lock.json"))
         _, skipped = review.patch_data(files)
         self.assertEqual(len(skipped), review.GITHUB_FILE_LIMIT - 1)
         self.assertEqual(skipped[0]["path"], "<path omitted: too long>")
@@ -1541,6 +1589,15 @@ class RepoConfigTests(unittest.TestCase):
         )
         self.assertEqual(config["triage_min_severity"], 0.0)
         self.assertEqual(config["focus"], "parsers.")
+
+    def test_generated_paths_are_empty_unless_the_caller_lists_them(self):
+        self.assertEqual(review.repo_config({})["generated_paths"], ())
+        self.assertEqual(
+            review.repo_config({"GENERATED_PATHS": "gen/**\n*.lock"})[
+                "generated_paths"
+            ],
+            ("gen/**", "*.lock"),
+        )
 
     def test_invalid_floor_is_refused(self):
         for value in ("-1", "4", "nan", "inf", "high"):

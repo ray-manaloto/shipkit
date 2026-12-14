@@ -71,15 +71,20 @@ default 1.0: findings scoring lower go to the run summary and artifact, not the 
 to post everything, as dotfiles-v2 does today).
 A private repository is skipped unless the caller sets `automatic_private_diff: true`.
 
+Only `package-lock.json`, `npm-shrinkwrap.json` and the paths in the `generated_paths` input
+(globs, empty by default) are skipped as `generated-or-lockfile`. A rename is skipped that way only
+when the old and new paths both qualify. A `generated/` folder or any other `*.lock` file is
+reviewed like other files, so list a large generated file or lockfile in `generated_paths`.
+
 The request budget goes to files with added lines first, largest first. A removed file is listed as
 skipped with reason `deleted` and takes no budget. A rename whose blob is unchanged is listed as
 `renamed` and an added empty file as `empty`. Anything else without a patch (a binary file, say)
 stays `missing-patch`.
 
-Protected paths are never excused as `deleted` or `renamed`: `.github/**`, hook config, tests, mise
-config and task folders, and `CODEOWNERS`. A removal there is reviewed as its deletion patch and an
-unchanged rename as a note. The `protected_paths` input (globs separated by spaces or newlines)
-replaces the list.
+Protected paths are never excused: `.github/**`, hook config, tests, mise config and task folders,
+and `CODEOWNERS`. A removal there is reviewed as its deletion patch, and an unchanged rename or an
+added empty file as a note. The `protected_paths` input (globs separated by spaces or newlines)
+replaces the list, and wins over `generated_paths`.
 
 When files changed but no request could read any of them (too many files, all oversized, binary or
 sensitive), the reviewer posts a partial review with no findings instead of declining, so a merge
