@@ -463,11 +463,11 @@ class ReviewTests(unittest.TestCase):
         artifact = json.loads((output / "findings.json").read_text())
         self.assertEqual([row["line"] for row in artifact["findings"]], [41, 10])
         self.assertEqual(
-            artifact["discarded"],
+            [(row["path"], row["line"], row["severity"]) for row in artifact["discarded"]],
             [
-                {"path": "src/file.cpp", "line": 99},
-                {"path": "not/sent.py", "line": 1},
-                {"path": "<redacted path>", "line": 1},
+                ("src/file.cpp", 99, "high"),
+                ("not/sent.py", 1, "high"),
+                ("<redacted path>", 1, "high"),
             ],
         )
         comment = (output / "comment.md").read_text()
@@ -494,6 +494,30 @@ class ReviewTests(unittest.TestCase):
         with mock_patch.dict(review.REPO_CONFIG, decline_channel="artifact"):
             review.write_decline(env, "5", "b" * 40, head, "first\ndecline_head=x", {})
         self.assertEqual((output / "comment.md").read_text(), note + "\n")
+
+    def test_a_discarded_finding_above_low_leaves_the_review_untriaged(self):
+        for severity, triage_state in (("medium", "unavailable"), ("low", "completed")):
+            with self.subTest(severity=severity):
+                output = Path(self.directory.name) / severity
+                proposed = openai_ok(finding(line=40, severity=severity))
+                send = Mock(side_effect=[pr(), [item()], pr(), proposed])
+                review.run(dict(self.env, REVIEW_OUTPUT_DIR=str(output)), send)
+                artifact = json.loads((output / "findings.json").read_text())
+                self.assertEqual(artifact["findings"], [])
+                self.assertEqual(artifact["triage"], triage_state)
+                comment = (output / "comment.md").read_text()
+                self.assertIn(f"src/file.cpp:40 ({severity}) &lt;img", comment)
+
+    def test_a_pure_rename_out_of_a_generated_path_is_not_excused(self):
+        blank = {"additions": 0, "deletions": 0, "patch": None, "status": "renamed"}
+        moved = item(
+            filename="src/a.py", previous_filename="gen/a.py", sha="1" * 40, **blank
+        )
+        with mock_patch.dict(review.REPO_CONFIG, generated_paths=("gen/**",)):
+            self.assertEqual(
+                review.patch_chunks([item(), moved], blobs={"gen/a.py": "1" * 40})[1],
+                [{"path": "src/a.py", "reason": "missing-patch", "changes": 0}],
+            )
 
     def test_findings_reject_duplicate_ids_and_non_integer_locations(self):
         schema = json.loads(review.FINDINGS_SCHEMA.read_text())

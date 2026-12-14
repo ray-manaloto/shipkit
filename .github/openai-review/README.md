@@ -74,7 +74,8 @@ A private repository is skipped unless the caller sets `automatic_private_diff: 
 Only `package-lock.json`, `npm-shrinkwrap.json` and the paths in the `generated_paths` input
 (globs, empty by default) are skipped as `generated-or-lockfile`. A rename is skipped that way only
 when the old and new paths both qualify. A `generated/` folder or any other `*.lock` file is
-reviewed like other files, so list a large generated file or lockfile in `generated_paths`.
+reviewed like other files, so list a large generated file or lockfile in `generated_paths`. In
+these globs `*` stops at `/`: `*.lock` matches only a top-level file, `**/*.lock` any depth.
 
 The request budget goes to files with added lines first, largest first. A removed file is listed as
 skipped with reason `deleted` and takes no budget. A rename whose blob is unchanged is listed as
@@ -89,6 +90,10 @@ replaces the list, and wins over `generated_paths`.
 When files changed but no request could read any of them (too many files, all oversized, binary or
 sensitive), the reviewer posts a partial review with no findings instead of declining, so a merge
 gate does not take it for an unavailable service.
+
+A failed or refused triage posts the model's findings as untriaged. A finding that cites a line
+outside the patch sent is discarded, counted and listed. Both mark the artifact `untriaged` (a
+discarded finding only when it is above low), which a merge gate blocks.
 
 Add a `paths:` filter in the caller to skip documentation-only changes.
 

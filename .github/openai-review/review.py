@@ -51,6 +51,7 @@ NO_CONTENT_REASONS = ("deleted", "renamed", "empty", "generated-or-lockfile")
 SEVERITIES = ("critical", "high", "medium", "low")
 MAX_NAMED_UNREVIEWED = 3
 MAX_NAMED_DISCARDED = 10
+MAX_DISCARDED_TITLE = 200
 LOCKFILES = {"package-lock.json", "npm-shrinkwrap.json"}
 MAX_HTTP_BYTES = 4_000_000
 MAX_OUTPUT_TOKENS = 6000
@@ -428,6 +429,9 @@ def no_content_reason(old, item, base_blobs):
     if item.get("status") == "added" and item["sha"] == EMPTY_BLOB:
         return "empty"
     if item.get("status") == "renamed" and (base_blobs or {}).get(old) == item["sha"]:
+        # Content moved out of a generated path was never reviewed where it was.
+        if generated_or_lockfile(old) and not generated_or_lockfile(item["filename"]):
+            return None
         return "renamed"
     return None
 
@@ -644,26 +648,37 @@ def shown_lines(patches):
 
 
 def discarded_row(finding):
-    path = finding["file"]
+    path, title = finding["file"], " ".join(finding["claim"].split())
     if SENSITIVE_PATH.search(path) or SENSITIVE_TEXT.search(path):
-        path = "<redacted path>"
+        path, title = "<redacted path>", "<omitted>"
     elif len(json.dumps(path)) > MAX_SKIPPED_PATH_BYTES:
         path = "<path omitted: too long>"
-    return {"path": path, "line": finding["line"]}
+    return {
+        "path": path,
+        "line": finding["line"],
+        "severity": finding["severity"],
+        "title": title[:MAX_DISCARDED_TITLE],
+    }
 
 
 def discarded_section(discarded):
     if not discarded:
         return ""
     rows = "".join(
-        f"{safe_cell(item['path'])}:{item['line']}\n"
+        f"{safe_cell(item['path'])}:{item['line']} ({item['severity']}) "
+        f"{safe_cell(item['title'])}\n"
         for item in discarded[:MAX_NAMED_DISCARDED]
     )
     if len(discarded) > MAX_NAMED_DISCARDED:
         rows += f"and {len(discarded) - MAX_NAMED_DISCARDED} more\n"
+    verdict = (
+        " One above low leaves the review untriaged."
+        if any(item["severity"] != "low" for item in discarded)
+        else ""
+    )
     return (
         f"{len(discarded)} model finding(s) discarded: the cited line is not in the "
-        f"patch sent.\n\n<pre>\n{rows}</pre>\n\n"
+        f"patch sent.{verdict}\n\n<pre>\n{rows}</pre>\n\n"
     )
 
 
@@ -1115,7 +1130,11 @@ def run(env, send=None):
                         "pr": number,
                         "head": head,
                         "base": base,
-                        "triage": "unavailable" if untriaged else "completed",
+                        # A discarded finding above low was judged by nobody.
+                        "triage": "unavailable"
+                        if untriaged
+                        or any(row["severity"] != "low" for row in discarded)
+                        else "completed",
                         "findings": findings,
                         "shadow": shadow,
                         "skipped": skipped,
