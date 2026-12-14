@@ -568,7 +568,8 @@ auto GitClient::push_head(std::string_view remote, std::string_view branch) cons
   // Traced through the environment, not arguments: callers may match the exact push command.
   TraceFile const trace;
   std::vector<std::pair<std::string, std::string>> env;
-  if (!trace.path.empty()) {
+  // A caller's own trace destination wins; the failure then says less about hooks.
+  if (!trace.path.empty() && !util::getenv_opt("GIT_TRACE2_EVENT").has_value()) {
     env.emplace_back("GIT_TRACE2_EVENT", trace.path);
   }
   auto res = run_raw({"push", std::string(remote), "HEAD:refs/heads/" + std::string(branch)}, {},

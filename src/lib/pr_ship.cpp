@@ -425,16 +425,19 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
     int rc = gh.listen_pr_events(pr_view->url, next_wait, &err_out);
     if (!short_waits && gh.check_events_refused()) {
       short_waits = true;
-      // The deadline ends the wait; this only stops a listener that returns at once forever.
-      auto const slices = full_wait.count() / kRefusedCheckWait.count() + 1;
-      wait_budget = static_cast<int>(
-        std::min<long long>(4LL * max_waits * slices, std::numeric_limits<int>::max() - 1));
+      // The deadline ends the wait. This only stops a listener that returns at once forever:
+      // every real turn reads GitHub, so there is never more than one a second.
+      wait_budget = static_cast<int>(total_wait.count()) + max_waits;
     }
     if (rc != 0 && rc != 8) {
       err_out << "pr:ship: gh event listen exited " << rc
               << " (event streams unavailable?); falling back to a 60s re-read\n";
       auto no_sleep = util::getenv_opt("SHIPKIT_NO_SLEEP");
-      auto const left = std::chrono::seconds{60} - (std::chrono::steady_clock::now() - waited_from);
+      std::chrono::steady_clock::duration left =
+        std::chrono::seconds{60} - (std::chrono::steady_clock::now() - waited_from);
+      if (short_waits) {
+        left = std::min(left, wait_until - std::chrono::steady_clock::now());
+      }
       if (!(no_sleep.has_value() && *no_sleep == "1") && left > left.zero()) {
         std::this_thread::sleep_for(left);
       }
