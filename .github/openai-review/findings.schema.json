@@ -1,5 +1,5 @@
 {
-  "$comment": "Source of truth: ray-manaloto/dotfiles-v2 .github/openai-review/; edit there and sync.",
+  "$comment": "Source of truth: ray-manaloto/shipkit .github/openai-review/.",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "properties": {

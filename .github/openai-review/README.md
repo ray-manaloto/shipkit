@@ -8,9 +8,17 @@ repository is not checked out and carries none of the reviewer code.
 
 1. The workflow below as `.github/workflows/openai-pr-review.yml` on the default branch, with
    `<SHA>` replaced by a full commit of this repository.
-2. An environment named `openai-pr-review` holding the secret `OPENAI_REVIEW_API_KEY`.
+2. An environment named `openai-pr-review`. First restrict it under **Selected branches and tags**
+   to the default branch only, then add the secret `OPENAI_REVIEW_API_KEY`. Without that rule,
+   a workflow pushed on any branch can name the environment and read the key.
 3. An Actions policy that allows this reusable workflow, `actions/checkout`,
    `actions/upload-artifact` and `actions/download-artifact`.
+4. In a public repository, an Actions event policy that allows `pull_request_target` and
+   `workflow_dispatch` for `.github/workflows/openai-pr-review.yml`. GitHub's
+   [default policy](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target#default-policy-for-pull_request_target)
+   blocks `pull_request_target` in affected public repositories.
+
+The snippet assumes the default branch is `main`; change `branches:` if it is not.
 
 ```yaml
 name: OpenAI PR review
@@ -58,7 +66,9 @@ jobs:
       OPENAI_REVIEW_API_KEY: ${{ secrets.OPENAI_REVIEW_API_KEY }}
 ```
 
-Optional inputs: `focus` (what the reviewer should look for) and `triage_min_severity` (0 to 3).
+Optional inputs: `focus` (what the reviewer should look for) and `triage_min_severity` (0 to 3,
+default 1.0: findings scoring lower go to the run summary and artifact, not the comment; set `'0'`
+to post everything, as dotfiles-v2 does today).
 A private repository is skipped unless the caller sets `automatic_private_diff: true`.
 
 Add a `paths:` filter in the caller to skip documentation-only changes.

@@ -1,4 +1,4 @@
-# Source of truth: ray-manaloto/dotfiles-v2 .github/openai-review/; edit there and sync.
+# Source of truth: ray-manaloto/shipkit .github/openai-review/.
 """Offline tests. No secrets, runners, package installs, or network calls."""
 
 import json

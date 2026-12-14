@@ -1,4 +1,4 @@
-# Source of truth: ray-manaloto/dotfiles-v2 .github/openai-review/; edit there and sync.
+# Source of truth: ray-manaloto/shipkit .github/openai-review/.
 import unittest
 from unittest.mock import Mock, patch
 
