@@ -803,6 +803,46 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(len(skipped), 5)
         self.assertEqual(review.unreviewed_note(skipped), "")
 
+    def test_only_files_with_provably_no_content_are_labelled_as_such(self):
+        blank = {"additions": 0, "deletions": 0, "patch": None}
+        files = [
+            item(filename="a.py"),
+            item(filename="new/moved.py", previous_filename="old/moved.py",
+                 status="renamed", sha="1" * 40, **blank),
+            item(filename="new/logo.png", previous_filename="old/logo.png",
+                 status="renamed", sha="3" * 40, **blank),
+            item(filename="pkg/__init__.py", status="added",
+                 sha=review.EMPTY_BLOB, **blank),
+            item(filename="art.png", status="added", sha="4" * 40, **blank),
+        ]
+        requests = []
+
+        def send(url, token):
+            requests.append(url)
+            tree = [
+                {"path": "old/moved.py", "type": "blob", "sha": "1" * 40},
+                {"path": "old/logo.png", "type": "blob", "sha": "2" * 40},
+            ]
+            return {"truncated": False, "tree": tree}
+
+        blobs = review.base_blobs(send, "https://example.invalid/r", "b" * 40, "t", files)
+        _, skipped = review.patch_chunks(files, blobs=blobs)
+        self.assertEqual(
+            {row["path"]: row["reason"] for row in skipped},
+            {
+                "new/moved.py": "renamed",
+                "new/logo.png": "missing-patch",
+                "pkg/__init__.py": "empty",
+                "art.png": "missing-patch",
+            },
+        )
+        self.assertEqual(len(requests), 1)
+        _, unproven = review.patch_chunks(files)
+        self.assertEqual(
+            next(r for r in unproven if r["path"] == "new/moved.py")["reason"],
+            "missing-patch",
+        )
+
     def test_merged_findings_are_capped_sorted_and_renumbered(self):
         output = Path(self.directory.name) / "output"
         files = [module("lib/remote.py", 600)]

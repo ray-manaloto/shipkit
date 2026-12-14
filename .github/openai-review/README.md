@@ -72,7 +72,9 @@ to post everything, as dotfiles-v2 does today).
 A private repository is skipped unless the caller sets `automatic_private_diff: true`.
 
 The request budget goes to files with added lines first, largest first. A removed file is listed as
-skipped with reason `deleted` and takes no budget.
+skipped with reason `deleted` and takes no budget. A rename whose blob is unchanged is listed as
+`renamed` and an added empty file as `empty`. Anything else without a patch (a binary file, say)
+stays `missing-patch`.
 
 Add a `paths:` filter in the caller to skip documentation-only changes.
 

@@ -49,6 +49,8 @@ DEFAULT_FOCUS = (
     "correctness, platform compatibility, pinned dependencies, and accidental config leaks."
 )
 MAX_SEVERITY_SCORE = 3
+# The git object id of an empty file.
+EMPTY_BLOB = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
 
 
 def repo_config(env):
@@ -357,7 +359,37 @@ def patch_data(files):
     return chunks[0], skipped
 
 
-def patch_chunks(files, max_chunks=None):
+def no_content_reason(old, item, base_blobs):
+    """The label for a file that provably has no content to review, else None.
+
+    GitHub reports a changed binary file as 0 additions and 0 deletions too, so
+    the counts alone prove nothing: the blob id has to show it.
+    """
+    if item["additions"] or item["deletions"] or not item.get("sha"):
+        return None
+    if item.get("status") == "added" and item["sha"] == EMPTY_BLOB:
+        return "empty"
+    if item.get("status") == "renamed" and (base_blobs or {}).get(old) == item["sha"]:
+        return "renamed"
+    return None
+
+
+def base_blobs(send, repo_url, base, token, files):
+    """Path to blob id in the base tree; empty when it is not needed or not complete."""
+    if not any(
+        row.get("status") == "renamed" and not row["additions"] and not row["deletions"]
+        for row in files
+    ):
+        return {}
+    tree = send(f"{repo_url}/git/trees/{base}?recursive=1", token)
+    if not isinstance(tree, dict) or tree.get("truncated") is not False:
+        return {}
+    return {
+        row["path"]: row["sha"] for row in tree.get("tree", []) if row["type"] == "blob"
+    }
+
+
+def patch_chunks(files, max_chunks=None, blobs=None):
     """Pack reviewable patches into at most max_chunks JSON review inputs."""
     if max_chunks is None:
         max_chunks = MAX_REVIEW_CHUNKS
@@ -397,6 +429,8 @@ def patch_chunks(files, max_chunks=None):
             "generated-or-lockfile",
         ):
             reason = "deleted"
+        if reason == "missing-patch":
+            reason = no_content_reason(old, item, blobs) or reason
         if reason is None:
             reviewable += 1
             if reviewable > MAX_FILES:
@@ -813,7 +847,10 @@ def run(env, send=None):
             raise ReviewDeclined("The PR exceeds the GitHub file listing limit.")
         collection_error = None
         try:
-            chunks, skipped = patch_chunks(pr_files(send, pr_url, gh_token, count))
+            files = list(pr_files(send, pr_url, gh_token, count))
+            repo_url = f"https://api.github.com/repos/{repo}"
+            blobs = base_blobs(send, repo_url, base, gh_token, files)
+            chunks, skipped = patch_chunks(files, blobs=blobs)
         except (IncompleteFileList, ReviewDeclined) as exc:
             collection_error = exc
         live = send(pr_url, gh_token)
