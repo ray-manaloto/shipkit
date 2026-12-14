@@ -899,6 +899,10 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(
             review.unanchored_paths(sent), {".github/workflows/ci.yml", "attic/ci.yml"}
         )
+        moved = review.under_new_paths(
+            [{"file": ".github/workflows/x.yml"}, {"file": "other.py"}], sent
+        )
+        self.assertEqual([row["file"] for row in moved], ["attic/ci.yml", "other.py"])
         self.assertEqual(review.unanchored_paths([item_row("src/a.py", "+x")]), set())
         self.assertEqual(
             review.unanchored_paths([item_row("src/a.py", "-x")]), {"src/a.py"}

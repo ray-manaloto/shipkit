@@ -625,6 +625,20 @@ def unanchored_paths(patches):
     return paths
 
 
+def under_new_paths(findings, patches):
+    """A finding may name a moved file by its old path; give it the new one."""
+    present = {item["path"] for item in patches}
+    moved = {
+        item["previous_path"]: item["path"]
+        for item in patches
+        if item.get("previous_path") and item["previous_path"] not in present
+    }
+    return [
+        dict(finding, file=moved.get(finding["file"], finding["file"]))
+        for finding in findings
+    ]
+
+
 def parse_findings(text, schema):
     payload = json.loads(text)
     if not isinstance(payload, dict) or payload.keys() != {"findings"}:
@@ -978,8 +992,11 @@ def run(env, send=None):
             anywhere = unanchored_paths(patches)
             candidates = [
                 finding
-                for finding in parse_findings(
-                    model_review(provider, key, data, send, schema), schema
+                for finding in under_new_paths(
+                    parse_findings(
+                        model_review(provider, key, data, send, schema), schema
+                    ),
+                    patches,
                 )
                 if finding["file"] in anywhere
                 or finding["line"] in lines.get(finding["file"], set())
