@@ -76,6 +76,10 @@ skipped with reason `deleted` and takes no budget. A rename whose blob is unchan
 `renamed` and an added empty file as `empty`. Anything else without a patch (a binary file, say)
 stays `missing-patch`.
 
+When files changed but no request could read any of them (too many files, all oversized, binary or
+sensitive), the reviewer posts a partial review with no findings instead of declining, so a merge
+gate does not take it for an unavailable service.
+
 Add a `paths:` filter in the caller to skip documentation-only changes.
 
 ## Names other tools depend on

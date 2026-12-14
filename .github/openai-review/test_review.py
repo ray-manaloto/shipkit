@@ -157,6 +157,30 @@ class ReviewTests(unittest.TestCase):
         )
         self.assertFalse(output.exists())
 
+    def assert_unread(self, send):
+        """Unread content is published as a partial review, not declined."""
+        output = Path(self.directory.name) / "output"
+        job_output = Path(self.directory.name) / "job-output"
+        env = dict(
+            self.env, GITHUB_OUTPUT=str(job_output), REVIEW_OUTPUT_DIR=str(output)
+        )
+        with (
+            mock_patch.object(review.os, "environ", env),
+            mock_patch.object(review, "request_json", send),
+        ):
+            self.assertIsNone(review.main())
+        comment = (output / "comment.md").read_text()
+        self.assertIn("**Not reviewed: no changed file could be read.**", comment)
+        self.assertIn("### Skipped files", comment)
+        self.assertEqual(
+            json.loads((output / "findings.json").read_text())["findings"], []
+        )
+        self.assertFalse(job_output.exists())
+
+    def test_only_removed_files_is_still_a_decline(self):
+        send = Mock(side_effect=[pr(), [item(status="removed")], pr()])
+        self.assert_decline("No reviewable files remain after patch checks.", send)
+
     def test_sends_patches_only_and_escapes_summary(self):
         output = Path(self.directory.name) / "output"
         proposed = openai_ok(finding(), finding(id="F2", line=2))
@@ -428,9 +452,7 @@ class ReviewTests(unittest.TestCase):
         ):
             with self.subTest(path=bad["filename"]):
                 send = Mock(side_effect=[pr(), [bad], pr()])
-                self.assert_decline(
-                    "No reviewable files remain after patch checks.", send
-                )
+                self.assert_unread(send)
                 self.assertEqual(send.call_count, 3)
 
     def test_skip_reasons(self):
@@ -586,12 +608,12 @@ class ReviewTests(unittest.TestCase):
         files = [item(filename=f"{i}.py") for i in range(review.MAX_FILES + 1)]
         revision = dict(pr(), changed_files=len(files))
         send = Mock(side_effect=[revision, files, revision])
-        self.assert_decline("The PR exceeds the reviewable file limit.", send)
+        self.assert_unread(send)
         self.assertEqual(send.call_count, 3)
 
     def test_github_file_listing_cap_declines_before_fetching_patches(self):
         send = Mock(return_value=dict(pr(), changed_files=review.GITHUB_FILE_LIMIT + 1))
-        self.assert_decline("The PR exceeds the GitHub file listing limit.", send)
+        self.assert_unread(send)
         send.assert_called_once()
 
     def test_incomplete_later_file_page_prevents_review(self):
@@ -1043,7 +1065,7 @@ class ReviewTests(unittest.TestCase):
     def test_serialization_overhead_can_decline_all_files(self):
         patch_text = "@@ -1 +1 @@\n-old\n+" + "z" * (review.MAX_PATCH_BYTES - 40)
         send = Mock(side_effect=[pr(), [item(patch=patch_text)], pr()])
-        self.assert_decline("No file fits within the patch size limit.", send)
+        self.assert_unread(send)
         self.assertEqual(send.call_count, 3)
 
     def test_later_first_fit_after_json_escaping_expands_a_patch(self):

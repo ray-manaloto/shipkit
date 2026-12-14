@@ -29,6 +29,8 @@ MAX_SKIPPED_PATH_BYTES = 512
 MAX_PARTS = 99
 # Skip reasons that mean a reviewable file was too large to review.
 BUDGET_REASONS = ("oversized", "over-budget")
+# Skips that leave nothing unread.
+NO_CONTENT_REASONS = ("deleted", "renamed", "empty", "generated-or-lockfile")
 # Other skips that leave changed code unreviewed. The headline names them when the
 # change has at least NOTABLE_CHANGES added and removed lines.
 UNREVIEWED_REASONS = ("missing-patch", "sensitive-text")
@@ -131,6 +133,17 @@ class ReviewDeclined(Exception):
     """An expected reason to finish without a review."""
 
 
+class UnreadContent(ReviewDeclined):
+    """Changed content that no request could read: published as a partial review.
+
+    A decline looks like a failed service to a merge gate. This is not one.
+    """
+
+    def __init__(self, message, skipped):
+        super().__init__(message)
+        self.skipped = skipped
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     """Never forward authorization headers to a redirect destination."""
 
@@ -192,6 +205,11 @@ def generated_or_lockfile(path):
         or parts[-1].endswith(".lock")
         or "generated" in parts[:-1]
     )
+
+
+def unread_marker(files):
+    """A skipped row standing for files that were never packed."""
+    return [{"path": f"<{files} files>", "reason": "over-budget", "changes": 0}]
 
 
 def skip_reason(name, old, item, limit=MAX_PATCH_BYTES):
@@ -434,7 +452,10 @@ def patch_chunks(files, max_chunks=None, blobs=None):
         if reason is None:
             reviewable += 1
             if reviewable > MAX_FILES:
-                raise ReviewDeclined("The PR exceeds the reviewable file limit.")
+                raise UnreadContent(
+                    "The PR exceeds the reviewable file limit.",
+                    unread_marker(len(valid)),
+                )
             if not over_budget:
                 entry = patch_entry(name, old, patch)
                 whole = len(entry) <= chunk_room([])
@@ -461,9 +482,14 @@ def patch_chunks(files, max_chunks=None, blobs=None):
         changes = item["additions"] + item["deletions"]
         skipped.append({"path": name, "reason": reason, "changes": changes})
     if not chunks:
-        if reviewable:
-            raise ReviewDeclined("No file fits within the patch size limit.")
-        raise ReviewDeclined("No reviewable files remain after patch checks.")
+        message = (
+            "No file fits within the patch size limit."
+            if reviewable
+            else "No reviewable files remain after patch checks."
+        )
+        if any(row["reason"] not in NO_CONTENT_REASONS for row in skipped):
+            raise UnreadContent(message, skipped)
+        raise ReviewDeclined(message)
     return ["[" + ",".join(chunk) + "]" for chunk in chunks], skipped
 
 
@@ -844,7 +870,9 @@ def run(env, send=None):
         if private_decline or (private and not allow_private):
             raise ReviewDeclined("Private patches require explicit opt-in.")
         if count > GITHUB_FILE_LIMIT:
-            raise ReviewDeclined("The PR exceeds the GitHub file listing limit.")
+            raise UnreadContent(
+                "The PR exceeds the GitHub file listing limit.", unread_marker(count)
+            )
         collection_error = None
         try:
             files = list(pr_files(send, pr_url, gh_token, count))
@@ -870,6 +898,8 @@ def run(env, send=None):
             )
         if collection_error is not None:
             raise collection_error
+    except UnreadContent as exc:
+        chunks, skipped = [], exc.skipped
     except ReviewDeclined as exc:
         write_decline(env, number, note_base, note_head, str(exc), usage)
         return
@@ -923,6 +953,12 @@ def run(env, send=None):
             for finding in shadow_candidates
         ]
         comment = safe_comment(number, head, findings, skipped, omitted)
+        if not chunks:
+            comment = comment.replace(
+                f"Head: `{head}`\n\n",
+                f"Head: `{head}`\n\n**Not reviewed: no changed file could be read.**\n\n",
+                1,
+            )
         if output_dir := env.get("REVIEW_OUTPUT_DIR"):
             output = Path(output_dir)
             output.mkdir(parents=True, exist_ok=True)
