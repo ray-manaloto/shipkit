@@ -49,6 +49,8 @@ jobs:
         run: |
           hk validate
           hk check --all
+      - name: Run reviewer unit tests
+        run: python3 -B -m unittest discover -s .github/openai-review -p 'test_*.py'
 
   build-linux-gcc16:
     name: Build & Test (Linux GCC 16)
@@ -116,8 +118,9 @@ jobs:
           export VCPKG_ROOT
           test -n "${VCPKG_ROOT}"
           cmake --workflow --preset linux-x64-gcc14-release
-          ldd build/linux-x64-gcc14-release/shipkit
-          if ldd build/linux-x64-gcc14-release/shipkit | grep -qE 'libstdc\+\+|libgcc_s'; then
+          linked="$(ldd build/linux-x64-gcc14-release/shipkit)"
+          echo "${linked}"
+          if grep -qE 'libstdc\+\+|libgcc_s' <<< "${linked}"; then
             echo "ERROR: shipkit dynamically links libstdc++ or libgcc_s" >&2
             exit 1
           fi
@@ -150,8 +153,9 @@ jobs:
           export VCPKG_ROOT
           test -n "${VCPKG_ROOT}"
           cmake --workflow --preset appleclang-release
-          otool -L build/appleclang-release/shipkit
-          if otool -L build/appleclang-release/shipkit | grep -qE '/opt/homebrew|/usr/local'; then
+          linked="$(otool -L build/appleclang-release/shipkit)"
+          echo "${linked}"
+          if grep -qE '/opt/homebrew|/usr/local' <<< "${linked}"; then
             echo "ERROR: shipkit links Homebrew or /usr/local libraries" >&2
             exit 1
           fi

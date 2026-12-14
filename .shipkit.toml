@@ -1,0 +1,9 @@
+# The checks that decide READY for this repository's own PRs. Advisory bots are not
+# listed; read and answer their findings.
+[ship]
+required_checks = [
+  "hk check",
+  "Build & Test (Linux GCC 16)",
+  "Build & Test (Linux GCC 14 Release)",
+  "Build & Test (macOS AppleClang)",
+]
