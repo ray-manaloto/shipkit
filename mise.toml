@@ -13,7 +13,7 @@ ghalint = "1.6.0"
   "vcpkg-standalone-bundle.tar.gz",
 ], rename_exe = "vcpkg", platforms = { macos-arm64 = { asset_pattern = "vcpkg-macos" }, linux-x64 = { asset_pattern = "vcpkg-glibc" }, linux-arm64 = { asset_pattern = "vcpkg-glibc-arm64" } } }
 hk = "2.14.0"
-jactionlint = "2.7.0"
+arbitre = "3.0.0"
 ninja = "1.13.2"
 node = "26.13.1"
 oxfmt = "0.80.0"
