@@ -77,6 +77,13 @@ to identify a calling agent that needs a handoff.
 
 ## Build and Test
 
+Shipkit uses the global [dotfiles-v2](https://github.com/ray-manaloto/dotfiles-v2)
+mise tools. The [setup action](.github/actions/setup-tools/action.yml) pins the
+configuration and lockfile revision for CI and releases. When updating tools,
+advance that revision and check the hk preset in `hk.pkl` against the new hk
+and Pkl versions. The C++ and CMake checks use `uv run --locked` to install
+clang-format, cpplint and gersemi from `uv.lock` on first use.
+
 ```sh
 cmake --workflow --preset appleclang-release
 cmake --workflow --preset gcc16-debug

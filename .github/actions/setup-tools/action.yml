@@ -1,0 +1,56 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-action.json
+name: Set up Shipkit tools
+description: Install the requested tools from the managed global mise lock
+inputs:
+  managed-home:
+    description: Directory in dotfiles-v2 containing the global configuration
+    required: false
+    default: unix/home
+  tools:
+    description: Names to install from the managed config
+    required: false
+    default: cmake ninja github:microsoft/vcpkg-tool
+  cache:
+    description: Whether to cache the mise installation
+    required: false
+    default: "true"
+runs:
+  using: composite
+  steps:
+    - name: Check out the managed tool versions and lockfiles
+      id: managed
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: ray-manaloto/dotfiles-v2
+        ref: 8d652d60b26aa01101ce08b9ecaa49097a6f6fe4
+        path: .shipkit-tools
+        persist-credentials: false
+        sparse-checkout-cone-mode: false
+        sparse-checkout: |
+          /${{ inputs.managed-home }}/.config/mise/config.toml
+          /${{ inputs.managed-home }}/.config/mise/mise.lock
+          /${{ inputs.managed-home }}/.config/mise/locks/oxfmt/
+    - name: Load the global tools without workstation environment or bootstrap hooks
+      shell: bash
+      env:
+        MANAGED_HOME: ${{ inputs.managed-home }}
+      run: |
+        src="${GITHUB_WORKSPACE}/.shipkit-tools/${MANAGED_HOME}/.config/mise"
+        dest="${RUNNER_TEMP}/shipkit-mise"
+        mkdir -p "${dest}"
+        grep -q '^\[env\]' "${src}/config.toml"
+        sed '/^\[env\]/,$d' "${src}/config.toml" > "${dest}/config.toml"
+        cp -R "${src}/mise.lock" "${src}/locks" "${dest}/"
+        {
+          echo "MISE_CONFIG_DIR=${dest}"
+          echo "MISE_AUTO_INSTALL=0"
+          echo "MISE_NOT_FOUND_AUTO_INSTALL=0"
+        } >> "${GITHUB_ENV}"
+    - name: Install locked tools
+      uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+      with:
+        version: 2026.12.18
+        install_args: --locked ${{ inputs.tools }}
+        cache: ${{ inputs.cache }}
+        cache_key_prefix: shipkit-${{ steps.managed.outputs.commit }}
+        cache_save: ${{ github.ref == 'refs/heads/main' }}

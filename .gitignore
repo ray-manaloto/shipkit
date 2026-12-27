@@ -18,6 +18,7 @@ vcpkg_manual_installs.txt
 .DS_Store
 
 # Python
+.venv/
 __pycache__/
 *.pyc
 
