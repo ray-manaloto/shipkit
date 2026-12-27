@@ -1620,7 +1620,7 @@ jobs:
                        "test \"$*\" = 'stdin --no-banner --redact "
                      + flag
                      + "' || exit 126\n"
-                       "while IFS= read -r line; do\n"
+                       "while IFS= read -r line || [ -n \"$line\" ]; do\n"
                        "  case \"$line\" in\n"
                        "    fixture-command) command_seen=yes ;;\n"
                        "    PLAN_ID=deny) echo 'private scanner diagnostic' >&2; exit 1 ;;\n"
