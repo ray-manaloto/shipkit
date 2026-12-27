@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -109,7 +110,9 @@ public:
     -> Result<void>;
   [[nodiscard]] auto worktree_remove(std::filesystem::path const &wt_dir, bool force,
                                      std::ostream *land_output = nullptr,
-                                     bool force_live_tabs = false) const -> Result<void>;
+                                     bool force_live_tabs = false,
+                                     std::function<Result<void>()> const &verify = {}) const
+    -> Result<void>;
   [[nodiscard]] auto branch_delete(std::string_view branch, bool force) const -> Result<void>;
   [[nodiscard]] auto update_ref_delete(std::string_view ref, std::string_view old_val) const
     -> Result<void>;
