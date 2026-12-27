@@ -1408,7 +1408,10 @@ jobs:
     for (std::string const mode :
          {"success", "advanced", "missing merge", "dirty", "locked", "occupied", "rebase", "bisect",
           "update-refs", "moved during pull", "moved during scan", "switched", "moved at delete",
-          "new checkout", "failed rescan"}) {
+          "new checkout", "failed rescan", "checkout at delete", "recreated",
+          "restore collision"}) {
+      bool const concurrent_checkout = mode == "checkout at delete" || mode == "restore collision";
+      bool const new_owner = mode == "recreated" || mode == "restore collision";
       auto const root = tmp.path / mode;
       auto const local = root / "local";
       auto const topic = root / "topic";
@@ -1450,6 +1453,11 @@ jobs:
 
       MockRunner runner;
       bool removed = false;
+      auto recreate = [&] {
+        (void)git_cmd(real, local, {"update-ref", ref, later, ""});
+        (void)git_cmd(real, local, {"config", "branch.wt/feat.description", "new owner"});
+        expected_tip = later;
+      };
       runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
         auto const &args = spec.argv;
         if (args[0] == "ps" && mode == "moved during scan" && expected_tip == head) {
@@ -1475,6 +1483,18 @@ jobs:
           } else if (args[3] == "update-ref" && mode == "moved at delete") {
             (void)git_cmd(real, local, {"update-ref", ref, later, head});
             expected_tip = later;
+          } else if (args[3] == "update-ref"
+                     && std::find(args.begin(), args.end(), "-d") != args.end()) {
+            if (concurrent_checkout) {
+              (void)git_cmd(real, local, {"worktree", "add", "-q", other.string(), "wt/feat"});
+            } else if (mode == "recreated") {
+              auto result = real.run(spec);
+              expect(result.exit_code == 0);
+              recreate();
+              return result;
+            }
+          } else if (args[3] == "update-ref" && mode == "restore collision") {
+            recreate();
           }
         }
         return merged_pr_response(real, spec, head, mode == "missing merge" ? head : merged);
@@ -1485,8 +1505,8 @@ jobs:
       opts.no_audit_warn = true;
       std::ostringstream out, errors;
       auto landed = shipkit::run_pr_land(runner, opts, out, errors);
-      bool const late =
-        mode == "moved at delete" || mode == "new checkout" || mode == "failed rescan";
+      bool const late = mode == "moved at delete" || mode == "new checkout"
+                        || mode == "failed rescan" || concurrent_checkout || new_owner;
       expect(removed == (mode == "success" || late)) << mode;
       expect(std::filesystem::exists(topic) == !removed) << mode;
       std::string saved;
@@ -1518,15 +1538,20 @@ jobs:
           expect(!landed && landed.error().message.contains("is in use by")) << mode;
         }
         expect(tip == expected_tip) << mode;
-        expect(git_cmd(real, local, {"config", "--get", "branch.wt/feat.description"}) == "land me")
+        expect(git_cmd(real, local, {"config", "--get", "branch.wt/feat.description"})
+               == (new_owner ? "new owner" : "land me"))
           << mode;
         if (late) {
+          auto const detail = mode == "restore collision"    ? "could not restore branch wt/feat"
+                              : mode == "checkout at delete" ? "restored branch wt/feat"
+                              : mode == "recreated"          ? "wt/feat was recreated"
+                                                             : "did not delete branch wt/feat";
           expect(!landed && landed.error().message.contains("removed worktree")
-                 && landed.error().message.contains("did not delete branch wt/feat"))
+                 && landed.error().message.contains(detail))
             << mode;
         }
-        if (mode == "occupied" || mode == "new checkout") {
-          expect(git_cmd(real, other, {"rev-parse", "HEAD"}) == head) << mode;
+        if (mode == "occupied" || mode == "new checkout" || concurrent_checkout) {
+          expect(git_cmd(real, other, {"rev-parse", "HEAD"}) == expected_tip) << mode;
         }
       }
     }

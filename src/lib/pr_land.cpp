@@ -431,17 +431,39 @@ auto run_pr_land(ProcessRunner &runner, PrLandOptions const &opts, std::ostream 
   }
   // A squash leaves the topic outside main's ancestry. The merged PR proves
   // this exact head, but another worktree or writer may have claimed it since.
+  auto const removed = "removed worktree " + wt_path.string() + "; ";
+  auto const ref = "refs/heads/" + branch;
   auto const incomplete = [&](Error const &error) -> Result<PrLandReport> {
-    return err(ExitCode::refused, "removed worktree " + wt_path.string()
-                                    + "; did not delete branch " + branch
+    return err(ExitCode::refused, removed + "did not delete branch " + branch
                                     + " or its configuration: " + error.message);
   };
   if (auto check = check_land_worktrees(main_git, *common_dir, branch, head, std::nullopt);
       !check) {
     return incomplete(check.error());
   }
-  if (auto deleted = main_git.update_ref_delete("refs/heads/" + branch, head); !deleted) {
+  if (auto deleted = main_git.update_ref_delete(ref, head); !deleted) {
     return incomplete(deleted.error());
+  }
+
+  // Git compares the tip under the ref lock, but a checkout can claim the
+  // same tip without changing it. Recover only into a still-absent ref.
+  if (auto check = check_land_worktrees(main_git, *common_dir, branch, head, std::nullopt);
+      !check) {
+    auto restore = main_git.git({"update-ref", "--no-deref", ref, head, ""});
+    if (!restore) {
+      return err(ExitCode::refused, removed + "could not restore branch " + branch + " at " + head
+                                      + "; kept its configuration: " + check.error().message + "; "
+                                      + restore.error().message);
+    }
+    return err(ExitCode::refused, removed + "restored branch " + branch + " at " + head
+                                    + " and kept its configuration: " + check.error().message);
+  }
+  auto const lookup = main_git.run_raw({"show-ref", "--verify", "--quiet", ref});
+  if (lookup.timed_out || lookup.exit_code != 1) {
+    auto const reason = !lookup.timed_out && lookup.exit_code == 0
+                          ? branch + " was recreated"
+                          : "cannot verify removal of " + branch;
+    return err(ExitCode::refused, removed + reason + "; kept its configuration");
   }
   main_git.config_remove_section("branch." + branch);
   out << "pr:land: removed worktree " << slug << " and branch " << branch << '\n';
