@@ -66,7 +66,11 @@ output, other skips and neutral conclusions prevent READY. This flag takes prece
 Shipkit checks Herdr tabs and local agent processes immediately before removing a worktree.
 An occupied worktree or an incomplete scan stops removal. When an agent lands its own
 worktree, a separate Herdr terminal in the main checkout closes the calling tab, scans again, and completes removal.
-Self-land also requires `betterleaks` on PATH to check the Herdr launch request before dispatch. Landing requires `shipkit-land-gh` on the caller and worker PATH. It accepts GitHub CLI arguments, authenticates each call for the current repository, and returns gh's output and exit status. A failed lookup leaves the caller and worktree in place.
+Self-land requires Betterleaks 1.x or 2.x on PATH. Shipkit checks the scanner version
+and scans the Herdr launch request with inline exemptions disabled. A failed version
+check or scan stops the handoff.
+
+Landing requires `shipkit-land-gh` on the caller and worker PATH. It accepts GitHub CLI arguments, authenticates each call for the current repository, and returns gh's output and exit status. A failed lookup leaves the caller and worktree in place.
 
 Shipkit reports plain terminals using the worktree. Move their shell to another directory or close them before retrying. Before retiring agent tabs, Shipkit checks the registered worktree, Git locks, directory permissions and, for unforced Git removal, cleanliness and submodules.
 
@@ -76,6 +80,13 @@ Removal still requires a successful scan with no remaining occupants. Wrappers c
 to identify a calling agent that needs a handoff.
 
 ## Build and Test
+
+Shipkit uses the global [dotfiles-v2](https://github.com/ray-manaloto/dotfiles-v2)
+mise tools. The [setup action](.github/actions/setup-tools/action.yml) pins the
+configuration and lockfile revision for CI and releases. When updating tools,
+advance that revision and check the hk preset in `hk.pkl` against the new hk
+and Pkl versions. The C++ and CMake checks use `uv run --locked` to install
+clang-format, cpplint and gersemi from `uv.lock` on first use.
 
 ```sh
 cmake --workflow --preset appleclang-release
