@@ -5,7 +5,7 @@ min_version = "2026.11.14"
 
 [env]
 VCPKG_DISABLE_METRICS = "1"
-VCPKG_ROOT = { value = "{% if tools['github:microsoft/vcpkg-tool'] is defined %}{{ tools['github:microsoft/vcpkg-tool'].path }}{% endif %}", tools = true }
+VCPKG_ROOT = { value = "{% if tools['github:microsoft/vcpkg-tool'] is defined %}{{ tools['github:microsoft/vcpkg-tool'].path }}{% else %}{{ env.VCPKG_ROOT | default(value='') }}{% endif %}", tools = true }
 
 [settings]
 lockfile = true
