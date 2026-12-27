@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <fstream>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -34,6 +35,77 @@ auto list_planning_subdirs(std::filesystem::path const &wt_path) -> std::vector<
   }
   std::sort(dirs.begin(), dirs.end());
   return dirs;
+}
+
+// Git also reserves branches during a bisect or rebase, even with a detached
+// HEAD. These per-worktree records are absent from worktree list --porcelain.
+auto check_branch_operation(std::filesystem::path const &admin, std::string const &branch)
+  -> Result<void> {
+  for (auto const *name : {"BISECT_START", "rebase-apply/head-name", "rebase-merge/head-name",
+                           "rebase-merge/update-refs"}) {
+    auto const file = admin / name;
+    std::error_code ec;
+    auto const status = std::filesystem::symlink_status(file, ec);
+    if (status.type() == std::filesystem::file_type::not_found) {
+      continue;
+    }
+    if (ec || !std::filesystem::is_regular_file(status)) {
+      return err(ExitCode::refused, "cannot inspect " + file.string());
+    }
+    std::ifstream input(file);
+    for (std::string line; std::getline(input, line);) {
+      if (line == branch || line == "refs/heads/" + branch) {
+        return err(ExitCode::refused, branch + " is in use by " + file.string());
+      }
+    }
+    if (!input.eof() || input.bad()) {
+      return err(ExitCode::refused, "cannot read " + file.string());
+    }
+  }
+  return {};
+}
+
+auto check_land_worktrees(GitClient const &git, std::filesystem::path const &common,
+                          std::string const &branch, std::string const &head,
+                          std::optional<std::filesystem::path> const &target) -> Result<void> {
+  auto trees = git.list_worktrees();
+  if (!trees || trees->empty()) {
+    return err(ExitCode::refused, "cannot verify worktrees using " + branch);
+  }
+  bool found = false;
+  for (auto const &tree : *trees) {
+    if (target && util::normalize_path(tree.path) == *target) {
+      if (found || tree.locked || tree.prunable || tree.bare || &tree == &trees->front()) {
+        return err(ExitCode::refused, "target must be a registered, unlocked linked worktree");
+      }
+      if (tree.branch != branch || tree.head != head) {
+        return err(ExitCode::refused, "worktree no longer on " + branch + " at " + head);
+      }
+      found = true;
+    } else if (tree.branch == branch) {
+      return err(ExitCode::refused, branch + " is checked out in " + tree.path.string());
+    }
+  }
+  if (target && !found) {
+    return err(ExitCode::refused, "cannot find registered worktree " + target->string());
+  }
+  if (auto check = check_branch_operation(common, branch); !check) {
+    return check;
+  }
+  std::error_code ec;
+  std::filesystem::directory_iterator it(common / "worktrees", ec), end;
+  if (ec == std::errc::no_such_file_or_directory && trees->size() == 1) {
+    return {};
+  }
+  for (; !ec && it != end; it.increment(ec)) {
+    if (auto check = check_branch_operation(it->path(), branch); !check) {
+      return check;
+    }
+  }
+  if (ec) {
+    return err(ExitCode::refused, "cannot inspect worktree operations: " + ec.message());
+  }
+  return {};
 }
 
 } // namespace
@@ -346,15 +418,54 @@ auto run_pr_land(ProcessRunner &runner, PrLandOptions const &opts, std::ostream 
       }
     }
   }
-  if (auto rm_wt = main_git.worktree_remove(wt_path, false, &out, opts.force_live_tabs);
+  auto const verify = [&]() -> Result<void> {
+    if (auto check = check_land_worktrees(main_git, *common_dir, branch, head, norm_wt_path);
+        !check) {
+      return err(ExitCode::refused, check.error().message + "; worktree left in place");
+    }
+    return {};
+  };
+  if (auto rm_wt = main_git.worktree_remove(wt_path, false, &out, opts.force_live_tabs, verify);
       !rm_wt.has_value()) {
     return err(ExitCode::refused, rm_wt.error().message);
   }
-  if (main_git.show_ref_exists("refs/heads/" + branch)) {
-    if (auto del_br = main_git.branch_delete(branch, false); !del_br.has_value()) {
-      return err(ExitCode::refused, del_br.error().message);
-    }
+  // A squash leaves the topic outside main's ancestry. The merged PR proves
+  // this exact head, but another worktree or writer may have claimed it since.
+  auto const removed = "removed worktree " + wt_path.string() + "; ";
+  auto const ref = "refs/heads/" + branch;
+  auto const incomplete = [&](Error const &error) -> Result<PrLandReport> {
+    return err(ExitCode::refused, removed + "did not delete branch " + branch
+                                    + " or its configuration: " + error.message);
+  };
+  if (auto check = check_land_worktrees(main_git, *common_dir, branch, head, std::nullopt);
+      !check) {
+    return incomplete(check.error());
   }
+  if (auto deleted = main_git.update_ref_delete(ref, head); !deleted) {
+    return incomplete(deleted.error());
+  }
+
+  // Git compares the tip under the ref lock, but a checkout can claim the
+  // same tip without changing it. Recover only into a still-absent ref.
+  if (auto check = check_land_worktrees(main_git, *common_dir, branch, head, std::nullopt);
+      !check) {
+    auto restore = main_git.git({"update-ref", "--no-deref", ref, head, ""});
+    if (!restore) {
+      return err(ExitCode::refused, removed + "could not restore branch " + branch + " at " + head
+                                      + "; kept its configuration: " + check.error().message + "; "
+                                      + restore.error().message);
+    }
+    return err(ExitCode::refused, removed + "restored branch " + branch + " at " + head
+                                    + " and kept its configuration: " + check.error().message);
+  }
+  auto const lookup = main_git.run_raw({"show-ref", "--verify", "--quiet", ref});
+  if (lookup.timed_out || lookup.exit_code != 1) {
+    auto const reason = !lookup.timed_out && lookup.exit_code == 0
+                          ? branch + " was recreated"
+                          : "cannot verify removal of " + branch;
+    return err(ExitCode::refused, removed + reason + "; kept its configuration");
+  }
+  main_git.config_remove_section("branch." + branch);
   out << "pr:land: removed worktree " << slug << " and branch " << branch << '\n';
 
   // 4b. Close finished Herdr agent tabs that worked in this worktree (best effort, WARN only).

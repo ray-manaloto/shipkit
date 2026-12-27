@@ -900,12 +900,23 @@ auto preflight_retirement(GitClient const &git, ProcessRunner &runner,
 } // namespace
 
 auto GitClient::worktree_remove(std::filesystem::path const &wt_dir, bool force,
-                                std::ostream *land_output, bool force_live_tabs) const
-  -> Result<void> {
-  auto preflight = [&] { return preflight_retirement(*this, runner_, wt_dir, force); };
+                                std::ostream *land_output, bool force_live_tabs,
+                                std::function<Result<void>()> const &verify) const -> Result<void> {
+  auto preflight = [&]() -> Result<void> {
+    if (auto ready = preflight_retirement(*this, runner_, wt_dir, force); !ready) {
+      return ready;
+    }
+    return verify ? verify() : Result<void>{};
+  };
   if (auto guard = guard_worktree_removal(runner_, wt_dir, land_output, force_live_tabs, preflight);
       !guard) {
     return guard;
+  }
+  // A branch can move while we scan or retire tabs.
+  if (verify) {
+    if (auto ready = verify(); !ready) {
+      return ready;
+    }
   }
   std::vector<std::string> args{"worktree", "remove"};
   if (force) {
@@ -929,7 +940,8 @@ auto GitClient::branch_delete(std::string_view branch, bool force) const -> Resu
 
 auto GitClient::update_ref_delete(std::string_view ref, std::string_view old_val) const
   -> Result<void> {
-  auto out = git({"update-ref", "-d", std::string(ref), std::string(old_val)});
+  // Never follow a symbolic ref substituted for the branch we verified.
+  auto out = git({"update-ref", "--no-deref", "-d", std::string(ref), std::string(old_val)});
   if (!out.has_value()) {
     return std::unexpected(out.error());
   }

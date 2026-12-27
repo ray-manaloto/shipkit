@@ -156,6 +156,47 @@ void commit_file(shipkit::ProcessRunner &runner, std::filesystem::path const &re
   (void)git_cmd(runner, repo, {"commit", "-q", "-m", "add " + name});
 }
 
+auto merged_pr_response(shipkit::SystemProcessRunner &real_runner,
+                        shipkit::ProcessSpec const &request, std::string const &head,
+                        std::string const &merged_sha) -> shipkit::ProcessResult {
+  auto spec = request;
+  if (spec.argv.front() == "shipkit-land-gh") {
+    spec.argv.front() = "gh";
+  } else {
+    expect(spec.argv.front() != "gh");
+  }
+  if (spec.argv[0] == "ps") {
+    return {0, "1 0 S init\n", "", false};
+  }
+  if (spec.argv[0] == "hc" && spec.argv[1] == "ls") {
+    return {0, "[]", "", false};
+  }
+  if (spec.argv[0] != "gh") {
+    return real_runner.run(spec);
+  }
+  auto joined = shipkit::util::join(spec.argv, " ");
+  if (joined.find("repo view") != std::string::npos) {
+    expect(joined.find("autoMergeAllowed") == std::string::npos);
+    return {0, R"({"nameWithOwner":"ray-manaloto/demo","defaultBranchRef":{"name":"main"}})", "",
+            false};
+  }
+  if (spec.argv.size() == 3 && spec.argv[1] == "api" && spec.argv[2] == "repos/ray-manaloto/demo") {
+    return {0, R"({"allow_auto_merge":false})", "", false};
+  }
+  if (joined.find("pr list") != std::string::npos) {
+    return {0, R"([{"number":7}])", "", false};
+  }
+  if (joined.find("pr view") != std::string::npos) {
+    return {
+      0,
+      R"({"state":"MERGED","url":"https://github.com/ray-manaloto/demo/pull/7","headRefName":"wt/feat","baseRefName":"main","headRefOid":")"
+        + head + R"(","mergeCommit":{"oid":")" + merged_sha
+        + R"("},"commits":[{"committedDate":"1970-01-01T00:00:00Z"}],"autoMergeRequest":null})",
+      "", false};
+  }
+  return {0, "", "", false};
+}
+
 } // namespace
 
 suite shipkit_tests = [] {
@@ -1317,41 +1358,8 @@ jobs:
     (void)git_cmd(real_runner, main_repo, {"push", "-q", "origin", "main"});
     (void)git_cmd(real_runner, main_repo, {"reset", "--hard", "HEAD~1"});
 
-    runner.handler = [&](shipkit::ProcessSpec const &request) -> shipkit::ProcessResult {
-      auto spec = request;
-      if (spec.argv.front() == "shipkit-land-gh") {
-        spec.argv.front() = "gh";
-      } else {
-        expect(spec.argv.front() != "gh");
-      }
-      if (spec.argv[0] == "hc" && spec.argv[1] == "ls") {
-        return {0, "[]", "", false};
-      }
-      if (spec.argv[0] != "gh") {
-        return real_runner.run(spec);
-      }
-      auto joined = shipkit::util::join(spec.argv, " ");
-      if (joined.find("repo view") != std::string::npos) {
-        expect(joined.find("autoMergeAllowed") == std::string::npos);
-        return {0, R"({"nameWithOwner":"ray-manaloto/demo","defaultBranchRef":{"name":"main"}})",
-                "", false};
-      }
-      if (spec.argv.size() == 3 && spec.argv[1] == "api"
-          && spec.argv[2] == "repos/ray-manaloto/demo") {
-        return {0, R"({"allow_auto_merge":false})", "", false};
-      }
-      if (joined.find("pr list") != std::string::npos) {
-        return {0, R"([{"number":7}])", "", false};
-      }
-      if (joined.find("pr view") != std::string::npos) {
-        return {
-          0,
-          R"({"state":"MERGED","url":"https://github.com/ray-manaloto/demo/pull/7","headRefName":"wt/feat","baseRefName":"main","headRefOid":")"
-            + head + R"(","mergeCommit":{"oid":")" + merged_sha
-            + R"("},"commits":[{"committedDate":"1970-01-01T00:00:00Z"}],"autoMergeRequest":null})",
-          "", false};
-      }
-      return {0, "", "", false};
+    runner.handler = [&](shipkit::ProcessSpec const &request) {
+      return merged_pr_response(real_runner, request, head, merged_sha);
     };
 
     shipkit::PrLandOptions land_opts;
@@ -1363,6 +1371,9 @@ jobs:
     runner.tools_on_path.emplace_back("shipkit-land-gh");
     auto blocked = shipkit::run_pr_land(runner, land_opts, out, err_out);
     expect(!blocked.has_value() && blocked.error().code == shipkit::ExitCode::refused);
+    expect(!blocked && blocked.error().message.contains("no post-task-learn review"));
+    expect(std::filesystem::is_directory(feature));
+    expect(git_cmd(real_runner, main_repo, {"rev-parse", "refs/heads/wt/feat"}) == head);
 
     write_file(
       tmp.path / "state" / "agy-learn" / "reviews.jsonl",
@@ -1370,8 +1381,185 @@ jobs:
     auto landed = shipkit::run_pr_land(runner, land_opts, out, err_out);
     expect(landed.has_value()) << (landed.has_value() ? "" : landed.error().message);
     expect(!std::filesystem::exists(feature));
+    expect(git_cmd(real_runner, main_repo, {"branch", "--list", "wt/feat"}).empty());
     expect(
       std::filesystem::is_regular_file(main_repo / ".planning" / "plan-feat" / "task_plan.md"));
+  };
+
+  "pr land cleans up only the verified squash head"_test = [] {
+    TempDir tmp("shipkit-squash");
+    ScopedEnv git_no_sys("GIT_CONFIG_NOSYSTEM", "1");
+    ScopedEnv git_no_glob("GIT_CONFIG_GLOBAL", "/dev/null");
+    ScopedEnv xdg("XDG_STATE_HOME", (tmp.path / "state").string());
+    shipkit::SystemProcessRunner real;
+    auto const upstream = tmp.path / "upstream";
+    auto const source = tmp.path / "source";
+    (void)git_cmd(real, tmp.path, {"init", "-q", "-b", "main", upstream.string()});
+    commit_file(real, upstream, ".gitignore", ".planning/\nmise.local.toml\n");
+    (void)git_cmd(real, upstream, {"worktree", "add", "-q", "-b", "source", source.string()});
+    commit_file(real, source, "squashed.txt");
+    auto const head = git_cmd(real, source, {"rev-parse", "HEAD"});
+    (void)git_cmd(real, upstream, {"merge", "-q", "--squash", "source"});
+    (void)git_cmd(real, upstream, {"commit", "-q", "-m", "squash #7"});
+    auto const merged = git_cmd(real, upstream, {"rev-parse", "HEAD"});
+    commit_file(real, upstream, "unrelated.txt");
+    auto const later = git_cmd(real, upstream, {"rev-parse", "HEAD"});
+    expect(head != merged && merged != later);
+    write_file(
+      shipkit::reviews_ledger_path(),
+      R"({"plan_id":"plan-feat","outcome":"no_new_proposals","timestamp_unix_ns":1900000000000000000})"
+      "\n");
+
+    for (std::string const mode :
+         {"success", "advanced", "missing merge", "dirty", "locked", "occupied", "rebase", "bisect",
+          "update-refs", "moved during pull", "moved during scan", "switched", "moved at delete",
+          "new checkout", "failed rescan", "checkout at delete", "recreated",
+          "restore collision"}) {
+      bool const concurrent_checkout = mode == "checkout at delete" || mode == "restore collision";
+      bool const new_owner = mode == "recreated" || mode == "restore collision";
+      auto const root = tmp.path / mode;
+      auto const local = root / "local";
+      auto const topic = root / "topic";
+      auto const other = root / "other";
+      auto const plan = std::filesystem::path(".planning/plan-feat/task_plan.md");
+      auto const ref = "refs/heads/wt/feat";
+      (void)git_cmd(real, tmp.path, {"clone", "-q", upstream.string(), local.string()});
+      (void)git_cmd(real, local, {"worktree", "add", "-q", "-b", "wt/feat", topic.string(), head});
+      expect(git_cmd(real, topic, {"for-each-ref", "--format=%(upstream)", ref}).empty());
+      (void)git_cmd(real, topic, {"config", "branch.wt/feat.description", "land me"});
+      write_file(topic / "mise.local.toml", "[env]\nPLAN_ID = \"plan-feat\"\n");
+      write_file(topic / plan, "# squash plan\n");
+      std::string expected_tip = head;
+      auto advance = [&] {
+        (void)git_cmd(real, topic, {"commit", "-q", "--allow-empty", "-m", "new work"});
+        expected_tip = git_cmd(real, topic, {"rev-parse", "HEAD"});
+      };
+      if (mode == "advanced") {
+        advance();
+      } else if (mode == "dirty") {
+        write_file(topic / "untracked", "keep me\n");
+      } else if (mode == "locked") {
+        (void)git_cmd(real, local, {"worktree", "lock", topic.string()});
+      } else if (mode == "occupied") {
+        (void)git_cmd(real, local, {"worktree", "add", "-q", "--force", other.string(), "wt/feat"});
+      } else if (mode == "rebase" || mode == "bisect" || mode == "update-refs") {
+        (void)git_cmd(real, local, {"worktree", "add", "-q", "--detach", other.string(), head});
+        std::filesystem::path const admin =
+          git_cmd(real, other, {"rev-parse", "--absolute-git-dir"});
+        if (mode == "bisect") {
+          write_file(admin / "BISECT_START", "wt/feat\n");
+        } else if (mode == "update-refs") {
+          write_file(admin / "rebase-merge/update-refs",
+                     "refs/heads/wt/feat\n" + head + "\n" + later + "\n");
+        } else {
+          write_file(admin / "rebase-merge/head-name", "refs/heads/wt/feat\n");
+        }
+      }
+
+      MockRunner runner;
+      bool removed = false;
+      auto recreate = [&] {
+        (void)git_cmd(real, local, {"update-ref", ref, later, ""});
+        (void)git_cmd(real, local, {"config", "branch.wt/feat.description", "new owner"});
+        expected_tip = later;
+      };
+      runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+        auto const &args = spec.argv;
+        if (args[0] == "ps" && mode == "moved during scan" && expected_tip == head) {
+          advance();
+        }
+        if (args[0] == "git" && args.size() >= 5 && args[1] == "-C") {
+          // The pull carries a per-command Git configuration override.
+          bool const pulling = std::find(args.begin(), args.end(), "pull") != args.end();
+          if (pulling && mode == "moved during pull") {
+            advance();
+          } else if (pulling && mode == "switched") {
+            (void)git_cmd(real, topic, {"switch", "-q", "-c", "wt/replacement"});
+          } else if (args[3] == "worktree" && args[4] == "remove") {
+            auto result = real.run(spec);
+            removed = result.exit_code == 0;
+            if (removed && mode == "new checkout") {
+              (void)git_cmd(real, local, {"worktree", "add", "-q", other.string(), "wt/feat"});
+            }
+            return result;
+          } else if (removed && args[3] == "worktree" && args[4] == "list"
+                     && mode == "failed rescan") {
+            return {1, "", "unavailable", false};
+          } else if (args[3] == "update-ref" && mode == "moved at delete") {
+            (void)git_cmd(real, local, {"update-ref", ref, later, head});
+            expected_tip = later;
+          } else if (args[3] == "update-ref"
+                     && std::find(args.begin(), args.end(), "-d") != args.end()) {
+            if (concurrent_checkout) {
+              (void)git_cmd(real, local, {"worktree", "add", "-q", other.string(), "wt/feat"});
+            } else if (mode == "recreated") {
+              auto result = real.run(spec);
+              expect(result.exit_code == 0);
+              recreate();
+              return result;
+            }
+          } else if (args[3] == "update-ref" && mode == "restore collision") {
+            recreate();
+          }
+        }
+        return merged_pr_response(real, spec, head, mode == "missing merge" ? head : merged);
+      };
+      shipkit::PrLandOptions opts;
+      opts.cwd = topic;
+      opts.no_herdr_tidy = true;
+      opts.no_audit_warn = true;
+      std::ostringstream out, errors;
+      auto landed = shipkit::run_pr_land(runner, opts, out, errors);
+      bool const late = mode == "moved at delete" || mode == "new checkout"
+                        || mode == "failed rescan" || concurrent_checkout || new_owner;
+      expect(removed == (mode == "success" || late)) << mode;
+      expect(std::filesystem::exists(topic) == !removed) << mode;
+      std::string saved;
+      std::getline(std::ifstream((removed ? local : topic) / plan), saved);
+      expect(saved == "# squash plan") << mode;
+      auto review = shipkit::has_review_for_land(shipkit::reviews_ledger_path(), "plan-feat",
+                                                 "feat", "1970-01-01T00:00:00Z");
+      expect(review && *review) << mode;
+      auto const tip = git_cmd(real, local, {"for-each-ref", "--format=%(objectname)", ref});
+      if (mode == "success") {
+        expect(landed && landed->merge_commit == merged) << (landed ? "" : landed.error().message);
+        expect(git_cmd(real, local, {"rev-parse", "HEAD"}) == later);
+        expect(tip.empty());
+        shipkit::GitClient git(real, local);
+        expect(!git.ok({"config", "--get", "branch.wt/feat.description"}));
+      } else {
+        expect(!landed && landed.error().code == shipkit::ExitCode::refused) << mode;
+        if (mode.starts_with("moved") || mode == "advanced") {
+          expect(expected_tip != head) << mode;
+        }
+        if (mode == "missing merge") {
+          expect(!landed && landed.error().message.contains("is not on main")) << mode;
+        } else if (mode == "advanced") {
+          expect(!landed && landed.error().message.contains("extra commits")) << mode;
+        } else if (mode == "switched" || mode == "moved during pull"
+                   || mode == "moved during scan") {
+          expect(!landed && landed.error().message.contains("no longer on wt/feat")) << mode;
+        } else if (mode == "rebase" || mode == "bisect" || mode == "update-refs") {
+          expect(!landed && landed.error().message.contains("is in use by")) << mode;
+        }
+        expect(tip == expected_tip) << mode;
+        expect(git_cmd(real, local, {"config", "--get", "branch.wt/feat.description"})
+               == (new_owner ? "new owner" : "land me"))
+          << mode;
+        if (late) {
+          auto const detail = mode == "restore collision"    ? "could not restore branch wt/feat"
+                              : mode == "checkout at delete" ? "restored branch wt/feat"
+                              : mode == "recreated"          ? "wt/feat was recreated"
+                                                             : "did not delete branch wt/feat";
+          expect(!landed && landed.error().message.contains("removed worktree")
+                 && landed.error().message.contains(detail))
+            << mode;
+        }
+        if (mode == "occupied" || mode == "new checkout" || concurrent_checkout) {
+          expect(git_cmd(real, other, {"rev-parse", "HEAD"}) == expected_tip) << mode;
+        }
+      }
+    }
   };
 
   "detect_repo reads allow_auto_merge from rest api and rejects unknown fields"_test = [] {
@@ -1432,7 +1620,7 @@ jobs:
                        "test \"$*\" = 'stdin --no-banner --redact "
                      + flag
                      + "' || exit 126\n"
-                       "while IFS= read -r line; do\n"
+                       "while IFS= read -r line || [ -n \"$line\" ]; do\n"
                        "  case \"$line\" in\n"
                        "    fixture-command) command_seen=yes ;;\n"
                        "    PLAN_ID=deny) echo 'private scanner diagnostic' >&2; exit 1 ;;\n"
