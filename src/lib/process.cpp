@@ -191,6 +191,38 @@ auto build_env(bool landing, std::vector<std::string> const &unset_env,
   return out;
 }
 
+auto scan_handoff(ProcessRunner &runner, std::string input) -> bool {
+  // Some proxy passwords do not resemble tokens. Reject URL userinfo independently.
+  for (auto pos = input.find("://"); pos != std::string::npos; pos = input.find("://", pos + 3)) {
+    auto start = pos + 3;
+    auto end = input.find_first_of("/?# \r\n\t", start);
+    if (input.substr(start, end - start).contains('@')) {
+      return false;
+    }
+  }
+
+  // Betterleaks 2 renamed the option that prevents inline scan exemptions.
+  // Select it before scanning so a finding can never trigger a fallback.
+  ProcessSpec check;
+  check.timeout = std::chrono::seconds{10};
+  check.argv = {"betterleaks", "version"};
+  auto const version = runner.run(check);
+  if (version.exit_code != 0) {
+    return false;
+  }
+  auto const text = util::trim(version.stdout_str);
+  check.argv = {"betterleaks", "stdin", "--no-banner", "--redact"};
+  if (text.starts_with("2.")) {
+    check.argv.emplace_back("--no-allow-signatures");
+  } else if (text.starts_with("1.")) {
+    check.argv.emplace_back("--ignore-gitleaks-allow");
+  } else {
+    return false;
+  }
+  check.stdin_data = std::move(input);
+  return runner.run(check).exit_code == 0;
+}
+
 } // namespace
 
 auto SystemProcessRunner::find_in_path(std::string_view exe) const
@@ -258,22 +290,7 @@ auto SystemProcessRunner::run(ProcessSpec const &spec) -> ProcessResult {
 
   auto env_storage = build_env(landing_, spec.unset_env, spec.set_env);
   if (landing_ && spec.argv.size() > 1 && spec.argv[0] == "hc" && spec.argv[1] == "run") {
-    ProcessSpec check;
-    check.argv = {"betterleaks", "stdin", "--no-banner", "--redact", "--ignore-gitleaks-allow"};
-    check.stdin_data = util::join(spec.argv, "\n") + "\n" + util::join(env_storage, "\n");
-    check.timeout = std::chrono::seconds{10};
-    // Some proxy passwords do not resemble tokens. Reject URL userinfo independently.
-    bool authenticated_url = false;
-    for (auto pos = check.stdin_data.find("://"); pos != std::string::npos;
-         pos = check.stdin_data.find("://", pos + 3)) {
-      auto start = pos + 3;
-      auto end = check.stdin_data.find_first_of("/?# \r\n\t", start);
-      if (check.stdin_data.substr(start, end - start).contains('@')) {
-        authenticated_url = true;
-        break;
-      }
-    }
-    if (authenticated_url || run(check).exit_code != 0) {
+    if (!scan_handoff(*this, util::join(spec.argv, "\n") + "\n" + util::join(env_storage, "\n"))) {
       res.stderr_str = "refused unverified Herdr handoff arguments or environment";
       return res;
     }
