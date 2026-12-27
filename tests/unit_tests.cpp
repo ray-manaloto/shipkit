@@ -93,6 +93,11 @@ void write_file(std::filesystem::path const &p, std::string_view content) {
   ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
 }
 
+void write_script(std::filesystem::path const &p, std::string_view body) {
+  write_file(p, std::string("#!/bin/sh\n") + std::string(body));
+  std::filesystem::permissions(p, std::filesystem::perms::owner_all);
+}
+
 class MockRunner final : public shipkit::ProcessRunner {
 public:
   using Handler = std::function<shipkit::ProcessResult(shipkit::ProcessSpec const &)>;
@@ -1593,6 +1598,51 @@ jobs:
     expect(runner.recorded.size() == std::size_t{1});
   };
 
+  "self-land verifies the handoff with either Betterleaks CLI"_test = [] {
+    TempDir tmp("shipkit-scan");
+    ScopedEnv path("PATH", tmp.path.string());
+    ScopedEnv home("HOME", tmp.path.string());
+    shipkit::SystemProcessRunner runner(true);
+    shipkit::ProcessSpec request;
+    request.argv = {"hc", "run", "fixture-command"};
+    auto const scanner = tmp.path / "betterleaks";
+    write_script(tmp.path / "hc", "echo dispatched\n");
+    auto refused = [&] {
+      auto res = runner.run(request);
+      expect(res.exit_code != 0);
+      expect(res.stdout_str.empty());
+      expect(res.stderr_str == "refused unverified Herdr handoff arguments or environment");
+    };
+    auto exercise = [&](std::string const &version, std::string const &flag) {
+      write_script(scanner,
+                   "if [ \"$1\" = version ]; then echo " + version
+                     + "; exit 0; fi\n"
+                       "test \"$*\" = 'stdin --no-banner --redact "
+                     + flag
+                     + "' || exit 126\n"
+                       "while IFS= read -r line; do\n"
+                       "  case \"$line\" in\n"
+                       "    fixture-command) command_seen=yes ;;\n"
+                       "    PLAN_ID=deny) echo 'private scanner diagnostic' >&2; exit 1 ;;\n"
+                       "  esac\n"
+                       "done\n"
+                       "test \"$command_seen\" = yes\n");
+      ScopedEnv allowed("PLAN_ID", "safe");
+      auto res = runner.run(request);
+      expect(res.exit_code == 0);
+      expect(res.stdout_str == "dispatched\n");
+      ScopedEnv denied("PLAN_ID", "deny");
+      refused();
+    };
+    exercise("1.10.1", "--ignore-gitleaks-allow");
+    exercise("2.0.3", "--no-allow-signatures");
+    // A successful scan cannot compensate for an unreadable or unsupported version.
+    write_script(scanner, "if [ \"$1\" = version ]; then echo unknown; fi\nexit 0\n");
+    refused();
+    write_script(scanner, "if [ \"$1\" = version ]; then echo 2.0.3; exit 7; fi\nexit 0\n");
+    refused();
+  };
+
   "process stderr line callback cancels the child cleanly"_test = [] {
     shipkit::SystemProcessRunner runner;
     shipkit::ProcessSpec spec;
@@ -1727,13 +1777,9 @@ jobs:
     (void)git_cmd(runner, tmp.path, {"init", "-q", "-b", "main", repo.string()});
     (void)git_cmd(runner, repo, {"remote", "add", "origin", origin.string()});
     commit_file(runner, repo, "README");
-    auto script = [](std::filesystem::path const &p, std::string_view body) {
-      write_file(p, std::string("#!/bin/sh\n") + std::string(body));
-      std::filesystem::permissions(p, std::filesystem::perms::owner_all);
-    };
     shipkit::GitClient git(runner, repo);
     auto const local_hook = repo / ".git" / "hooks" / "pre-push";
-    script(local_hook, "echo first-hook-line >&2\necho last-hook-line >&2\nexit 7\n");
+    write_script(local_hook, "echo first-hook-line >&2\necho last-hook-line >&2\nexit 7\n");
     auto by_hook = git.push_head("origin", "wt/x");
     expect(!by_hook.has_value());
     if (!by_hook.has_value()) {
@@ -1744,9 +1790,10 @@ jobs:
     }
     // A long hook output: only its end is shown, redacted; the whole goes to a private file.
     std::string const token = std::string("gh") + "p_" + "1234567890abcdefghijklmnop";
-    script(local_hook, "i=1\nwhile [ $i -le 30 ]; do echo \"hook-line-$i.\" >&2; i=$((i+1)); done\n"
-                       "echo 'found "
-                         + token + "' >&2\nexit 3\n");
+    write_script(local_hook,
+                 "i=1\nwhile [ $i -le 30 ]; do echo \"hook-line-$i.\" >&2; i=$((i+1)); done\n"
+                 "echo 'found "
+                   + token + "' >&2\nexit 3\n");
     auto noisy = git.push_head("origin", "wt/x");
     expect(!noisy.has_value());
     if (!noisy.has_value()) {
@@ -1773,7 +1820,7 @@ jobs:
     for (int i = 0; i < 300; ++i) {
       wide += "\xC3\xA9";
     }
-    script(local_hook, "echo '" + wide + "' >&2\nexit 3\n");
+    write_script(local_hook, "echo '" + wide + "' >&2\nexit 3\n");
     auto cut = git.push_head("origin", "wt/x");
     expect(!cut.has_value());
     if (!cut.has_value()) {
@@ -1782,7 +1829,7 @@ jobs:
     }
     std::filesystem::remove(local_hook);
     auto const server_hook = origin / "hooks" / "pre-receive";
-    script(server_hook, "echo branch-is-protected >&2\nexit 1\n");
+    write_script(server_hook, "echo branch-is-protected >&2\nexit 1\n");
     auto by_remote = git.push_head("origin", "wt/x");
     expect(!by_remote.has_value());
     if (!by_remote.has_value()) {

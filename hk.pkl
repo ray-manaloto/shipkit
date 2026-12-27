@@ -1,16 +1,16 @@
-// hk-config v1.2.0 — pinned to immutable commit SHA.
+// hk-config v3.0.0 — pin both imports to the same commit.
 amends
-  "https://raw.githubusercontent.com/ray-manaloto/hk-config/be984a17e01d35b1984f07238c1b299a03032e4a/presets.pkl"
+  "hk:/git/github.com/ray-manaloto/hk-config@7e2e6552f3bb9657499b6fec8488d5c9bb821356/presets.pkl"
 
+import "hk:/Builtins.pkl"
 import
-  "https://raw.githubusercontent.com/ray-manaloto/hk-config/be984a17e01d35b1984f07238c1b299a03032e4a/helpers.pkl"
-import "package://github.com/jdx/hk/releases/download/v2.14.0/hk@2.14.0#/Builtins.pkl"
+  "hk:/git/github.com/ray-manaloto/hk-config@7e2e6552f3bb9657499b6fec8488d5c9bb821356/helpers.pkl"
 
 recheck_after_fix = true
 
 env { ["GIT_OPTIONAL_LOCKS"] = "0" }
 
-local const buildExcludes = List("build/**", "vcpkg_installed/**", ".mise/**", "mise.lock")
+local const buildExcludes = List("build/**", "vcpkg_installed/**", ".venv/**")
 
 local const cxxGlob =
   List(
@@ -51,18 +51,35 @@ local const fastSteps: Mapping<String, Step | Group> = (picked) {
   ["clang-format"] = (Builtins.clang_format) {
     glob = cxxGlob
     exclude = buildExcludes
+    check = new CommandSpec {
+      command = "uv run --locked clang-format --dry-run -Werror {{files}}"
+      effect = "read"
+    }
+    fix = new CommandSpec {
+      command = "uv run --locked clang-format -i {{files}}"
+      effect = "write"
+    }
   }
   ["cpp-lint"] = (Builtins.cpp_lint) {
     glob = cxxGlob
     exclude = buildExcludes
-    check = new CommandSpec { command = "cpplint --config=.cpplint {{files}}"; effect = "read" }
+    check = new CommandSpec {
+      command = "uv run --locked cpplint --config=.cpplint {{files}}"
+      effect = "read"
+    }
   }
   ["gersemi"] = new Step {
     glob = List("**/CMakeLists.txt", "**/*.cmake")
     exclude = buildExcludes + List("ports/**", "triplets/**")
     batch = true
-    check = new CommandSpec { command = "gersemi --check {{files}}"; effect = "read" }
-    fix = new CommandSpec { command = "gersemi --in-place {{files}}"; effect = "write" }
+    check = new CommandSpec {
+      command = "uv run --locked gersemi --check {{files}}"
+      effect = "read"
+    }
+    fix = new CommandSpec {
+      command = "uv run --locked gersemi --in-place {{files}}"
+      effect = "write"
+    }
   }
   ["betterleaks"] = (betterleaksStep) {
     exclude = (betterleaksStep.exclude ?? List()) + buildExcludes
@@ -131,7 +148,7 @@ hooks {
   ["commit-msg"] {
     steps {
       ["typos-msg"] = new Step {
-        check = "typos {{ commit_msg_file }}"
+        check = "typos --config .typos.toml {{ commit_msg_file }}"
       }
     }
   }

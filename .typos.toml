@@ -1,3 +1,4 @@
+#:schema https://raw.githubusercontent.com/crate-ci/typos/master/config.schema.json
 #:tombi schema.strict = false
 
 [files]
@@ -31,6 +32,7 @@ extend-ignore-re = ["`[0-9a-f]{7,40}`"]
 "rumdl" = "rumdl"
 "typos" = "typos"
 "jactionlint" = "jactionlint"
+"arbitre" = "arbitre"
 "zizmor" = "zizmor"
 "agnix" = "agnix"
 "asan" = "asan"

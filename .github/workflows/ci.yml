@@ -40,12 +40,15 @@ jobs:
           git config --global --add safe.directory "${WORKSPACE}"
           echo "MISE_TRUSTED_CONFIG_PATHS=${WORKSPACE}" >> "${GITHUB_ENV}"
       - name: Set up mise tools
-        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        uses: $/.github/actions/setup-tools
         with:
-          version: 2026.11.14
-          install_args: --locked
-          cache_save: ${{ github.ref == 'refs/heads/main' }}
+          tools: >-
+            arbitre aube betterleaks ghalint github:agent-sh/agnix hk node oxfmt
+            pinact pkl ripgrep rumdl shellcheck shfmt tombi typos uv zizmor
       - name: Validate and run hk checks
+        env:
+          # pinact resolves action tags through the GitHub API.
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           hk validate
           hk check --all
@@ -73,11 +76,7 @@ jobs:
           git config --global --add safe.directory "${WORKSPACE}"
           echo "MISE_TRUSTED_CONFIG_PATHS=${WORKSPACE}" >> "${GITHUB_ENV}"
       - name: Set up mise tools
-        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
-        with:
-          version: 2026.11.14
-          install_args: --locked
-          cache_save: ${{ github.ref == 'refs/heads/main' }}
+        uses: $/.github/actions/setup-tools
       - name: Build and test with GCC 16
         run: |
           VCPKG_ROOT="$(mise exec -- printenv VCPKG_ROOT)"
@@ -101,11 +100,7 @@ jobs:
           WORKSPACE: ${{ github.workspace }}
         run: echo "MISE_TRUSTED_CONFIG_PATHS=${WORKSPACE}" >> "${GITHUB_ENV}"
       - name: Set up mise tools
-        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
-        with:
-          version: 2026.11.14
-          install_args: --locked
-          cache_save: ${{ github.ref == 'refs/heads/main' }}
+        uses: $/.github/actions/setup-tools
       - name: Ensure Linux build dependencies
         run: |
           if ! command -v g++-14 >/dev/null 2>&1; then
@@ -142,11 +137,7 @@ jobs:
           WORKSPACE: ${{ github.workspace }}
         run: echo "MISE_TRUSTED_CONFIG_PATHS=${WORKSPACE}" >> "${GITHUB_ENV}"
       - name: Set up mise tools
-        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
-        with:
-          version: 2026.11.14
-          install_args: --locked
-          cache_save: ${{ github.ref == 'refs/heads/main' }}
+        uses: $/.github/actions/setup-tools
       - name: Build, test, and verify AppleClang linking
         run: |
           VCPKG_ROOT="$(mise exec -- printenv VCPKG_ROOT)"
