@@ -1,10 +1,10 @@
-// hk-config v3.0.0 — pin both imports to the same commit.
+// hk-config v3.2.1 — pin both imports to the same commit.
 amends
-  "hk:/git/github.com/ray-manaloto/hk-config@7e2e6552f3bb9657499b6fec8488d5c9bb821356/presets.pkl"
+  "hk:/git/github.com/ray-manaloto/hk-config@3dd72e7212b6592797c04aa07b8301471db7b430/presets.pkl"
 
 import "hk:/Builtins.pkl"
 import
-  "hk:/git/github.com/ray-manaloto/hk-config@7e2e6552f3bb9657499b6fec8488d5c9bb821356/helpers.pkl"
+  "hk:/git/github.com/ray-manaloto/hk-config@3dd72e7212b6592797c04aa07b8301471db7b430/helpers.pkl"
 
 recheck_after_fix = true
 
@@ -144,6 +144,12 @@ hooks {
     fix = true
     stash = "git"
     steps = fastSteps
+  }
+  // Compares the pushed commits with main, so it has nothing to do in the other hooks.
+  ["pre-push"] {
+    steps {
+      ["script-reuse"] = helpers.lintSteps()["script-reuse"]
+    }
   }
   ["commit-msg"] {
     steps {
