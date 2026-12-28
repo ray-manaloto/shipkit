@@ -259,7 +259,7 @@ auto run_pr_land(ProcessRunner &runner, PrLandOptions const &opts, std::ostream 
     err_out << "pr:land: WARNING: landing " << slug << " without a recorded learn review\n";
   }
 
-  // 3. Fast-forward the main checkout and confirm the merge commit is on it.
+  // 3. Fast-forward the base branch and confirm the merge commit is on it.
   // Each linked worktree resolves the same Git directory. The kernel releases
   // the lock if a landing process exits during fast-forward or cleanup.
   auto common_dir = git.common_dir();
@@ -280,41 +280,43 @@ auto run_pr_land(ProcessRunner &runner, PrLandOptions const &opts, std::ostream 
   }
   GitClient main_git(runner, main_root);
 
-  auto main_branch = main_git.current_branch();
-  if (!main_branch.has_value() || *main_branch != base_branch) {
-    return err(ExitCode::refused,
-               "main checkout " + main_root.string() + " is not on " + base_branch);
+  auto const base_ref = "refs/heads/" + base_branch;
+  auto main_branch = main_git.git({"symbolic-ref", "--quiet", "HEAD"});
+  if (!main_branch || !main_branch->starts_with("refs/heads/")) {
+    return err(ExitCode::refused, "cannot determine the main checkout's branch");
   }
-  auto main_dirty = main_git.status_porcelain(false);
-  if (!main_dirty.has_value() || !util::trim(*main_dirty).empty()) {
-    return err(ExitCode::refused, "main checkout has uncommitted tracked changes");
-  }
-  if (auto pull_res = main_git.pull_ff_only("origin", base_branch); !pull_res.has_value()) {
-    if (pull_res.error().code == ExitCode::timeout) {
-      return std::unexpected(pull_res.error());
+  bool const on_base = *main_branch == base_ref;
+  if (on_base) {
+    auto main_dirty = main_git.status_porcelain(false);
+    if (!main_dirty || !util::trim(*main_dirty).empty()) {
+      return err(ExitCode::refused, "main checkout has uncommitted tracked changes");
     }
-    return err(pull_res.error().code, "could not fast-forward " + main_root.string() + " to origin/"
-                                        + base_branch + ": " + pull_res.error().message);
   }
-  auto main_head = main_git.rev_parse("HEAD");
+  auto updated = on_base ? main_git.pull_ff_only("origin", base_branch)
+                         : main_git.fetch_ff_only("origin", base_branch);
+  if (!updated) {
+    return err(updated.error().code, "could not fast-forward " + base_branch + " to origin/"
+                                       + base_branch + ": " + updated.error().message);
+  }
+  auto main_head = main_git.rev_parse(base_ref);
   if (!main_head.has_value()) {
-    return err(ExitCode::refused, "could not resolve " + base_branch + " HEAD after the pull");
+    return err(ExitCode::refused, "could not resolve " + base_ref + " after the update");
   }
   auto origin_head = main_git.rev_parse("refs/remotes/origin/" + base_branch);
   if (!origin_head.has_value()) {
-    return err(ExitCode::refused, "could not resolve origin/" + base_branch + " after the pull");
+    return err(ExitCode::refused, "could not resolve origin/" + base_branch + " after the update");
   }
   if (*main_head != *origin_head) {
     auto ahead = main_git.log_oneline(*origin_head + ".." + *main_head);
     if (!ahead.has_value()) {
       return err(ExitCode::refused, base_branch + " does not match origin/" + base_branch
-                                      + " after the pull and could not list local commits");
+                                      + " after the update and could not list local commits");
     }
     return err(ExitCode::refused, base_branch + " does not match origin/" + base_branch
-                                    + " after the pull. Local commits absent from origin/"
+                                    + " after the update. Local commits absent from origin/"
                                     + base_branch + ":\n" + *ahead);
   }
-  auto and_res = main_git.is_ancestor_checked(pr.merge_commit_oid, "HEAD");
+  auto and_res = main_git.is_ancestor_checked(pr.merge_commit_oid, *main_head);
   if (!and_res.has_value()) {
     return std::unexpected(and_res.error());
   }
@@ -322,7 +324,7 @@ auto run_pr_land(ProcessRunner &runner, PrLandOptions const &opts, std::ostream 
     return err(ExitCode::refused, "merge commit "
                                     + pr.merge_commit_oid.substr(
                                       0, std::min<std::size_t>(7, pr.merge_commit_oid.size()))
-                                    + " is not on " + base_branch + " after the pull");
+                                    + " is not on " + base_branch + " after the update");
   }
   out << "pr:land: #" << pr_number << " merged as "
       << pr.merge_commit_oid.substr(0, std::min<std::size_t>(7, pr.merge_commit_oid.size())) << "; "
@@ -340,59 +342,67 @@ auto run_pr_land(ProcessRunner &runner, PrLandOptions const &opts, std::ostream 
   report.plan_id = plan_id;
 
   // 3a. Optional repo-specific land:post hook (clean env, warn-only).
-  auto main_cfg = load_repo_config(main_root);
-  if (!main_cfg.has_value()) {
-    std::string w = "pr:land: WARNING: invalid main .shipkit.toml: " + main_cfg.error().message;
+  if (!on_base) {
+    std::string w =
+      "pr:land: WARNING: skipping land:post because the main checkout is on another branch";
     err_out << w << '\n';
     report.warnings.push_back(std::move(w));
-  }
-  std::string land_post = main_cfg.has_value() ? main_cfg->land_post_hook : std::string{};
-  if (land_post.empty()) {
-    if (auto disc = discover_mise_hook(runner, main_root, {"pr:land:post", "land:post"});
-        disc.has_value()) {
-      land_post = *disc;
-    }
-  }
-  if (!land_post.empty()) {
-    ProcessSpec hook_spec;
-    hook_spec.argv = {"sh", "-c", land_post};
-    hook_spec.cwd = main_root;
-    hook_spec.unset_env = {
-      "VIRTUAL_ENV",
-      "DOTFILES_DOCTOR_SCOPE",
-      "MISE_PROJECT_ROOT",
-      "MISE_CONFIG_ROOT",
-    };
-    hook_spec.set_env = {
-      {"MISE_YES", "1"},
-      {"SHIPKIT_REPO", report.repo},
-      {"SHIPKIT_MAIN_ROOT", main_root.string()},
-      {"SHIPKIT_BASE", base_branch},
-      {"SHIPKIT_PR_NUMBER", std::to_string(pr_number)},
-      {"SHIPKIT_MERGE_COMMIT", pr.merge_commit_oid},
-    };
-    hook_spec.timeout = std::chrono::seconds{600};
-    hook_spec.stream_output = opts.stream_output;
-    auto hres = runner.run(hook_spec);
-    if (hres.exit_code != 0) {
-      std::string w = "pr:land: WARNING: land:post hook failed (rc "
-                      + std::to_string(hres.exit_code) + "); the land already happened";
+  } else {
+    auto main_cfg = load_repo_config(main_root);
+    if (!main_cfg.has_value()) {
+      std::string w = "pr:land: WARNING: invalid main .shipkit.toml: " + main_cfg.error().message;
       err_out << w << '\n';
       report.warnings.push_back(std::move(w));
     }
+    std::string land_post = main_cfg.has_value() ? main_cfg->land_post_hook : std::string{};
+    if (land_post.empty()) {
+      if (auto disc = discover_mise_hook(runner, main_root, {"pr:land:post", "land:post"});
+          disc.has_value()) {
+        land_post = *disc;
+      }
+    }
+    if (!land_post.empty()) {
+      ProcessSpec hook_spec;
+      hook_spec.argv = {"sh", "-c", land_post};
+      hook_spec.cwd = main_root;
+      hook_spec.unset_env = {
+        "VIRTUAL_ENV",
+        "DOTFILES_DOCTOR_SCOPE",
+        "MISE_PROJECT_ROOT",
+        "MISE_CONFIG_ROOT",
+      };
+      hook_spec.set_env = {
+        {"MISE_YES", "1"},
+        {"SHIPKIT_REPO", report.repo},
+        {"SHIPKIT_MAIN_ROOT", main_root.string()},
+        {"SHIPKIT_BASE", base_branch},
+        {"SHIPKIT_PR_NUMBER", std::to_string(pr_number)},
+        {"SHIPKIT_MERGE_COMMIT", pr.merge_commit_oid},
+      };
+      hook_spec.timeout = std::chrono::seconds{600};
+      hook_spec.stream_output = opts.stream_output;
+      auto hres = runner.run(hook_spec);
+      if (hres.exit_code != 0) {
+        std::string w = "pr:land: WARNING: land:post hook failed (rc "
+                        + std::to_string(hres.exit_code) + "); the land already happened";
+        err_out << w << '\n';
+        report.warnings.push_back(std::move(w));
+      }
+    }
   }
 
-  // 4. Preserve git-ignored plan files, then remove the worktree and branch.
+  // 4. Preserve plans outside an unrelated checkout, then remove the worktree and branch.
   auto const norm_wt_path = util::normalize_path(wt_path);
   {
     std::error_code ec;
     auto const plan_src = wt_path / ".planning" / plan_id;
     if (!plan_id.empty() && std::filesystem::is_directory(plan_src, ec) && !ec) {
-      auto dst_dir = main_root / ".planning" / plan_id;
-      std::filesystem::create_directories(main_root / ".planning", ec);
+      auto const archive = (on_base ? main_root : *common_dir) / ".planning";
+      auto const dst_dir = archive / plan_id;
+      std::filesystem::create_directories(archive, ec);
       if (ec) {
-        return err(ExitCode::refused, "could not create " + (main_root / ".planning").string()
-                                        + "; worktree left in place");
+        return err(ExitCode::refused,
+                   "could not create " + archive.string() + "; worktree left in place");
       }
       if (auto copied = util::copy_plan_tree(plan_src, dst_dir); !copied.has_value()) {
         return err(ExitCode::refused, "could not copy .planning/" + plan_id + " to "
