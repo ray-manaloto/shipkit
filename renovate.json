@@ -10,6 +10,11 @@
       "description": "shipkit's CI is a release gate, not a merge queue: every update waits for the local checks and a manual merge. The preset's :automergeMinor and :automergeDigest rules would override the top-level automerge:false, so this catch-all rule restates it.",
       "matchPackageNames": ["*"],
       "automerge": false
+    },
+    {
+      "description": "vcpkg baseline and overlay port pins are updated by mise upgrade --pr; keep Renovate off them so only one updater writes each pin.",
+      "matchFileNames": ["vcpkg.json", "vcpkg-configuration.json", "ports/**"],
+      "enabled": false
     }
   ]
 }

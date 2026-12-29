@@ -13,6 +13,28 @@ lockfile_mode = "merge"
 lockfile_platforms = ["linux-arm64", "linux-x64", "macos-arm64"]
 minimum_release_age = "24h"
 
+[deps.vcpkg-baseline.upgrade]
+files = ["vcpkg.json", "vcpkg-configuration.json"]
+plan = 'cmake -P "$MISE_DEPS_ROOT/cmake/vcpkg-upgrade.cmake" plan'
+apply = 'cmake -P "$MISE_DEPS_ROOT/cmake/vcpkg-upgrade.cmake" apply'
+
+[deps.vcpkg-ut.upgrade]
+files = ["ports/ut/vcpkg.json", "ports/ut/portfile.cmake"]
+plan = 'cmake -P "$MISE_DEPS_ROOT/cmake/vcpkg-upgrade.cmake" plan'
+apply = 'cmake -P "$MISE_DEPS_ROOT/cmake/vcpkg-upgrade.cmake" apply'
+
+[upgrade_prs]
+automerge = false
+minimum_release_age = "1h"
+
+[upgrade_prs.groups.vcpkg-baseline]
+vcpkg-baseline = ["*"]
+breaking = "separate"
+
+[upgrade_prs.groups.vcpkg-ut]
+vcpkg-ut = ["*"]
+breaking = "separate"
+
 [tasks.check]
 description = "Run all hk lint/hygiene checks"
 run = "hk check --all"

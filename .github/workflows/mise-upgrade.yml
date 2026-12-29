@@ -1,0 +1,70 @@
+# Daily vcpkg baseline and overlay port update PRs via `mise upgrade --pr` (dotfiles-v2 #1727).
+# Uses the workflow's default GITHUB_TOKEN today because no GitHub App token, auto-merge, or
+# required-check rulesets are enabled on this repo yet. PRs opened with GITHUB_TOKEN do not
+# trigger pull_request workflows and require "Allow GitHub Actions to create and approve pull
+# requests" in repository settings; switch to a keyless GitHub App token once the owner approves it.
+name: mise-upgrade
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+    inputs:
+      group:
+        description: Optional single group name (vcpkg-baseline or vcpkg-ut)
+        required: false
+        default: ""
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  upgrade:
+    name: Open vcpkg upgrade pull requests
+    if: ${{ github.repository == 'ray-manaloto/shipkit' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      contents: write # Push mise/upgrade-* branches for vcpkg baseline and overlay port updates
+      pull-requests: write # Open and update vcpkg upgrade pull requests
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Trust checkout for git and mise
+        env:
+          WORKSPACE: ${{ github.workspace }}
+        run: |
+          git config --global --add safe.directory "${WORKSPACE}"
+          echo "MISE_TRUSTED_CONFIG_PATHS=${WORKSPACE}" >> "${GITHUB_ENV}"
+      - name: Set up mise tools
+        uses: $/.github/actions/setup-tools
+        with:
+          tools: cmake
+      - name: Expose locked cmake to provider subprocesses
+        run: |
+          tool_dir="$(mktemp -d)"
+          cmake_bin="$(mise which cmake)"
+          ln -s "${cmake_bin}" "${tool_dir}/cmake"
+          echo "${tool_dir}" >> "${GITHUB_PATH}"
+      - name: Open or update vcpkg upgrade pull requests
+        env:
+          MISE_EXPERIMENTAL: "1"
+          MISE_NO_HOOKS: "1"
+          GITHUB_TOKEN: ${{ github.token }}
+          DEPS_UPGRADE_READ_TOKEN: ${{ github.token }}
+          GROUP: ${{ inputs.group }}
+        run: |
+          args=(upgrade --pr)
+          if [[ -n "${GROUP}" ]]; then
+            args+=(--group "${GROUP}")
+          fi
+          mise "${args[@]}"
