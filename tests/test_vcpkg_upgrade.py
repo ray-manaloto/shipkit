@@ -745,14 +745,15 @@ class VcpkgUpgradeProviderTest(unittest.TestCase):
         )
 
     def test_cutoff_and_same_major_selection(self) -> None:
-        cutoff = "2026-12-28T00:00:00Z"
-        # Baseline plan honors cutoff via commits?until= without hitting git ls-remote
+        cutoff = "2026-12-28T00:00:00.123456Z"
+        cutoff_norm = "2026-12-28T00:00:00Z"
+        # Baseline plan honors fractional-second cutoff via normalized commits?until= without hitting git ls-remote
         make_shipkit_tree(self.work, baseline=OLD_BASELINE)
         self._configure_baseline_routes(
             OLD_BASELINE, self.vcpkg_head, stamp="2026-12-27T12:00:00Z"
         )
         self.server.set_json(
-            f"/repos/microsoft/vcpkg/commits?until={cutoff}&per_page=1",
+            f"/repos/microsoft/vcpkg/commits?until={cutoff_norm}&per_page=1",
             [{"sha": self.vcpkg_head}],
         )
         res_base = self._run_provider(
@@ -765,6 +766,46 @@ class VcpkgUpgradeProviderTest(unittest.TestCase):
         )
         self.assertEqual(res_base.returncode, 0, msg=res_base.stderr)
         self.assertEqual(json.loads(res_base.stdout)[0]["to"], self.vcpkg_head)
+
+        # Baseline pinned newer than cutoff returns [] instead of failing
+        self.server.set_json(
+            f"/repos/microsoft/vcpkg/compare/{OLD_BASELINE}...{self.vcpkg_head}",
+            {
+                "status": "behind",
+                "behind_by": 2,
+                "merge_base_commit": {"sha": self.vcpkg_head},
+            },
+        )
+        res_behind = self._run_provider(
+            "plan",
+            "vcpkg-baseline",
+            cutoff=cutoff,
+            env_extra={
+                "VCPKG_UPGRADE_VCPKG_URL": f"file://{self.root / 'missing.git'}"
+            },
+        )
+        self.assertEqual(res_behind.returncode, 0, msg=res_behind.stderr)
+        self.assertEqual(json.loads(res_behind.stdout), [])
+
+        # Baseline apply rejects commit newer than cutoff
+        self._configure_baseline_routes(
+            OLD_BASELINE, self.vcpkg_head, stamp="2026-12-28T12:00:00Z"
+        )
+        too_new = [
+            {
+                "name": "microsoft-vcpkg",
+                "path": "vcpkg.json",
+                "from": OLD_BASELINE,
+                "to": self.vcpkg_head,
+                "published_at": "2026-12-28T12:00:00Z",
+                "breaking": False,
+            }
+        ]
+        res_new = self._run_provider(
+            "apply", "vcpkg-baseline", changes=too_new, cutoff=cutoff
+        )
+        self.assertNotEqual(res_new.returncode, 0)
+        self.assertIn("newer than cutoff", res_new.stderr.lower())
 
         # ut prefers eligible same-major (1.3.0) over eligible major (2.0.0) and skips too-fresh (1.4.0)
         shas = self._setup_ut_scenario(
@@ -809,6 +850,13 @@ class VcpkgUpgradeProviderTest(unittest.TestCase):
         ut_plan = json.loads(res_ut.stdout)
         self.assertEqual(ut_plan[0]["to"], "1.3.0")
         self.assertFalse(ut_plan[0]["breaking"])
+
+        # ut pinned newer than cutoff (no eligible releases) returns [] instead of failing
+        res_ut_empty = self._run_provider(
+            "plan", "vcpkg-ut", cutoff="2026-01-01T00:00:00Z"
+        )
+        self.assertEqual(res_ut_empty.returncode, 0, msg=res_ut_empty.stderr)
+        self.assertEqual(json.loads(res_ut_empty.stdout), [])
 
     def test_security_url_validation_token_scoping_and_protocol_errors(self) -> None:
         make_shipkit_tree(self.work, baseline=OLD_BASELINE)
@@ -1197,10 +1245,10 @@ class VcpkgUpgradeProviderTest(unittest.TestCase):
         cmake_real = (
             which_cmake.stdout.strip()
             if which_cmake.returncode == 0 and which_cmake.stdout.strip()
-            else shutil.which("cmake")
+            else None
         )
         if cmake_real is None:
-            self.skipTest("cmake not available")
+            self.skipTest("mise-managed cmake not available")
 
         scratch = self.root / "mise-repo"
         scratch.mkdir()

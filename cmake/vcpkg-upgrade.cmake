@@ -123,6 +123,11 @@ function(fetch_json url label is_api out_var)
 endfunction()
 
 function(verify_fast_forward repo_path old_sha new_sha label)
+  set(allow_behind FALSE)
+  if(ARGC GREATER 4)
+    set(allow_behind "${ARGV4}")
+  endif()
+  set(ff_is_behind FALSE PARENT_SCOPE)
   fetch_json(
     "${api_url}/repos/${repo_path}/compare/${old_sha}...${new_sha}"
     "${label} compare"
@@ -134,6 +139,15 @@ function(verify_fast_forward repo_path old_sha new_sha label)
   string(JSON merge_base ERROR_VARIABLE err_m GET "${cmp_json}" merge_base_commit sha)
   if(err_s OR err_b OR err_m)
     die("${label} compare returned incomplete JSON")
+  endif()
+  if(
+    allow_behind
+    AND cmp_status STREQUAL "behind"
+    AND behind_by GREATER 0
+    AND merge_base STREQUAL new_sha
+  )
+    set(ff_is_behind TRUE PARENT_SCOPE)
+    return()
   endif()
   if(NOT cmp_status STREQUAL "ahead" OR NOT behind_by EQUAL 0 OR NOT merge_base STREQUAL old_sha)
     die(
@@ -246,9 +260,6 @@ if(provider STREQUAL "vcpkg-baseline")
     die("ambiguous or missing vcpkg baseline")
   endif()
   checked_hex("${old}" 40 "baseline")
-  if(NOT cutoff STREQUAL "")
-    checked_timestamp("${cutoff}" "cutoff")
-  endif()
   if(CMAKE_ARGV3 STREQUAL "apply" AND change_count GREATER 0)
     if(NOT change_count EQUAL 1)
       die("vcpkg-baseline apply expects exactly one change")
@@ -304,92 +315,105 @@ if(provider STREQUAL "vcpkg-baseline")
   checked_hex("${next}" 40 "vcpkg HEAD")
 
   if(NOT old STREQUAL next)
-    verify_fast_forward("microsoft/vcpkg" "${old}" "${next}" "vcpkg baseline")
-    fetch_json(
-      "${api_url}/repos/microsoft/vcpkg/commits/${next}"
-      "vcpkg commit"
-      TRUE
-      commit_json
-    )
-    string(JSON commit_sha ERROR_VARIABLE err_csha GET "${commit_json}" sha)
-    string(JSON stamp ERROR_VARIABLE err_cdt GET "${commit_json}" commit committer date)
-    if(err_csha OR err_cdt OR NOT commit_sha STREQUAL next)
-      die("vcpkg commit lookup returned unexpected JSON")
+    set(allow_behind FALSE)
+    if(CMAKE_ARGV3 STREQUAL "plan" AND NOT cutoff STREQUAL "")
+      set(allow_behind TRUE)
     endif()
-    checked_timestamp("${stamp}" "vcpkg commit")
+    verify_fast_forward("microsoft/vcpkg" "${old}" "${next}" "vcpkg baseline" "${allow_behind}")
+    if(NOT ff_is_behind)
+      fetch_json(
+        "${api_url}/repos/microsoft/vcpkg/commits/${next}"
+        "vcpkg commit"
+        TRUE
+        commit_json
+      )
+      string(JSON commit_sha ERROR_VARIABLE err_csha GET "${commit_json}" sha)
+      string(JSON stamp ERROR_VARIABLE err_cdt GET "${commit_json}" commit committer date)
+      if(err_csha OR err_cdt OR NOT commit_sha STREQUAL next)
+        die("vcpkg commit lookup returned unexpected JSON")
+      endif()
+      checked_timestamp("${stamp}" "vcpkg commit")
+      if(NOT cutoff STREQUAL "")
+        string(SUBSTRING "${stamp}" 0 19 stamp_norm)
+        set(stamp_norm "${stamp_norm}Z")
+        if(CMAKE_ARGV3 STREQUAL "apply" AND stamp_norm STRGREATER cutoff)
+          die("requested baseline commit is newer than cutoff")
+        endif()
+      endif()
 
-    fetch_json(
-      "${raw_url}/microsoft/vcpkg/${old}/versions/baseline.json"
-      "old baseline.json"
-      FALSE
-      old_versions
-    )
-    fetch_json(
-      "${raw_url}/microsoft/vcpkg/${next}/versions/baseline.json"
-      "new baseline.json"
-      FALSE
-      new_versions
-    )
+      fetch_json(
+        "${raw_url}/microsoft/vcpkg/${old}/versions/baseline.json"
+        "old baseline.json"
+        FALSE
+        old_versions
+      )
+      fetch_json(
+        "${raw_url}/microsoft/vcpkg/${next}/versions/baseline.json"
+        "new baseline.json"
+        FALSE
+        new_versions
+      )
 
-    set(held false)
-    string(JSON deps_len ERROR_VARIABLE no_deps LENGTH "${manifest}" dependencies)
-    if(NOT no_deps AND deps_len GREATER 0)
-      math(EXPR last_dep "${deps_len} - 1")
-      foreach(di RANGE 0 ${last_dep})
-        string(JSON dep_type TYPE "${manifest}" dependencies ${di})
-        if(dep_type STREQUAL "STRING")
-          string(JSON dep_name GET "${manifest}" dependencies ${di})
-        elseif(dep_type STREQUAL "OBJECT")
-          string(JSON dep_name GET "${manifest}" dependencies ${di} name)
-        else()
-          die("unsupported dependency entry type in vcpkg.json")
-        endif()
-        is_overlay_port("${dep_name}" "${cfg}" is_overlay)
-        if(is_overlay)
-          continue()
-        endif()
-        string(
-          JSON new_ver
-          ERROR_VARIABLE no_new_ver
-          GET "${new_versions}"
-          default
-          "${dep_name}"
-          baseline
-        )
-        if(no_new_ver)
-          die("required dependency '${dep_name}' missing in new baseline.json")
-        endif()
-        string(
-          JSON old_ver
-          ERROR_VARIABLE no_old_ver
-          GET "${old_versions}"
-          default
-          "${dep_name}"
-          baseline
-        )
-        if(no_old_ver)
-          die("required dependency '${dep_name}' missing in old baseline.json")
-        endif()
-        if(old_ver MATCHES "^([0-9]+)")
-          set(old_major "${CMAKE_MATCH_1}")
-        else()
-          set(old_major "")
-        endif()
-        if(new_ver MATCHES "^([0-9]+)")
-          set(new_major "${CMAKE_MATCH_1}")
-        else()
-          set(new_major "")
-        endif()
-        if(old_major STREQUAL "" OR new_major STREQUAL "" OR NOT old_major STREQUAL new_major)
-          set(held true)
-        endif()
-      endforeach()
-    endif()
+      set(held false)
+      string(JSON deps_len ERROR_VARIABLE no_deps LENGTH "${manifest}" dependencies)
+      if(NOT no_deps AND deps_len GREATER 0)
+        math(EXPR last_dep "${deps_len} - 1")
+        foreach(di RANGE 0 ${last_dep})
+          string(JSON dep_type TYPE "${manifest}" dependencies ${di})
+          if(dep_type STREQUAL "STRING")
+            string(JSON dep_name GET "${manifest}" dependencies ${di})
+          elseif(dep_type STREQUAL "OBJECT")
+            string(JSON dep_name GET "${manifest}" dependencies ${di} name)
+          else()
+            die("unsupported dependency entry type in vcpkg.json")
+          endif()
+          is_overlay_port("${dep_name}" "${cfg}" is_overlay)
+          if(is_overlay)
+            continue()
+          endif()
+          string(
+            JSON new_ver
+            ERROR_VARIABLE no_new_ver
+            GET "${new_versions}"
+            default
+            "${dep_name}"
+            baseline
+          )
+          if(no_new_ver)
+            die("required dependency '${dep_name}' missing in new baseline.json")
+          endif()
+          string(
+            JSON old_ver
+            ERROR_VARIABLE no_old_ver
+            GET "${old_versions}"
+            default
+            "${dep_name}"
+            baseline
+          )
+          if(no_old_ver)
+            die("required dependency '${dep_name}' missing in old baseline.json")
+          endif()
+          if(old_ver MATCHES "^([0-9]+)")
+            set(old_major "${CMAKE_MATCH_1}")
+          else()
+            set(old_major "")
+          endif()
+          if(new_ver MATCHES "^([0-9]+)")
+            set(new_major "${CMAKE_MATCH_1}")
+          else()
+            set(new_major "")
+          endif()
+          if(old_major STREQUAL "" OR new_major STREQUAL "" OR NOT old_major STREQUAL new_major)
+            set(held true)
+          endif()
+        endforeach()
+      endif()
 
-    propose("microsoft-vcpkg" "${path}" "${old}" "${next}" "${stamp}" "${held}")
-    if(take)
-      replace_unique("${target_text}" "${old}" "${next}" "${path}" updated_text)
-      file(WRITE "${path}" "${updated_text}")
+      propose("microsoft-vcpkg" "${path}" "${old}" "${next}" "${stamp}" "${held}")
+      if(take)
+        replace_unique("${target_text}" "${old}" "${next}" "${path}" updated_text)
+        file(WRITE "${path}" "${updated_text}")
+      endif()
     endif()
   endif()
 
@@ -442,9 +466,6 @@ elseif(provider STREQUAL "vcpkg-ut")
   if(rel_len EQUAL 100)
     die("ut releases response hit 100-entry page limit; pagination required")
   endif()
-  if(NOT cutoff STREQUAL "")
-    checked_timestamp("${cutoff}" "cutoff")
-  endif()
   set(best_same_ver "")
   set(best_same_tag "")
   set(best_same_stamp "")
@@ -475,7 +496,9 @@ elseif(provider STREQUAL "vcpkg-ut")
         die("ut release ${tag} missing published_at")
       endif()
       checked_timestamp("${cand_stamp}" "ut release")
-      if(NOT cutoff STREQUAL "" AND cand_stamp STRGREATER cutoff)
+      string(SUBSTRING "${cand_stamp}" 0 19 cand_stamp_norm)
+      set(cand_stamp_norm "${cand_stamp_norm}Z")
+      if(NOT cutoff STREQUAL "" AND cand_stamp_norm STRGREATER cutoff)
         continue()
       endif()
       if(best_any_ver STREQUAL "" OR cand_ver VERSION_GREATER best_any_ver)
@@ -494,6 +517,7 @@ elseif(provider STREQUAL "vcpkg-ut")
       endif()
     endforeach()
   endif()
+  set(ut_skip_behind FALSE)
   if(NOT best_same_ver STREQUAL "")
     set(next_ver "${best_same_ver}")
     set(next_tag "${best_same_tag}")
@@ -502,55 +526,66 @@ elseif(provider STREQUAL "vcpkg-ut")
     set(next_ver "${best_any_ver}")
     set(next_tag "${best_any_tag}")
     set(stamp "${best_any_stamp}")
+  elseif(NOT cutoff STREQUAL "")
+    set(ut_skip_behind TRUE)
   else()
     die("no stable semver release found for ${repo}")
   endif()
-  checked_timestamp("${stamp}" "ut release")
 
-  if(next_ver VERSION_LESS old_ver)
-    die("upstream release ${next_ver} is older than pinned ${old_ver}")
+  if(NOT ut_skip_behind AND next_ver VERSION_LESS old_ver)
+    if(NOT cutoff STREQUAL "")
+      set(ut_skip_behind TRUE)
+    else()
+      die("upstream release ${next_ver} is older than pinned ${old_ver}")
+    endif()
   endif()
 
-  checked_url("${archive_url}/${repo}.git" TRUE "ut git remote")
-  execute_process(
-    COMMAND
-      git ls-remote --exit-code "${archive_url}/${repo}.git" "refs/tags/${next_tag}"
-      "refs/tags/${next_tag}^{}"
-    OUTPUT_VARIABLE tag_out
-    ERROR_VARIABLE tag_err
-    RESULT_VARIABLE tag_rc
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-  )
-  if(NOT tag_rc EQUAL 0 OR tag_out STREQUAL "")
-    die("ut tag lookup failed for ${next_tag} (exit ${tag_rc})")
-  endif()
-  string(REPLACE "\n" ";" tag_lines "${tag_out}")
-  set(direct_sha "")
-  set(peeled_sha "")
-  foreach(line IN LISTS tag_lines)
-    string(FIND "${line}" "\t" tab_pos)
-    if(tab_pos LESS 1)
-      continue()
-    endif()
-    string(SUBSTRING "${line}" 0 ${tab_pos} line_sha)
-    math(EXPR ref_start "${tab_pos} + 1")
-    string(SUBSTRING "${line}" ${ref_start} -1 line_ref)
-    if(line_ref STREQUAL "refs/tags/${next_tag}^{}")
-      set(peeled_sha "${line_sha}")
-    elseif(line_ref STREQUAL "refs/tags/${next_tag}")
-      set(direct_sha "${line_sha}")
-    endif()
-  endforeach()
-  if(NOT peeled_sha STREQUAL "")
-    set(next_ref "${peeled_sha}")
-  elseif(NOT direct_sha STREQUAL "")
-    set(next_ref "${direct_sha}")
+  if(ut_skip_behind)
+    set(next_ref "${old_ref}")
   else()
-    die("ut tag ${next_tag} missing in ls-remote output")
+    checked_url("${archive_url}/${repo}.git" TRUE "ut git remote")
+    execute_process(
+      COMMAND
+        git ls-remote --exit-code "${archive_url}/${repo}.git" "refs/tags/${next_tag}"
+        "refs/tags/${next_tag}^{}"
+      OUTPUT_VARIABLE tag_out
+      ERROR_VARIABLE tag_err
+      RESULT_VARIABLE tag_rc
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+    )
+    if(NOT tag_rc EQUAL 0 OR tag_out STREQUAL "")
+      die("ut tag lookup failed for ${next_tag} (exit ${tag_rc})")
+    endif()
+    string(REPLACE "\n" ";" tag_lines "${tag_out}")
+    set(direct_sha "")
+    set(peeled_sha "")
+    foreach(line IN LISTS tag_lines)
+      string(FIND "${line}" "\t" tab_pos)
+      if(tab_pos LESS 1)
+        continue()
+      endif()
+      string(SUBSTRING "${line}" 0 ${tab_pos} line_sha)
+      math(EXPR ref_start "${tab_pos} + 1")
+      string(SUBSTRING "${line}" ${ref_start} -1 line_ref)
+      if(line_ref STREQUAL "refs/tags/${next_tag}^{}")
+        set(peeled_sha "${line_sha}")
+      elseif(line_ref STREQUAL "refs/tags/${next_tag}")
+        set(direct_sha "${line_sha}")
+      endif()
+    endforeach()
+    if(NOT peeled_sha STREQUAL "")
+      set(next_ref "${peeled_sha}")
+    elseif(NOT direct_sha STREQUAL "")
+      set(next_ref "${direct_sha}")
+    else()
+      die("ut tag ${next_tag} missing in ls-remote output")
+    endif()
+    checked_hex("${next_ref}" 40 "ut tag commit")
   endif()
-  checked_hex("${next_ref}" 40 "ut tag commit")
 
-  if(next_ver VERSION_EQUAL old_ver)
+  if(ut_skip_behind)
+    # Current pin is newer than cutoff; emit an empty plan.
+  elseif(next_ver VERSION_EQUAL old_ver)
     if(NOT next_ref STREQUAL old_ref)
       die(
         "ut tag ${next_tag} moved (${old_ref} -> ${next_ref}); requires manual review"
@@ -566,6 +601,9 @@ elseif(provider STREQUAL "vcpkg-ut")
     endif()
     propose("ut" "${meta_path}" "${old_ver}" "${next_ver}" "${stamp}" "${held}")
     if(take)
+      if(NOT change_count EQUAL 1)
+        die("vcpkg-ut apply expects exactly one matching change")
+      endif()
       set(archive_path "${tmp_dir}/ut-${next_ref}.tar.gz")
       download_file(
         "${archive_url}/${repo}/archive/${next_ref}.tar.gz"
@@ -583,7 +621,7 @@ elseif(provider STREQUAL "vcpkg-ut")
         ERROR_VARIABLE tar_err
         RESULT_VARIABLE tar_rc
       )
-      if(NOT tar_rc EQUAL 0 OR NOT tar_list MATCHES "include/ut/")
+      if(NOT tar_rc EQUAL 0 OR NOT tar_list MATCHES "(^|\n)[^/\r\n]+/include/ut/")
         die("downloaded ut archive is invalid or missing include/ut/")
       endif()
       file(SHA512 "${archive_path}" next_sha512)

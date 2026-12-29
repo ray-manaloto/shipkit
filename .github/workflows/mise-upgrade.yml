@@ -2,7 +2,8 @@
 # Uses the workflow's default GITHUB_TOKEN today because no GitHub App token, auto-merge, or
 # required-check rulesets are enabled on this repo yet. PRs opened with GITHUB_TOKEN do not
 # trigger pull_request workflows and require "Allow GitHub Actions to create and approve pull
-# requests" in repository settings; switch to a keyless GitHub App token once the owner approves it.
+# requests" in repository settings; switch to a keyless GitHub App token (with a separate
+# read-only token for DEPS_UPGRADE_READ_TOKEN) once the owner approves it.
 name: mise-upgrade
 
 on:
@@ -26,11 +27,29 @@ defaults:
     shell: bash
 
 jobs:
+  validate:
+    name: Validate dispatch input
+    if: ${{ github.repository == 'ray-manaloto/shipkit' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Check requested group name
+        env:
+          GROUP: ${{ inputs.group }}
+        run: |
+          case "${GROUP}" in
+            "" | vcpkg-baseline | vcpkg-ut) ;;
+            *)
+              echo "ERROR: unknown group '${GROUP}' (expected vcpkg-baseline or vcpkg-ut)" >&2
+              exit 1
+              ;;
+          esac
+
   upgrade:
     name: Open ${{ matrix.group }} upgrade PR
-    if: >-
-      ${{ github.repository == 'ray-manaloto/shipkit'
-      && github.ref == 'refs/heads/main' }}
+    needs: validate
+    if: ${{ github.repository == 'ray-manaloto/shipkit' && github.ref == 'refs/heads/main' }}
     strategy:
       fail-fast: false
       matrix:
@@ -44,35 +63,39 @@ jobs:
       pull-requests: write # Open and update vcpkg upgrade pull requests
     steps:
       - name: Checkout repository
-        if: ${{ inputs.group == '' || inputs.group == matrix.group }}
+        if: ${{ !inputs.group || inputs.group == matrix.group }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Trust checkout for git and mise
-        if: ${{ inputs.group == '' || inputs.group == matrix.group }}
+        if: ${{ !inputs.group || inputs.group == matrix.group }}
         env:
           WORKSPACE: ${{ github.workspace }}
         run: |
           git config --global --add safe.directory "${WORKSPACE}"
           echo "MISE_TRUSTED_CONFIG_PATHS=${WORKSPACE}" >> "${GITHUB_ENV}"
       - name: Set up mise tools
-        if: ${{ inputs.group == '' || inputs.group == matrix.group }}
+        if: ${{ !inputs.group || inputs.group == matrix.group }}
         uses: $/.github/actions/setup-tools
         with:
           tools: cmake
-      - name: Expose locked cmake to provider subprocesses
-        if: ${{ inputs.group == '' || inputs.group == matrix.group }}
+      - name: Expose locked cmake and clean checkout before upgrade
+        if: ${{ !inputs.group || inputs.group == matrix.group }}
+        env:
+          WORKSPACE: ${{ github.workspace }}
         run: |
           tool_dir="$(mktemp -d)"
           cmake_bin="$(mise which cmake)"
           ln -s "${cmake_bin}" "${tool_dir}/cmake"
           echo "${tool_dir}" >> "${GITHUB_PATH}"
+          rm -rf "${WORKSPACE}/.shipkit-tools"
       - name: Open or update vcpkg upgrade pull request
-        if: ${{ inputs.group == '' || inputs.group == matrix.group }}
+        if: ${{ !inputs.group || inputs.group == matrix.group }}
         env:
           MISE_EXPERIMENTAL: "1"
           MISE_NO_HOOKS: "1"
           GITHUB_TOKEN: ${{ github.token }}
+          # Note: github.token is write-capable in this job; split planning to a read-only job when adding an App token.
           DEPS_UPGRADE_READ_TOKEN: ${{ github.token }}
           GROUP: ${{ matrix.group }}
         run: |
