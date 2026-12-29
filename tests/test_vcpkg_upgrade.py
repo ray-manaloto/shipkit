@@ -145,6 +145,7 @@ class MockServer:
         self.ut_bare_root = (git_root / "stephenberry" / "ut.git").resolve()
         self.lock = threading.Lock()
         self.routes: dict[str, tuple[int, bytes, str]] = {}
+        self.prefix_routes: dict[str, tuple[int, bytes, str]] = {}
         self.requests: list[str] = []
         self.auth_headers: list[str | None] = []
         parent = self
@@ -155,6 +156,11 @@ class MockServer:
                     parent.requests.append(self.path)
                     parent.auth_headers.append(self.headers.get("Authorization"))
                     route = parent.routes.get(self.path)
+                    if route is None:
+                        for pfx, val in parent.prefix_routes.items():
+                            if self.path.startswith(pfx):
+                                route = val
+                                break
                 if route is not None:
                     code, body, ctype = route
                     self.send_response(code)
@@ -334,6 +340,7 @@ class VcpkgUpgradeProviderTest(unittest.TestCase):
         env_extra: dict[str, str] | None = None,
         cwd: pathlib.Path | None = None,
         req_override: dict[str, object] | None = None,
+        cutoff: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
         work_dir = cwd or self.work
         files = (
@@ -347,7 +354,7 @@ class VcpkgUpgradeProviderTest(unittest.TestCase):
             "files": files,
             "bump": False,
             "packages": [],
-            "cutoff": None,
+            "cutoff": cutoff,
             "changes": changes or [],
         }
         env = self._base_env(MISE_DEPS_ROOT=str(work_dir))
@@ -677,8 +684,8 @@ class VcpkgUpgradeProviderTest(unittest.TestCase):
             {
                 "name": "microsoft-vcpkg",
                 "path": "vcpkg.json",
-                "from": OLD_BASELINE,
-                "to": ALT_BASELINE,
+                "from": ALT_BASELINE,
+                "to": self.vcpkg_head,
                 "published_at": BASELINE_STAMP,
                 "breaking": False,
             }
@@ -688,6 +695,120 @@ class VcpkgUpgradeProviderTest(unittest.TestCase):
         self.assertIn("candidate moved", res.stderr.lower())
         data = json.loads((self.work / "vcpkg.json").read_text(encoding="utf-8"))
         self.assertEqual(data["builtin-baseline"], OLD_BASELINE)
+
+        # Unverified `to` SHA fails closed and leaves vcpkg.json untouched
+        bad_to = [
+            {
+                "name": "microsoft-vcpkg",
+                "path": "vcpkg.json",
+                "from": OLD_BASELINE,
+                "to": ALT_BASELINE,
+                "published_at": BASELINE_STAMP,
+                "breaking": False,
+            }
+        ]
+        res_bad = self._run_provider("apply", "vcpkg-baseline", changes=bad_to)
+        self.assertNotEqual(res_bad.returncode, 0)
+        self.assertIn("compare", res_bad.stderr.lower())
+        self.assertEqual(
+            json.loads((self.work / "vcpkg.json").read_text(encoding="utf-8"))[
+                "builtin-baseline"
+            ],
+            OLD_BASELINE,
+        )
+
+        # Valid requested `to` SHA applies cleanly even when live git remote moved/unreachable
+        good_to = [
+            {
+                "name": "microsoft-vcpkg",
+                "path": "vcpkg.json",
+                "from": OLD_BASELINE,
+                "to": self.vcpkg_head,
+                "published_at": BASELINE_STAMP,
+                "breaking": False,
+            }
+        ]
+        res_ok = self._run_provider(
+            "apply",
+            "vcpkg-baseline",
+            changes=good_to,
+            env_extra={
+                "VCPKG_UPGRADE_VCPKG_URL": f"file://{self.root / 'missing.git'}"
+            },
+        )
+        self.assertEqual(res_ok.returncode, 0, msg=res_ok.stderr)
+        self.assertEqual(
+            json.loads((self.work / "vcpkg.json").read_text(encoding="utf-8"))[
+                "builtin-baseline"
+            ],
+            self.vcpkg_head,
+        )
+
+    def test_cutoff_and_same_major_selection(self) -> None:
+        cutoff = "2026-12-28T00:00:00Z"
+        # Baseline plan honors cutoff via commits?until= without hitting git ls-remote
+        make_shipkit_tree(self.work, baseline=OLD_BASELINE)
+        self._configure_baseline_routes(
+            OLD_BASELINE, self.vcpkg_head, stamp="2026-12-27T12:00:00Z"
+        )
+        self.server.set_json(
+            f"/repos/microsoft/vcpkg/commits?until={cutoff}&per_page=1",
+            [{"sha": self.vcpkg_head}],
+        )
+        res_base = self._run_provider(
+            "plan",
+            "vcpkg-baseline",
+            cutoff=cutoff,
+            env_extra={
+                "VCPKG_UPGRADE_VCPKG_URL": f"file://{self.root / 'missing.git'}"
+            },
+        )
+        self.assertEqual(res_base.returncode, 0, msg=res_base.stderr)
+        self.assertEqual(json.loads(res_base.stdout)[0]["to"], self.vcpkg_head)
+
+        # ut prefers eligible same-major (1.3.0) over eligible major (2.0.0) and skips too-fresh (1.4.0)
+        shas = self._setup_ut_scenario(
+            tags={
+                "v1.2.1": "ut 1.2.1",
+                "v1.3.0": "ut 1.3.0",
+                "v1.4.0": "ut 1.4.0",
+                "v2.0.0": "ut 2.0.0",
+            },
+            annotated={"v1.2.1", "v1.3.0", "v1.4.0", "v2.0.0"},
+            releases=[
+                {
+                    "tag_name": "v2.0.0",
+                    "draft": False,
+                    "prerelease": False,
+                    "published_at": "2026-12-27T00:00:00Z",
+                },
+                {
+                    "tag_name": "v1.4.0",
+                    "draft": False,
+                    "prerelease": False,
+                    "published_at": "2026-12-28T12:00:00Z",
+                },
+                {
+                    "tag_name": "v1.3.0",
+                    "draft": False,
+                    "prerelease": False,
+                    "published_at": "2026-12-26T00:00:00Z",
+                },
+            ],
+        )
+        self.server.set_json(
+            f"/repos/stephenberry/ut/compare/{shas['v1.2.1']}...{shas['v1.3.0']}",
+            {
+                "status": "ahead",
+                "behind_by": 0,
+                "merge_base_commit": {"sha": shas["v1.2.1"]},
+            },
+        )
+        res_ut = self._run_provider("plan", "vcpkg-ut", cutoff=cutoff)
+        self.assertEqual(res_ut.returncode, 0, msg=res_ut.stderr)
+        ut_plan = json.loads(res_ut.stdout)
+        self.assertEqual(ut_plan[0]["to"], "1.3.0")
+        self.assertFalse(ut_plan[0]["breaking"])
 
     def test_security_url_validation_token_scoping_and_protocol_errors(self) -> None:
         make_shipkit_tree(self.work, baseline=OLD_BASELINE)
@@ -1045,13 +1166,41 @@ class VcpkgUpgradeProviderTest(unittest.TestCase):
         self.assertNotEqual(apply_empty.returncode, 0)
         self.assertIn("empty", apply_empty.stderr.lower())
 
+        # Corrupt (non-tar.gz) archive rejected before editing files
+        self.server.set_bytes(
+            f"/stephenberry/ut/archive/{shas['v1.3.0']}.tar.gz",
+            b"<html>not a tarball</html>",
+        )
+        apply_corrupt = self._run_provider("apply", "vcpkg-ut", changes=plan)
+        self.assertNotEqual(apply_corrupt.returncode, 0)
+        self.assertIn("invalid", apply_corrupt.stderr.lower())
+        self.assertEqual(
+            (self.work / "ports" / "ut" / "portfile.cmake").read_text(encoding="utf-8"),
+            before_portfile,
+        )
+        self.assertEqual(
+            (self.work / "ports" / "ut" / "vcpkg.json").read_text(encoding="utf-8"),
+            before_meta,
+        )
+
     # altitude-ok: runs real mise --dry-run on a scratch git copy with loopback mock to verify disjoint ownership and group failure isolation
     def test_mise_group_isolation(self) -> None:
         mise_real = shutil.which("mise")
-        cmake_real = shutil.which("cmake")
-        self.assertIsNotNone(mise_real, msg="mise must be on PATH")
-        self.assertIsNotNone(cmake_real, msg="cmake must be on PATH")
-        assert mise_real is not None and cmake_real is not None
+        if mise_real is None:
+            self.skipTest("mise not on PATH")
+        which_cmake = subprocess.run(
+            [mise_real, "which", "cmake"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        cmake_real = (
+            which_cmake.stdout.strip()
+            if which_cmake.returncode == 0 and which_cmake.stdout.strip()
+            else shutil.which("cmake")
+        )
+        if cmake_real is None:
+            self.skipTest("cmake not available")
 
         scratch = self.root / "mise-repo"
         scratch.mkdir()
@@ -1070,6 +1219,11 @@ class VcpkgUpgradeProviderTest(unittest.TestCase):
         run_git(scratch, "commit", "-m", "fixture")
 
         self._configure_baseline_routes(OLD_BASELINE, self.vcpkg_head)
+        self.server.prefix_routes["/repos/microsoft/vcpkg/commits?until="] = (
+            200,
+            json.dumps([{"sha": self.vcpkg_head}]).encode("utf-8"),
+            "application/json",
+        )
         cmake_dir = self.root / "cmake-bin"
         cmake_dir.mkdir(exist_ok=True)
         (cmake_dir / "cmake").symlink_to(cmake_real)
@@ -1173,6 +1327,11 @@ class VcpkgUpgradeProviderTest(unittest.TestCase):
                     "published_at": UT_STAMP,
                 }
             ],
+        )
+        self.server.prefix_routes["/repos/microsoft/vcpkg/commits?until="] = (
+            500,
+            json.dumps({"message": "down"}).encode("utf-8"),
+            "application/json",
         )
         env_bad_vcpkg = env.copy()
         env_bad_vcpkg["VCPKG_UPGRADE_VCPKG_URL"] = f"file://{self.root / 'missing.git'}"

@@ -13,7 +13,8 @@ add_test(NAME shipkit-tests COMMAND shipkit-tests)
 find_program(HERDR_CLI hc)
 find_program(BETTERLEAKS_CLI betterleaks)
 find_package(Python3 QUIET COMPONENTS Interpreter)
-if(Python3_Interpreter_FOUND)
+find_program(GIT_CLI git)
+if(Python3_Interpreter_FOUND AND GIT_CLI)
   add_test(
     NAME shipkit-vcpkg-upgrade
     COMMAND

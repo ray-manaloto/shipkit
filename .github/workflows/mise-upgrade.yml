@@ -27,8 +27,16 @@ defaults:
 
 jobs:
   upgrade:
-    name: Open vcpkg upgrade pull requests
-    if: ${{ github.repository == 'ray-manaloto/shipkit' && github.ref == 'refs/heads/main' }}
+    name: Open ${{ matrix.group }} upgrade PR
+    if: >-
+      ${{ github.repository == 'ray-manaloto/shipkit'
+      && github.ref == 'refs/heads/main' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        group:
+          - vcpkg-baseline
+          - vcpkg-ut
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     permissions:
@@ -36,41 +44,36 @@ jobs:
       pull-requests: write # Open and update vcpkg upgrade pull requests
     steps:
       - name: Checkout repository
+        if: ${{ inputs.group == '' || inputs.group == matrix.group }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Trust checkout for git and mise
+        if: ${{ inputs.group == '' || inputs.group == matrix.group }}
         env:
           WORKSPACE: ${{ github.workspace }}
         run: |
           git config --global --add safe.directory "${WORKSPACE}"
           echo "MISE_TRUSTED_CONFIG_PATHS=${WORKSPACE}" >> "${GITHUB_ENV}"
       - name: Set up mise tools
+        if: ${{ inputs.group == '' || inputs.group == matrix.group }}
         uses: $/.github/actions/setup-tools
         with:
           tools: cmake
       - name: Expose locked cmake to provider subprocesses
+        if: ${{ inputs.group == '' || inputs.group == matrix.group }}
         run: |
           tool_dir="$(mktemp -d)"
           cmake_bin="$(mise which cmake)"
           ln -s "${cmake_bin}" "${tool_dir}/cmake"
           echo "${tool_dir}" >> "${GITHUB_PATH}"
-      - name: Open or update vcpkg upgrade pull requests
+      - name: Open or update vcpkg upgrade pull request
+        if: ${{ inputs.group == '' || inputs.group == matrix.group }}
         env:
           MISE_EXPERIMENTAL: "1"
           MISE_NO_HOOKS: "1"
           GITHUB_TOKEN: ${{ github.token }}
           DEPS_UPGRADE_READ_TOKEN: ${{ github.token }}
-          GROUP: ${{ inputs.group }}
+          GROUP: ${{ matrix.group }}
         run: |
-          args=(upgrade --pr)
-          if [[ -n "${GROUP}" ]]; then
-            case "${GROUP}" in
-              vcpkg-baseline | vcpkg-ut) args+=("--group=${GROUP}") ;;
-              *)
-                echo "ERROR: unknown group '${GROUP}' (expected vcpkg-baseline or vcpkg-ut)" >&2
-                exit 1
-                ;;
-            esac
-          fi
-          mise "${args[@]}"
+          mise upgrade --pr "--group=${GROUP}"

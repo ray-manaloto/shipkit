@@ -66,11 +66,25 @@ endfunction()
 
 function(checked_timestamp ts label)
   if(
-    NOT ts MATCHES "^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z$"
+    NOT
+      ts
+        MATCHES
+        "^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9](\\.[0-9]+)?Z$"
   )
     die("malformed ${label} timestamp: ${ts}")
   endif()
 endfunction()
+
+set(cutoff "")
+string(JSON cutoff_type ERROR_VARIABLE err_ct TYPE "${req}" cutoff)
+if(NOT err_ct AND cutoff_type STREQUAL "STRING")
+  string(JSON cutoff GET "${req}" cutoff)
+  checked_timestamp("${cutoff}" "cutoff")
+  string(SUBSTRING "${cutoff}" 0 19 cutoff)
+  set(cutoff "${cutoff}Z")
+elseif(NOT err_ct AND NOT cutoff_type STREQUAL "NULL")
+  die("malformed cutoff field in request")
+endif()
 
 function(download_file url dest label is_api)
   checked_url("${url}" FALSE "${label}")
@@ -232,21 +246,61 @@ if(provider STREQUAL "vcpkg-baseline")
     die("ambiguous or missing vcpkg baseline")
   endif()
   checked_hex("${old}" 40 "baseline")
-  checked_url("${vcpkg_url}" TRUE "vcpkg git remote")
-  execute_process(
-    COMMAND git ls-remote --exit-code "${vcpkg_url}" HEAD
-    OUTPUT_VARIABLE ls_out
-    ERROR_VARIABLE ls_err
-    RESULT_VARIABLE ls_rc
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-  )
-  if(NOT ls_rc EQUAL 0)
-    die("vcpkg ls-remote failed (exit ${ls_rc})")
+  if(NOT cutoff STREQUAL "")
+    checked_timestamp("${cutoff}" "cutoff")
   endif()
-  if(NOT ls_out MATCHES "^([0-9a-f]+)\tHEAD$")
-    die("vcpkg ls-remote returned unexpected output")
+  if(CMAKE_ARGV3 STREQUAL "apply" AND change_count GREATER 0)
+    if(NOT change_count EQUAL 1)
+      die("vcpkg-baseline apply expects exactly one change")
+    endif()
+    string(JSON req_item GET "${req}" changes 0)
+    string(JSON req_name GET "${req_item}" name)
+    string(JSON req_path GET "${req_item}" path)
+    string(JSON req_from GET "${req_item}" from)
+    string(JSON next GET "${req_item}" to)
+    if(
+      NOT req_name STREQUAL "microsoft-vcpkg"
+      OR NOT req_path STREQUAL path
+      OR NOT req_from STREQUAL old
+    )
+      die("candidate moved between plan and apply")
+    endif()
+  elseif(NOT cutoff STREQUAL "")
+    fetch_json(
+      "${api_url}/repos/microsoft/vcpkg/commits?until=${cutoff}&per_page=1"
+      "vcpkg commits until cutoff"
+      TRUE
+      cutoff_commits
+    )
+    string(JSON cc_type ERROR_VARIABLE err_cct TYPE "${cutoff_commits}")
+    if(err_cct OR NOT cc_type STREQUAL "ARRAY")
+      die("vcpkg cutoff commit lookup returned unexpected JSON")
+    endif()
+    string(JSON cc_len LENGTH "${cutoff_commits}")
+    if(cc_len EQUAL 0)
+      die("no vcpkg commit found at or before cutoff")
+    endif()
+    string(JSON next ERROR_VARIABLE err_cnext GET "${cutoff_commits}" 0 sha)
+    if(err_cnext)
+      die("vcpkg cutoff commit entry missing sha")
+    endif()
+  else()
+    checked_url("${vcpkg_url}" TRUE "vcpkg git remote")
+    execute_process(
+      COMMAND git ls-remote --exit-code "${vcpkg_url}" HEAD
+      OUTPUT_VARIABLE ls_out
+      ERROR_VARIABLE ls_err
+      RESULT_VARIABLE ls_rc
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+    )
+    if(NOT ls_rc EQUAL 0)
+      die("vcpkg ls-remote failed (exit ${ls_rc})")
+    endif()
+    if(NOT ls_out MATCHES "^([0-9a-f]+)\tHEAD$")
+      die("vcpkg ls-remote returned unexpected output")
+    endif()
+    set(next "${CMAKE_MATCH_1}")
   endif()
-  set(next "${CMAKE_MATCH_1}")
   checked_hex("${next}" 40 "vcpkg HEAD")
 
   if(NOT old STREQUAL next)
@@ -388,9 +442,15 @@ elseif(provider STREQUAL "vcpkg-ut")
   if(rel_len EQUAL 100)
     die("ut releases response hit 100-entry page limit; pagination required")
   endif()
-  set(next_ver "")
-  set(next_tag "")
-  set(stamp "")
+  if(NOT cutoff STREQUAL "")
+    checked_timestamp("${cutoff}" "cutoff")
+  endif()
+  set(best_same_ver "")
+  set(best_same_tag "")
+  set(best_same_stamp "")
+  set(best_any_ver "")
+  set(best_any_tag "")
+  set(best_any_stamp "")
   if(rel_len GREATER 0)
     math(EXPR last_rel "${rel_len} - 1")
     foreach(ri RANGE 0 ${last_rel})
@@ -405,22 +465,44 @@ elseif(provider STREQUAL "vcpkg-ut")
         continue()
       endif()
       string(JSON tag ERROR_VARIABLE err_t GET "${releases_json}" ${ri} tag_name)
-      if(err_t OR NOT tag MATCHES "^v([0-9]+\\.[0-9]+\\.[0-9]+)$")
+      if(err_t OR NOT tag MATCHES "^v(([0-9]+)\\.[0-9]+\\.[0-9]+)$")
         continue()
       endif()
       set(cand_ver "${CMAKE_MATCH_1}")
-      if(next_ver STREQUAL "" OR cand_ver VERSION_GREATER next_ver)
-        string(JSON cand_stamp ERROR_VARIABLE err_ps GET "${releases_json}" ${ri} published_at)
-        if(err_ps)
-          die("ut release ${tag} missing published_at")
-        endif()
-        set(next_ver "${cand_ver}")
-        set(next_tag "${tag}")
-        set(stamp "${cand_stamp}")
+      set(cand_major "${CMAKE_MATCH_2}")
+      string(JSON cand_stamp ERROR_VARIABLE err_ps GET "${releases_json}" ${ri} published_at)
+      if(err_ps)
+        die("ut release ${tag} missing published_at")
+      endif()
+      checked_timestamp("${cand_stamp}" "ut release")
+      if(NOT cutoff STREQUAL "" AND cand_stamp STRGREATER cutoff)
+        continue()
+      endif()
+      if(best_any_ver STREQUAL "" OR cand_ver VERSION_GREATER best_any_ver)
+        set(best_any_ver "${cand_ver}")
+        set(best_any_tag "${tag}")
+        set(best_any_stamp "${cand_stamp}")
+      endif()
+      if(
+        cand_major STREQUAL old_major
+        AND cand_ver VERSION_GREATER old_ver
+        AND (best_same_ver STREQUAL "" OR cand_ver VERSION_GREATER best_same_ver)
+      )
+        set(best_same_ver "${cand_ver}")
+        set(best_same_tag "${tag}")
+        set(best_same_stamp "${cand_stamp}")
       endif()
     endforeach()
   endif()
-  if(next_ver STREQUAL "")
+  if(NOT best_same_ver STREQUAL "")
+    set(next_ver "${best_same_ver}")
+    set(next_tag "${best_same_tag}")
+    set(stamp "${best_same_stamp}")
+  elseif(NOT best_any_ver STREQUAL "")
+    set(next_ver "${best_any_ver}")
+    set(next_tag "${best_any_tag}")
+    set(stamp "${best_any_stamp}")
+  else()
     die("no stable semver release found for ${repo}")
   endif()
   checked_timestamp("${stamp}" "ut release")
@@ -494,6 +576,15 @@ elseif(provider STREQUAL "vcpkg-ut")
       file(SIZE "${archive_path}" archive_size)
       if(NOT archive_size GREATER 0)
         die("downloaded ut archive is empty")
+      endif()
+      execute_process(
+        COMMAND "${CMAKE_COMMAND}" -E tar tzf "${archive_path}"
+        OUTPUT_VARIABLE tar_list
+        ERROR_VARIABLE tar_err
+        RESULT_VARIABLE tar_rc
+      )
+      if(NOT tar_rc EQUAL 0 OR NOT tar_list MATCHES "include/ut/")
+        die("downloaded ut archive is invalid or missing include/ut/")
       endif()
       file(SHA512 "${archive_path}" next_sha512)
       file(REMOVE "${archive_path}")
