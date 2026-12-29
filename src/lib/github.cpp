@@ -417,6 +417,12 @@ auto GitHubClient::gh_once(std::vector<std::string> args) const -> Result<std::s
     return err(ExitCode::api_unavailable, "gh " + sub + " timed out");
   }
   if (res.exit_code != 0) {
+    // Only the helper's own first line is a public diagnostic. Never forward gh output.
+    if (executable_ == "shipkit-land-gh" && res.stderr_str.starts_with("shipkit-land-gh:")) {
+      auto const line =
+        std::string_view(res.stderr_str).substr(0, res.stderr_str.find_first_of("\r\n"));
+      return err(ExitCode::refused, util::truncate_for_error(line));
+    }
     std::string sub =
       args.size() >= 2 ? (args[0] + " " + args[1]) : (args.empty() ? "gh" : args[0]);
     std::string const &raw_err = res.stderr_str.empty() ? res.stdout_str : res.stderr_str;

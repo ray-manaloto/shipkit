@@ -1386,6 +1386,28 @@ jobs:
       std::filesystem::is_regular_file(main_repo / ".planning" / "plan-feat" / "task_plan.md"));
   };
 
+  "land reports only a leading helper diagnostic and does not retry it"_test = [] {
+    ScopedEnv no_sleep("SHIPKIT_NO_SLEEP", "1");
+    std::string const line = "shipkit-land-gh: no lease for demo";
+    for (std::string const detail : {"shipkit-land-gh: no lease for demo\r\nhidden",
+                                     "hidden\nshipkit-land-gh: also hidden", ""}) {
+      MockRunner runner;
+      runner.handler = [&](shipkit::ProcessSpec const &) -> shipkit::ProcessResult {
+        return {1, "shipkit-land-gh: hidden stdout", detail, false};
+      };
+      auto result = shipkit::GitHubClient(runner, ".", "shipkit-land-gh").detect_repo();
+      if (detail.starts_with(line)) {
+        expect(!result && result.error().code == shipkit::ExitCode::refused
+               && result.error().message == line);
+        expect(runner.recorded.size() == 1U);
+      } else {
+        expect(!result && result.error().code == shipkit::ExitCode::api_unavailable
+               && !result.error().message.contains("hidden"));
+        expect(runner.recorded.size() == 3U);
+      }
+    }
+  };
+
   "pr land cleans up only the verified squash head"_test = [] {
     TempDir tmp("shipkit-squash");
     ScopedEnv git_no_sys("GIT_CONFIG_NOSYSTEM", "1");
@@ -1396,6 +1418,7 @@ jobs:
     auto const source = tmp.path / "source";
     (void)git_cmd(real, tmp.path, {"init", "-q", "-b", "main", upstream.string()});
     commit_file(real, upstream, ".gitignore", ".planning/\nmise.local.toml\n");
+    auto const base = git_cmd(real, upstream, {"rev-parse", "HEAD"});
     (void)git_cmd(real, upstream, {"worktree", "add", "-q", "-b", "source", source.string()});
     commit_file(real, source, "squashed.txt");
     auto const head = git_cmd(real, source, {"rev-parse", "HEAD"});
@@ -1410,11 +1433,33 @@ jobs:
       R"({"plan_id":"plan-feat","outcome":"no_new_proposals","timestamp_unix_ns":1900000000000000000})"
       "\n");
 
-    for (std::string const mode :
-         {"success", "advanced", "missing merge", "dirty", "locked", "occupied", "rebase", "bisect",
-          "update-refs", "moved during pull", "moved during scan", "switched", "moved at delete",
-          "new checkout", "failed rescan", "checkout at delete", "recreated",
-          "restore collision"}) {
+    for (std::string const mode : {"success",
+                                   "advanced",
+                                   "missing merge",
+                                   "dirty",
+                                   "locked",
+                                   "occupied",
+                                   "rebase",
+                                   "bisect",
+                                   "update-refs",
+                                   "moved during pull",
+                                   "moved during scan",
+                                   "switched",
+                                   "moved at delete",
+                                   "new checkout",
+                                   "failed rescan",
+                                   "checkout at delete",
+                                   "recreated",
+                                   "restore collision",
+                                   "dirty base",
+                                   "base ahead",
+                                   "off base",
+                                   "off base dirty",
+                                   "off base ahead",
+                                   "off base missing merge",
+                                   "off base occupied"}) {
+      bool const off_base = mode.starts_with("off base");
+      bool const success = mode == "success" || mode == "off base" || mode == "off base dirty";
       bool const concurrent_checkout = mode == "checkout at delete" || mode == "restore collision";
       bool const new_owner = mode == "recreated" || mode == "restore collision";
       auto const root = tmp.path / mode;
@@ -1429,6 +1474,37 @@ jobs:
       (void)git_cmd(real, topic, {"config", "branch.wt/feat.description", "land me"});
       write_file(topic / "mise.local.toml", "[env]\nPLAN_ID = \"plan-feat\"\n");
       write_file(topic / plan, "# squash plan\n");
+      if (mode == "dirty base") {
+        write_file(local / "squashed.txt", "keep me\n");
+      } else if (mode == "base ahead") {
+        commit_file(real, local, "local-only.txt");
+      } else if (off_base) {
+        if (mode == "off base ahead") {
+          commit_file(real, local, "local-only.txt");
+        }
+        (void)git_cmd(
+          real, local,
+          {"switch", "-q", "-c", "in-progress", mode == "off base missing merge" ? head : base});
+        if (mode != "off base ahead") {
+          (void)git_cmd(real, local, {"update-ref", "refs/heads/main", base, later});
+        }
+        if (mode == "off base") {
+          // No configured mapping for main. Landing must refresh its tracking ref too.
+          (void)git_cmd(
+            real, local,
+            {"config", "remote.origin.fetch", "+refs/heads/source:refs/remotes/origin/source"});
+          (void)git_cmd(real, local, {"update-ref", "refs/remotes/origin/main", base, later});
+        } else if (mode == "off base dirty") {
+          write_file(local / "squashed.txt", "staged\n");
+          (void)git_cmd(real, local, {"add", "squashed.txt"});
+          write_file(local / "squashed.txt", "unstaged\n");
+          write_file(local / ".shipkit.toml", "[hooks]\nland_post = \"touch wrong-hook\"\n");
+          write_file(local / plan, "# existing plan\n");
+        } else if (mode == "off base occupied") {
+          (void)git_cmd(real, local, {"worktree", "add", "-q", other.string(), "main"});
+        }
+      }
+      auto const old_base = git_cmd(real, local, {"rev-parse", "refs/heads/main"});
       std::string expected_tip = head;
       auto advance = [&] {
         (void)git_cmd(real, topic, {"commit", "-q", "--allow-empty", "-m", "new work"});
@@ -1502,7 +1578,8 @@ jobs:
             recreate();
           }
         }
-        return merged_pr_response(real, spec, head, mode == "missing merge" ? head : merged);
+        return merged_pr_response(real, spec, head,
+                                  mode.ends_with("missing merge") ? head : merged);
       };
       shipkit::PrLandOptions opts;
       opts.cwd = topic;
@@ -1512,18 +1589,39 @@ jobs:
       auto landed = shipkit::run_pr_land(runner, opts, out, errors);
       bool const late = mode == "moved at delete" || mode == "new checkout"
                         || mode == "failed rescan" || concurrent_checkout || new_owner;
-      expect(removed == (mode == "success" || late)) << mode;
+      expect(removed == (success || late)) << mode;
       expect(std::filesystem::exists(topic) == !removed) << mode;
       std::string saved;
-      std::getline(std::ifstream((removed ? local : topic) / plan), saved);
+      auto const archive = off_base ? local / ".git" : local;
+      std::getline(std::ifstream((removed ? archive : topic) / plan), saved);
       expect(saved == "# squash plan") << mode;
+      if (off_base) {
+        expect(git_cmd(real, local, {"branch", "--show-current"}) == "in-progress") << mode;
+        expect(git_cmd(real, local, {"rev-parse", "HEAD"})
+               == (mode == "off base missing merge" ? head : base))
+          << mode;
+        if (mode == "off base ahead" || mode == "off base occupied") {
+          expect(git_cmd(real, local, {"rev-parse", "refs/heads/main"}) == old_base) << mode;
+        }
+        if (mode == "off base dirty") {
+          expect(errors.str().contains("skipping land:post"));
+          expect(git_cmd(real, local, {"show", ":squashed.txt"}) == "staged");
+          std::getline(std::ifstream(local / "squashed.txt"), saved);
+          expect(saved == "unstaged");
+          std::getline(std::ifstream(local / plan), saved);
+          expect(saved == "# existing plan");
+          expect(!std::filesystem::exists(local / "wrong-hook"));
+        } else {
+          expect(!std::filesystem::exists(local / ".planning"));
+        }
+      }
       auto review = shipkit::has_review_for_land(shipkit::reviews_ledger_path(), "plan-feat",
                                                  "feat", "1970-01-01T00:00:00Z");
       expect(review && *review) << mode;
       auto const tip = git_cmd(real, local, {"for-each-ref", "--format=%(objectname)", ref});
-      if (mode == "success") {
+      if (success) {
         expect(landed && landed->merge_commit == merged) << (landed ? "" : landed.error().message);
-        expect(git_cmd(real, local, {"rev-parse", "HEAD"}) == later);
+        expect(git_cmd(real, local, {"rev-parse", "refs/heads/main"}) == later);
         expect(tip.empty());
         shipkit::GitClient git(real, local);
         expect(!git.ok({"config", "--get", "branch.wt/feat.description"}));
@@ -1532,8 +1630,18 @@ jobs:
         if (mode.starts_with("moved") || mode == "advanced") {
           expect(expected_tip != head) << mode;
         }
-        if (mode == "missing merge") {
-          expect(!landed && landed.error().message.contains("is not on main")) << mode;
+        if (mode.ends_with("missing merge")) {
+          expect(!landed && landed.error().message.contains("merge commit")
+                 && landed.error().message.contains("is not on main"))
+            << mode;
+        } else if (mode == "off base ahead" || mode == "off base occupied") {
+          expect(!landed && landed.error().message.contains("could not fast-forward")) << mode;
+        } else if (mode == "dirty base") {
+          expect(!landed && landed.error().message.contains("uncommitted tracked changes")) << mode;
+        } else if (mode == "base ahead") {
+          expect(!landed
+                 && landed.error().message.contains("Local commits absent from origin/main"));
+          expect(git_cmd(real, local, {"rev-parse", "HEAD"}) == old_base);
         } else if (mode == "advanced") {
           expect(!landed && landed.error().message.contains("extra commits")) << mode;
         } else if (mode == "switched" || mode == "moved during pull"
