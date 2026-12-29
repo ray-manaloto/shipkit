@@ -138,7 +138,7 @@ local const fastSteps: Mapping<String, Step | Group> = (picked) {
   ["renovate-vcpkg-separation"] = new Step {
     glob = List("renovate.json")
     check =
-      #"python3 -I -c 'import json, sys; need = {"vcpkg.json", "vcpkg-configuration.json", "ports/**"}; state = {}; cfg = json.load(open(sys.argv[1], encoding="utf-8")); [state.update({p: False for p in (set(r.get("matchFileNames", ())) & need)}) if r.get("enabled") is False and not (set(r) - {"description", "matchFileNames", "enabled"}) else (state.update({p: True for p in (need if "matchFileNames" not in r or "*" in r.get("matchFileNames", ()) else (set(r.get("matchFileNames", ())) & need))}) if r.get("enabled") is True else None) for r in cfg.get("packageRules", [])]; bad = sorted(p for p in need if state.get(p) is not False); sys.exit(f"renovate.json does not keep disabled: {bad}" if bad else 0)' renovate.json"#
+      #"python3 -I -c 'import json, sys; need = {"vcpkg.json", "vcpkg-configuration.json", "ports/**"}; cfg = json.load(open(sys.argv[1], encoding="utf-8")); rules = cfg.get("packageRules", []); disabled = set(); bad_en = [i for i, r in enumerate(rules) if r.get("enabled") is True and not (isinstance(r.get("matchFileNames"), list) and r.get("matchFileNames") and all(isinstance(p, str) and not any(c in p for c in "*?[]{}") and p not in need and not p.startswith("ports/") for p in r["matchFileNames"]))]; [disabled.update(set(r["matchFileNames"]) & need) for r in rules if r.get("enabled") is False and isinstance(r.get("matchFileNames"), list) and not (set(r) - {"description", "matchFileNames", "enabled"})]; miss = sorted(need - disabled); sys.exit(f"renovate.json vcpkg separation failed (bad_en={bad_en}, missing={miss})" if (bad_en or miss) else 0)' renovate.json"#
   }
 }
 
