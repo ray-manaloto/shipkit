@@ -25,16 +25,37 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 PROVIDER_SCRIPT = REPO_ROOT / "cmake" / "vcpkg-upgrade.cmake"
 
 OLD_BASELINE = "ba33ef1a2fb3c6519e819cd767bb8fd1677f1323"
-NEW_BASELINE = "2d936b0c73f29bed136514e801335c74c2779203"
 ALT_BASELINE = "1111111111111111111111111111111111111111"
 BASELINE_STAMP = "2026-12-29T06:04:39Z"
 
 OLD_UT_REF = "dc65567be78febd265ca36c324e1c504512d4d74"
-NEW_UT_REF = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 OLD_UT_VER = "1.2.1"
-NEW_UT_VER = "1.3.0"
 MAJOR_UT_VER = "2.0.0"
 UT_STAMP = "2026-12-20T12:00:00Z"
+
+FAKE_TOKEN = "fake-" + "read-token-for-test"
+
+SCRUB_ENV_VARS = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "MISE_GITHUB_TOKEN",
+    "DEPS_UPGRADE_READ_TOKEN",
+    "SSH_AUTH_SOCK",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_ASKPASS",
+)
 
 
 def make_tar_gz(content: bytes = b"ut-header-payload\n") -> tuple[bytes, str]:
@@ -47,8 +68,17 @@ def make_tar_gz(content: bytes = b"ut-header-payload\n") -> tuple[bytes, str]:
     return data, hashlib.sha512(data).hexdigest()
 
 
-def run_git(cwd: pathlib.Path, *args: str) -> str:
+def scrubbed_env() -> dict[str, str]:
     env = os.environ.copy()
+    for var in SCRUB_ENV_VARS:
+        env.pop(var, None)
+    env["NO_PROXY"] = "127.0.0.1,localhost"
+    env["no_proxy"] = "127.0.0.1,localhost"
+    return env
+
+
+def run_git(cwd: pathlib.Path, *args: str) -> str:
+    env = scrubbed_env()
     env.update(
         {
             "GIT_AUTHOR_NAME": "Test",
@@ -112,6 +142,8 @@ def init_bare_ut_repo(
 class MockServer:
     def __init__(self, git_root: pathlib.Path) -> None:
         self.git_root = git_root
+        self.ut_bare_root = (git_root / "stephenberry" / "ut.git").resolve()
+        self.lock = threading.Lock()
         self.routes: dict[str, tuple[int, bytes, str]] = {}
         self.requests: list[str] = []
         self.auth_headers: list[str | None] = []
@@ -119,23 +151,25 @@ class MockServer:
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802
-                parent.requests.append(self.path)
-                parent.auth_headers.append(self.headers.get("Authorization"))
-                if self.path in parent.routes:
-                    code, body, ctype = parent.routes[self.path]
+                with parent.lock:
+                    parent.requests.append(self.path)
+                    parent.auth_headers.append(self.headers.get("Authorization"))
+                    route = parent.routes.get(self.path)
+                if route is not None:
+                    code, body, ctype = route
                     self.send_response(code)
                     self.send_header("Content-Type", ctype)
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
                     return
-                # Serve bare git repo files for dumb HTTP git ls-remote
+                # Serve bare git repo files strictly within stephenberry/ut.git/
                 req_path = urllib.parse.urlsplit(self.path).path
                 rel = req_path.lstrip("/")
                 if rel.startswith("stephenberry/ut.git/"):
                     candidate = (parent.git_root / rel).resolve()
                     try:
-                        candidate.relative_to(parent.git_root.resolve())
+                        candidate.relative_to(parent.ut_bare_root)
                     except ValueError:
                         self.send_response(403)
                         self.end_headers()
@@ -161,11 +195,12 @@ class MockServer:
         self.thread.start()
 
     def set_json(self, path: str, payload: object, status: int = 200) -> None:
-        self.routes[path] = (
-            status,
-            json.dumps(payload).encode("utf-8"),
-            "application/json",
-        )
+        with self.lock:
+            self.routes[path] = (
+                status,
+                json.dumps(payload).encode("utf-8"),
+                "application/json",
+            )
 
     def set_bytes(
         self,
@@ -174,7 +209,12 @@ class MockServer:
         status: int = 200,
         ctype: str = "application/octet-stream",
     ) -> None:
-        self.routes[path] = (status, data, ctype)
+        with self.lock:
+            self.routes[path] = (status, data, ctype)
+
+    def get_auth_headers(self) -> list[str | None]:
+        with self.lock:
+            return list(self.auth_headers)
 
     def close(self) -> None:
         self.server.shutdown()
@@ -185,22 +225,30 @@ class MockServer:
 def make_shipkit_tree(
     dest: pathlib.Path,
     *,
-    baseline: str = OLD_BASELINE,
+    baseline: str | None = OLD_BASELINE,
     config_baseline: str | None = None,
+    dependencies: list[object] | None = None,
     ut_ver: str = OLD_UT_VER,
     ut_ref: str = OLD_UT_REF,
-    ut_sha512: str = "e02212527bc75da3b356aa21307859b7367c3807dc5ca692d8ebe3ee4296c912ad0cbe202e9ea99ed2035240be98946fc4b8bfa23ec0be5e874432a9ce40b289",
+    ut_sha512: str = (
+        "e02212527bc75da3b356aa21307859b7367c3807dc5ca692d8ebe3ee4296c912"
+        "ad0cbe202e9ea99ed2035240be98946fc4b8bfa23ec0be5e874432a9ce40b289"
+    ),
     ut_port_version: int | None = None,
 ) -> None:
     manifest: dict[str, object] = {
         "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
         "name": "shipkit",
         "version": "0.1.10",
-        "dependencies": ["cli11", "glaze", "ut"],
+        "dependencies": (
+            dependencies if dependencies is not None else ["cli11", "glaze", "ut"]
+        ),
     }
     if baseline is not None:
         manifest["builtin-baseline"] = baseline
-    (dest / "vcpkg.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    (dest / "vcpkg.json").write_text(
+        json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+    )
 
     cfg: dict[str, object] = {
         "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg-configuration.schema.json",
@@ -227,7 +275,9 @@ def make_shipkit_tree(
     }
     if ut_port_version is not None:
         ut_meta["port-version"] = ut_port_version
-    (ut_dir / "vcpkg.json").write_text(json.dumps(ut_meta, indent=2) + "\n", encoding="utf-8")
+    (ut_dir / "vcpkg.json").write_text(
+        json.dumps(ut_meta, indent=2) + "\n", encoding="utf-8"
+    )
     (ut_dir / "portfile.cmake").write_text(
         f"""# Header-only. Installs the headers and provides ut::ut.
 vcpkg_from_github(
@@ -245,27 +295,28 @@ vcpkg_from_github(
 class VcpkgUpgradeProviderTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.root = pathlib.Path(self.tmp.name)
         self.git_root = self.root / "git"
         self.git_root.mkdir()
         self.work = self.root / "work"
         self.work.mkdir()
+        self.provider_tmp = self.root / "tmpdir"
+        self.provider_tmp.mkdir()
         self.server = MockServer(self.git_root)
-        self.vcpkg_bare, self.vcpkg_head = init_bare_vcpkg_repo(self.git_root)
         self.addCleanup(self.server.close)
-        self.addCleanup(self.tmp.cleanup)
+        self.vcpkg_bare, self.vcpkg_head = init_bare_vcpkg_repo(self.git_root)
 
     def _base_env(self, **extra: str) -> dict[str, str]:
-        env = os.environ.copy()
-        env.pop("DEPS_UPGRADE_READ_TOKEN", None)
+        env = scrubbed_env()
         env.update(
             {
                 "GIT_ALLOW_PROTOCOL": "file:http",
                 "GIT_CONFIG_NOSYSTEM": "1",
                 "GIT_CONFIG_GLOBAL": os.devnull,
-                "MISE_DEPS_ROOT": str(REPO_ROOT),
                 "MISE_AUTO_INSTALL": "0",
                 "MISE_NOT_FOUND_AUTO_INSTALL": "0",
+                "TMPDIR": str(self.provider_tmp),
                 "VCPKG_UPGRADE_VCPKG_URL": f"file://{self.vcpkg_bare}",
                 "VCPKG_UPGRADE_API_URL": self.server.base_url,
                 "VCPKG_UPGRADE_RAW_URL": self.server.base_url,
@@ -282,13 +333,15 @@ class VcpkgUpgradeProviderTest(unittest.TestCase):
         changes: list[dict[str, object]] | None = None,
         env_extra: dict[str, str] | None = None,
         cwd: pathlib.Path | None = None,
+        req_override: dict[str, object] | None = None,
     ) -> subprocess.CompletedProcess[str]:
+        work_dir = cwd or self.work
         files = (
             ["vcpkg.json", "vcpkg-configuration.json"]
             if provider == "vcpkg-baseline"
             else ["ports/ut/vcpkg.json", "ports/ut/portfile.cmake"]
         )
-        req = {
+        req = req_override or {
             "version": 1,
             "provider": provider,
             "files": files,
@@ -297,11 +350,14 @@ class VcpkgUpgradeProviderTest(unittest.TestCase):
             "cutoff": None,
             "changes": changes or [],
         }
+        env = self._base_env(MISE_DEPS_ROOT=str(work_dir))
+        if env_extra:
+            env.update(env_extra)
         return subprocess.run(
             ["cmake", "-P", str(PROVIDER_SCRIPT), mode],
             input=json.dumps(req),
-            cwd=cwd or self.work,
-            env=self._base_env(**(env_extra or {})),
+            cwd=work_dir,
+            env=env,
             capture_output=True,
             text=True,
             timeout=30,
@@ -320,6 +376,8 @@ class VcpkgUpgradeProviderTest(unittest.TestCase):
         behind_by: int = 0,
         merge_base: str | None = None,
         stamp: str = BASELINE_STAMP,
+        extra_old: dict[str, object] | None = None,
+        extra_new: dict[str, object] | None = None,
     ) -> None:
         self.server.set_json(
             f"/repos/microsoft/vcpkg/compare/{old_sha}...{new_sha}",
@@ -333,24 +391,80 @@ class VcpkgUpgradeProviderTest(unittest.TestCase):
             f"/repos/microsoft/vcpkg/commits/{new_sha}",
             {"sha": new_sha, "commit": {"committer": {"date": stamp}}},
         )
+        old_defs: dict[str, object] = {
+            "cli11": {"baseline": cli11_old},
+            "glaze": {"baseline": glaze_old},
+        }
+        new_defs: dict[str, object] = {
+            "cli11": {"baseline": cli11_new},
+            "glaze": {"baseline": glaze_new},
+        }
+        if extra_old:
+            old_defs.update(extra_old)
+        if extra_new:
+            new_defs.update(extra_new)
         self.server.set_json(
             f"/microsoft/vcpkg/{old_sha}/versions/baseline.json",
-            {
-                "default": {
-                    "cli11": {"baseline": cli11_old},
-                    "glaze": {"baseline": glaze_old},
-                }
-            },
+            {"default": old_defs},
         )
         self.server.set_json(
             f"/microsoft/vcpkg/{new_sha}/versions/baseline.json",
-            {
-                "default": {
-                    "cli11": {"baseline": cli11_new},
-                    "glaze": {"baseline": glaze_new},
-                }
-            },
+            {"default": new_defs},
         )
+
+    def _setup_ut_scenario(
+        self,
+        *,
+        tags: dict[str, str] | None = None,
+        annotated: set[str] | None = None,
+        releases: list[dict[str, object]] | None = None,
+        ut_port_version: int | None = None,
+    ) -> dict[str, str]:
+        tags = tags or {"v1.2.1": "ut 1.2.1", "v1.3.0": "ut 1.3.0"}
+        annotated = annotated if annotated is not None else {"v1.2.1", "v1.3.0"}
+        _, shas = init_bare_ut_repo(self.git_root, tags, annotated=annotated)
+        old_sha = shas.get("v1.2.1", OLD_UT_REF)
+        make_shipkit_tree(
+            self.work, ut_ver="1.2.1", ut_ref=old_sha, ut_port_version=ut_port_version
+        )
+        if releases is None:
+            releases = [
+                {
+                    "tag_name": "v2.0.0",
+                    "draft": True,
+                    "prerelease": False,
+                    "published_at": UT_STAMP,
+                },
+                {
+                    "tag_name": "v1.4.0-rc.1",
+                    "draft": False,
+                    "prerelease": True,
+                    "published_at": UT_STAMP,
+                },
+                {
+                    "tag_name": "v1.3.0",
+                    "draft": False,
+                    "prerelease": False,
+                    "published_at": UT_STAMP,
+                },
+                {
+                    "tag_name": "v1.2.1",
+                    "draft": False,
+                    "prerelease": False,
+                    "published_at": "2026-07-31T10:55:39Z",
+                },
+            ]
+        self.server.set_json("/repos/stephenberry/ut/releases?per_page=100", releases)
+        if "v1.3.0" in shas:
+            self.server.set_json(
+                f"/repos/stephenberry/ut/compare/{old_sha}...{shas['v1.3.0']}",
+                {
+                    "status": "ahead",
+                    "behind_by": 0,
+                    "merge_base_commit": {"sha": old_sha},
+                },
+            )
+        return shas
 
     def test_baseline_happy_path_plan_apply_and_replan(self) -> None:
         make_shipkit_tree(self.work, baseline=OLD_BASELINE)
@@ -377,10 +491,33 @@ class VcpkgUpgradeProviderTest(unittest.TestCase):
         self.assertEqual(apply_res.returncode, 0, msg=apply_res.stderr)
         updated = json.loads((self.work / "vcpkg.json").read_text(encoding="utf-8"))
         self.assertEqual(updated["builtin-baseline"], self.vcpkg_head)
+        self.assertEqual(list(self.provider_tmp.iterdir()), [])
 
         replan = self._run_provider("plan", "vcpkg-baseline")
         self.assertEqual(replan.returncode, 0, msg=replan.stderr)
         self.assertEqual(json.loads(replan.stdout), [])
+
+    def test_baseline_respects_fixture_overlay_and_object_dependencies(self) -> None:
+        custom_port = self.work / "ports" / "custom-overlay"
+        custom_port.mkdir(parents=True)
+        (custom_port / "vcpkg.json").write_text(
+            json.dumps({"name": "custom-overlay", "version": "1.0.0"}),
+            encoding="utf-8",
+        )
+        make_shipkit_tree(
+            self.work,
+            baseline=OLD_BASELINE,
+            dependencies=[
+                {"name": "cli11", "features": []},
+                "glaze",
+                "custom-overlay",
+                "ut",
+            ],
+        )
+        self._configure_baseline_routes(OLD_BASELINE, self.vcpkg_head)
+        res = self._run_provider("plan", "vcpkg-baseline")
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertEqual(json.loads(res.stdout)[0]["to"], self.vcpkg_head)
 
     def test_baseline_up_to_date(self) -> None:
         make_shipkit_tree(self.work, baseline=self.vcpkg_head)
@@ -388,19 +525,25 @@ class VcpkgUpgradeProviderTest(unittest.TestCase):
         self.assertEqual(res.returncode, 0, msg=res.stderr)
         self.assertEqual(json.loads(res.stdout), [])
 
-    def test_baseline_major_bump_marks_breaking(self) -> None:
+    def test_baseline_major_bump_and_zero_major_patch(self) -> None:
         make_shipkit_tree(self.work, baseline=OLD_BASELINE)
         self._configure_baseline_routes(
             OLD_BASELINE, self.vcpkg_head, cli11_old="2.7.2", cli11_new="3.0.0"
         )
         res = self._run_provider("plan", "vcpkg-baseline")
         self.assertEqual(res.returncode, 0, msg=res.stderr)
-        plan = json.loads(res.stdout)
-        self.assertEqual(len(plan), 1)
-        self.assertTrue(plan[0]["breaking"])
+        self.assertTrue(json.loads(res.stdout)[0]["breaking"])
+
+        # A-1: 0.5.0 -> 0.5.1 must not treat "0" as falsy/breaking
+        self._configure_baseline_routes(
+            OLD_BASELINE, self.vcpkg_head, cli11_old="0.5.0", cli11_new="0.5.1"
+        )
+        res_zero = self._run_provider("plan", "vcpkg-baseline")
+        self.assertEqual(res_zero.returncode, 0, msg=res_zero.stderr)
+        self.assertFalse(json.loads(res_zero.stdout)[0]["breaking"])
 
     def test_baseline_config_layout_and_ambiguity_errors(self) -> None:
-        make_shipkit_tree(self.work, baseline=None, config_baseline=OLD_BASELINE)  # type: ignore[arg-type]
+        make_shipkit_tree(self.work, baseline=None, config_baseline=OLD_BASELINE)
         self._configure_baseline_routes(OLD_BASELINE, self.vcpkg_head)
         plan_res = self._run_provider("plan", "vcpkg-baseline")
         self.assertEqual(plan_res.returncode, 0, msg=plan_res.stderr)
@@ -408,61 +551,72 @@ class VcpkgUpgradeProviderTest(unittest.TestCase):
         self.assertEqual(plan[0]["path"], "vcpkg-configuration.json")
         apply_res = self._run_provider("apply", "vcpkg-baseline", changes=plan)
         self.assertEqual(apply_res.returncode, 0, msg=apply_res.stderr)
-        cfg = json.loads((self.work / "vcpkg-configuration.json").read_text(encoding="utf-8"))
+        cfg = json.loads(
+            (self.work / "vcpkg-configuration.json").read_text(encoding="utf-8")
+        )
         self.assertEqual(cfg["default-registry"]["baseline"], self.vcpkg_head)
 
         # Both present -> ambiguous
-        make_shipkit_tree(self.work, baseline=OLD_BASELINE, config_baseline=OLD_BASELINE)
+        make_shipkit_tree(
+            self.work, baseline=OLD_BASELINE, config_baseline=OLD_BASELINE
+        )
         both = self._run_provider("plan", "vcpkg-baseline")
         self.assertNotEqual(both.returncode, 0)
-        self.assertIn("ambiguous", both.stderr.lower())
+        self.assertIn("ambiguous or missing vcpkg baseline", both.stderr.lower())
 
         # Neither present -> missing
-        make_shipkit_tree(self.work, baseline=None, config_baseline=None)  # type: ignore[arg-type]
+        make_shipkit_tree(self.work, baseline=None, config_baseline=None)
         none = self._run_provider("plan", "vcpkg-baseline")
         self.assertNotEqual(none.returncode, 0)
-        self.assertIn("baseline", none.stderr.lower())
+        self.assertIn("ambiguous or missing vcpkg baseline", none.stderr.lower())
 
         # Unexpected kind
-        make_shipkit_tree(self.work, baseline=None, config_baseline=OLD_BASELINE)  # type: ignore[arg-type]
-        cfg = json.loads((self.work / "vcpkg-configuration.json").read_text(encoding="utf-8"))
+        make_shipkit_tree(self.work, baseline=None, config_baseline=OLD_BASELINE)
+        cfg = json.loads(
+            (self.work / "vcpkg-configuration.json").read_text(encoding="utf-8")
+        )
         cfg["default-registry"]["kind"] = "git"
-        (self.work / "vcpkg-configuration.json").write_text(json.dumps(cfg), encoding="utf-8")
+        (self.work / "vcpkg-configuration.json").write_text(
+            json.dumps(cfg), encoding="utf-8"
+        )
         kind = self._run_provider("plan", "vcpkg-baseline")
         self.assertNotEqual(kind.returncode, 0)
-        self.assertIn("registry", kind.stderr.lower())
+        self.assertIn("default-registry kind", kind.stderr.lower())
+
+        # Missing baseline inside default-registry
+        cfg["default-registry"] = {"kind": "builtin"}
+        (self.work / "vcpkg-configuration.json").write_text(
+            json.dumps(cfg), encoding="utf-8"
+        )
+        no_base = self._run_provider("plan", "vcpkg-baseline")
+        self.assertNotEqual(no_base.returncode, 0)
+        self.assertIn("default-registry.baseline", no_base.stderr.lower())
 
     def test_baseline_lookup_failures_never_report_up_to_date(self) -> None:
         make_shipkit_tree(self.work, baseline=OLD_BASELINE)
 
-        # ls-remote unreachable
+        # ls-remote unreachable + tmp_dir cleaned up on die()
         res = self._run_provider(
             "plan",
             "vcpkg-baseline",
-            env_extra={"VCPKG_UPGRADE_VCPKG_URL": f"file://{self.root / 'missing.git'}"},
+            env_extra={
+                "VCPKG_UPGRADE_VCPKG_URL": f"file://{self.root / 'missing.git'}"
+            },
         )
         self.assertNotEqual(res.returncode, 0)
         self.assertNotEqual(res.stdout.strip(), "[]")
+        self.assertEqual(list(self.provider_tmp.iterdir()), [])
 
-        # compare HTTP 500
-        self.server.set_json(
-            f"/repos/microsoft/vcpkg/compare/{OLD_BASELINE}...{self.vcpkg_head}",
-            {"message": "boom"},
-            status=500,
-        )
-        res = self._run_provider("plan", "vcpkg-baseline")
-        self.assertNotEqual(res.returncode, 0)
-        self.assertIn("compare", res.stderr.lower())
-
-        # compare HTTP 403
-        self.server.set_json(
-            f"/repos/microsoft/vcpkg/compare/{OLD_BASELINE}...{self.vcpkg_head}",
-            {"message": "rate limited"},
-            status=403,
-        )
-        res = self._run_provider("plan", "vcpkg-baseline")
-        self.assertNotEqual(res.returncode, 0)
-        self.assertIn("compare", res.stderr.lower())
+        # compare HTTP 500 and 403
+        for status in (500, 403):
+            self.server.set_json(
+                f"/repos/microsoft/vcpkg/compare/{OLD_BASELINE}...{self.vcpkg_head}",
+                {"message": "error"},
+                status=status,
+            )
+            res = self._run_provider("plan", "vcpkg-baseline")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("compare", res.stderr.lower())
 
         # commits HTTP 500
         self._configure_baseline_routes(OLD_BASELINE, self.vcpkg_head)
@@ -476,7 +630,9 @@ class VcpkgUpgradeProviderTest(unittest.TestCase):
         self.assertIn("commit", res.stderr.lower())
 
         # malformed timestamp
-        self._configure_baseline_routes(OLD_BASELINE, self.vcpkg_head, stamp="not-a-timestamp")
+        self._configure_baseline_routes(
+            OLD_BASELINE, self.vcpkg_head, stamp="not-a-timestamp"
+        )
         res = self._run_provider("plan", "vcpkg-baseline")
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("timestamp", res.stderr.lower())
@@ -533,20 +689,61 @@ class VcpkgUpgradeProviderTest(unittest.TestCase):
         data = json.loads((self.work / "vcpkg.json").read_text(encoding="utf-8"))
         self.assertEqual(data["builtin-baseline"], OLD_BASELINE)
 
-    def _setup_ut_scenario(
-        self,
-        *,
-        tags: dict[str, str] | None = None,
-        annotated: set[str] | None = None,
-        releases: list[dict[str, object]] | None = None,
-    ) -> dict[str, str]:
-        tags = tags or {"v1.2.1": "ut 1.2.1", "v1.3.0": "ut 1.3.0"}
-        annotated = annotated if annotated is not None else {"v1.2.1", "v1.3.0"}
-        _, shas = init_bare_ut_repo(self.git_root, tags, annotated=annotated)
-        old_sha = shas.get("v1.2.1", OLD_UT_REF)
-        make_shipkit_tree(self.work, ut_ver="1.2.1", ut_ref=old_sha)
-        if releases is None:
-            releases = [
+    def test_security_url_validation_token_scoping_and_protocol_errors(self) -> None:
+        make_shipkit_tree(self.work, baseline=OLD_BASELINE)
+        self._configure_baseline_routes(OLD_BASELINE, self.vcpkg_head)
+
+        # Embedded credentials rejected and never echoed in stderr (A-3)
+        cred_secret = "cred-" + "secret-value"
+        cred_url = f"https://user:{cred_secret}@example.invalid/repo"
+        res_cred = self._run_provider(
+            "plan", "vcpkg-baseline", env_extra={"VCPKG_UPGRADE_VCPKG_URL": cred_url}
+        )
+        self.assertNotEqual(res_cred.returncode, 0)
+        self.assertIn("credentials", res_cred.stderr.lower())
+        self.assertNotIn(cred_secret, res_cred.stderr)
+        self.assertNotIn(cred_url, res_cred.stderr)
+
+        # Non-loopback http / ftp rejected
+        for bad_url in ("http://example.invalid/api", "ftp://example.invalid/api"):
+            res_bad = self._run_provider(
+                "plan", "vcpkg-baseline", env_extra={"VCPKG_UPGRADE_API_URL": bad_url}
+            )
+            self.assertNotEqual(res_bad.returncode, 0)
+            self.assertIn("unsupported url scheme", res_bad.stderr.lower())
+            self.assertNotIn(bad_url, res_bad.stderr)
+
+        # DEPS_UPGRADE_READ_TOKEN must not be sent to non-api.github.com loopback URL (A-6)
+        res_tok = self._run_provider(
+            "plan",
+            "vcpkg-baseline",
+            env_extra={"DEPS_UPGRADE_READ_TOKEN": FAKE_TOKEN},
+        )
+        self.assertEqual(res_tok.returncode, 0, msg=res_tok.stderr)
+        self.assertNotIn(FAKE_TOKEN, res_tok.stderr)
+        self.assertTrue(all(h is None for h in self.server.get_auth_headers()))
+
+        # Invalid protocol version / provider
+        res_proto = self._run_provider(
+            "plan",
+            "vcpkg-baseline",
+            req_override={"version": 99, "provider": "vcpkg-baseline", "changes": []},
+        )
+        self.assertNotEqual(res_proto.returncode, 0)
+        self.assertIn("protocol", res_proto.stderr.lower())
+
+        res_prov = self._run_provider(
+            "plan",
+            "vcpkg-baseline",
+            req_override={"version": 1, "provider": "unknown-prov", "changes": []},
+        )
+        self.assertNotEqual(res_prov.returncode, 0)
+        self.assertIn("unsupported provider", res_prov.stderr.lower())
+
+    def test_ut_happy_path_out_of_order_releases_peels_tag_and_hashes(self) -> None:
+        # Place v1.2.1 before v1.3.0 to confirm highest semver selection
+        shas = self._setup_ut_scenario(
+            releases=[
                 {
                     "tag_name": "v2.0.0",
                     "draft": True,
@@ -560,38 +757,25 @@ class VcpkgUpgradeProviderTest(unittest.TestCase):
                     "published_at": UT_STAMP,
                 },
                 {
-                    "tag_name": "v1.3.0",
-                    "draft": False,
-                    "prerelease": False,
-                    "published_at": UT_STAMP,
-                },
-                {
                     "tag_name": "v1.2.1",
                     "draft": False,
                     "prerelease": False,
                     "published_at": "2026-07-31T10:55:39Z",
                 },
-            ]
-        self.server.set_json("/repos/stephenberry/ut/releases?per_page=20", releases)
-        if "v1.3.0" in shas:
-            self.server.set_json(
-                f"/repos/stephenberry/ut/compare/{old_sha}...{shas['v1.3.0']}",
                 {
-                    "status": "ahead",
-                    "behind_by": 0,
-                    "merge_base_commit": {"sha": old_sha},
+                    "tag_name": "v1.3.0",
+                    "draft": False,
+                    "prerelease": False,
+                    "published_at": UT_STAMP,
                 },
-            )
-        return shas
-
-    def test_ut_happy_path_ignores_draft_prerelease_peels_tag_and_hashes(self) -> None:
-        shas = self._setup_ut_scenario()
+            ]
+        )
         archive_bytes, expected_sha512 = make_tar_gz(b"ut-1.3.0-bytes\n")
         self.server.set_bytes(
             f"/stephenberry/ut/archive/{shas['v1.3.0']}.tar.gz", archive_bytes
         )
 
-        before_files = set(p.relative_to(self.work) for p in self.work.rglob("*"))
+        before_files = {p.relative_to(self.work) for p in self.work.rglob("*")}
         plan_res = self._run_provider("plan", "vcpkg-ut")
         self.assertEqual(plan_res.returncode, 0, msg=plan_res.stderr)
         plan = json.loads(plan_res.stdout)
@@ -611,12 +795,17 @@ class VcpkgUpgradeProviderTest(unittest.TestCase):
 
         apply_res = self._run_provider("apply", "vcpkg-ut", changes=plan)
         self.assertEqual(apply_res.returncode, 0, msg=apply_res.stderr)
-        after_files = set(p.relative_to(self.work) for p in self.work.rglob("*"))
+        after_files = {p.relative_to(self.work) for p in self.work.rglob("*")}
         self.assertEqual(before_files, after_files)
+        self.assertEqual(list(self.provider_tmp.iterdir()), [])
 
-        meta = json.loads((self.work / "ports" / "ut" / "vcpkg.json").read_text(encoding="utf-8"))
+        meta = json.loads(
+            (self.work / "ports" / "ut" / "vcpkg.json").read_text(encoding="utf-8")
+        )
         self.assertEqual(meta["version"], "1.3.0")
-        portfile = (self.work / "ports" / "ut" / "portfile.cmake").read_text(encoding="utf-8")
+        portfile = (self.work / "ports" / "ut" / "portfile.cmake").read_text(
+            encoding="utf-8"
+        )
         self.assertIn(f"REF {shas['v1.3.0']}", portfile)
         self.assertIn(f"SHA512 {expected_sha512}", portfile)
 
@@ -624,11 +813,41 @@ class VcpkgUpgradeProviderTest(unittest.TestCase):
         self.assertEqual(replan.returncode, 0, msg=replan.stderr)
         self.assertEqual(json.loads(replan.stdout), [])
 
+    def test_ut_apply_is_atomic_on_missing_pin_and_rejects_candidate_moved(
+        self,
+    ) -> None:
+        shas = self._setup_ut_scenario()
+        archive_bytes, _ = make_tar_gz(b"ut-1.3.0-bytes\n")
+        self.server.set_bytes(
+            f"/stephenberry/ut/archive/{shas['v1.3.0']}.tar.gz", archive_bytes
+        )
+        plan = json.loads(self._run_provider("plan", "vcpkg-ut").stdout)
+
+        # Candidate moved on ut apply
+        stale = [dict(plan[0], to="1.3.1")]
+        moved = self._run_provider("apply", "vcpkg-ut", changes=stale)
+        self.assertNotEqual(moved.returncode, 0)
+        self.assertIn("candidate moved", moved.stderr.lower())
+
+        # A-2: make vcpkg.json unmatchable (`"version":"1.2.1"` without space) and ensure
+        # portfile.cmake is NOT partially overwritten.
+        meta_path = self.work / "ports" / "ut" / "vcpkg.json"
+        portfile_path = self.work / "ports" / "ut" / "portfile.cmake"
+        orig_portfile = portfile_path.read_text(encoding="utf-8")
+        compact_meta = json.dumps(json.loads(meta_path.read_text(encoding="utf-8")))
+        meta_path.write_text(compact_meta.replace('": "', '":"'), encoding="utf-8")
+        res = self._run_provider("apply", "vcpkg-ut", changes=plan)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("ambiguous or missing pin", res.stderr.lower())
+        self.assertEqual(portfile_path.read_text(encoding="utf-8"), orig_portfile)
+
     def test_ut_up_to_date(self) -> None:
-        _, shas = init_bare_ut_repo(self.git_root, {"v1.2.1": "ut 1.2.1"}, annotated={"v1.2.1"})
+        _, shas = init_bare_ut_repo(
+            self.git_root, {"v1.2.1": "ut 1.2.1"}, annotated={"v1.2.1"}
+        )
         make_shipkit_tree(self.work, ut_ver="1.2.1", ut_ref=shas["v1.2.1"])
         self.server.set_json(
-            "/repos/stephenberry/ut/releases?per_page=20",
+            "/repos/stephenberry/ut/releases?per_page=100",
             [
                 {
                     "tag_name": "v1.2.1",
@@ -643,11 +862,13 @@ class VcpkgUpgradeProviderTest(unittest.TestCase):
         self.assertEqual(json.loads(res.stdout), [])
 
     def test_ut_moved_tag_rejected(self) -> None:
-        _, shas = init_bare_ut_repo(self.git_root, {"v1.2.1": "ut 1.2.1"}, annotated={"v1.2.1"})
+        _, shas = init_bare_ut_repo(
+            self.git_root, {"v1.2.1": "ut 1.2.1"}, annotated={"v1.2.1"}
+        )
         make_shipkit_tree(self.work, ut_ver="1.2.1", ut_ref=OLD_UT_REF)
         self.assertNotEqual(shas["v1.2.1"], OLD_UT_REF)
         self.server.set_json(
-            "/repos/stephenberry/ut/releases?per_page=20",
+            "/repos/stephenberry/ut/releases?per_page=100",
             [
                 {
                     "tag_name": "v1.2.1",
@@ -691,17 +912,44 @@ class VcpkgUpgradeProviderTest(unittest.TestCase):
     def test_ut_failures_never_report_up_to_date(self) -> None:
         shas = self._setup_ut_scenario()
 
+        # Non-zero port-version rejected
+        make_shipkit_tree(
+            self.work, ut_ver="1.2.1", ut_ref=shas["v1.2.1"], ut_port_version=1
+        )
+        pv_res = self._run_provider("plan", "vcpkg-ut")
+        self.assertNotEqual(pv_res.returncode, 0)
+        self.assertIn("port-version", pv_res.stderr.lower())
+        make_shipkit_tree(self.work, ut_ver="1.2.1", ut_ref=shas["v1.2.1"])
+
         # Releases API 500
         self.server.set_json(
-            "/repos/stephenberry/ut/releases?per_page=20", {"message": "boom"}, status=500
+            "/repos/stephenberry/ut/releases?per_page=100",
+            {"message": "boom"},
+            status=500,
         )
         res = self._run_provider("plan", "vcpkg-ut")
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("release", res.stderr.lower())
 
+        # A-4: draft=null must fail closed, never pass as stable
+        self.server.set_json(
+            "/repos/stephenberry/ut/releases?per_page=100",
+            [
+                {
+                    "tag_name": "v1.3.0",
+                    "draft": None,
+                    "prerelease": False,
+                    "published_at": UT_STAMP,
+                }
+            ],
+        )
+        null_res = self._run_provider("plan", "vcpkg-ut")
+        self.assertNotEqual(null_res.returncode, 0)
+        self.assertIn("boolean", null_res.stderr.lower())
+
         # Tag missing in ls-remote
         self.server.set_json(
-            "/repos/stephenberry/ut/releases?per_page=20",
+            "/repos/stephenberry/ut/releases?per_page=100",
             [
                 {
                     "tag_name": "v1.9.9",
@@ -717,7 +965,7 @@ class VcpkgUpgradeProviderTest(unittest.TestCase):
 
         # Older upstream release
         self.server.set_json(
-            "/repos/stephenberry/ut/releases?per_page=20",
+            "/repos/stephenberry/ut/releases?per_page=100",
             [
                 {
                     "tag_name": "v1.1.0",
@@ -733,7 +981,7 @@ class VcpkgUpgradeProviderTest(unittest.TestCase):
 
         # Diverged history
         self.server.set_json(
-            "/repos/stephenberry/ut/releases?per_page=20",
+            "/repos/stephenberry/ut/releases?per_page=100",
             [
                 {
                     "tag_name": "v1.3.0",
@@ -767,12 +1015,16 @@ class VcpkgUpgradeProviderTest(unittest.TestCase):
         plan_res = self._run_provider("plan", "vcpkg-ut")
         self.assertEqual(plan_res.returncode, 0, msg=plan_res.stderr)
         plan = json.loads(plan_res.stdout)
-        before_portfile = (self.work / "ports" / "ut" / "portfile.cmake").read_text(
+        before_portfile = (
+            self.work / "ports" / "ut" / "portfile.cmake"
+        ).read_text(encoding="utf-8")
+        before_meta = (self.work / "ports" / "ut" / "vcpkg.json").read_text(
             encoding="utf-8"
         )
-        before_meta = (self.work / "ports" / "ut" / "vcpkg.json").read_text(encoding="utf-8")
         self.server.set_bytes(
-            f"/stephenberry/ut/archive/{shas['v1.3.0']}.tar.gz", b"missing", status=404
+            f"/stephenberry/ut/archive/{shas['v1.3.0']}.tar.gz",
+            b"missing",
+            status=404,
         )
         apply_res = self._run_provider("apply", "vcpkg-ut", changes=plan)
         self.assertNotEqual(apply_res.returncode, 0)
@@ -786,41 +1038,32 @@ class VcpkgUpgradeProviderTest(unittest.TestCase):
         )
 
         # Empty archive rejected
-        self.server.set_bytes(f"/stephenberry/ut/archive/{shas['v1.3.0']}.tar.gz", b"")
+        self.server.set_bytes(
+            f"/stephenberry/ut/archive/{shas['v1.3.0']}.tar.gz", b""
+        )
         apply_empty = self._run_provider("apply", "vcpkg-ut", changes=plan)
         self.assertNotEqual(apply_empty.returncode, 0)
         self.assertIn("empty", apply_empty.stderr.lower())
 
-    def test_mise_group_isolation_and_renovate_separation(self) -> None:
-        # Check renovate.json disables vcpkg files
-        renovate = json.loads((REPO_ROOT / "renovate.json").read_text(encoding="utf-8"))
-        disabled_patterns: set[str] = set()
-        for rule in renovate.get("packageRules", []):
-            if rule.get("enabled") is False:
-                disabled_patterns.update(rule.get("matchFileNames", []))
-        self.assertTrue(
-            {"vcpkg.json", "vcpkg-configuration.json", "ports/**"}.issubset(disabled_patterns),
-            msg=f"renovate.json missing vcpkg disable rule; got {disabled_patterns}",
-        )
+    # altitude-ok: runs real mise --dry-run on a scratch git copy with loopback mock to verify disjoint ownership and group failure isolation
+    def test_mise_group_isolation(self) -> None:
+        mise_real = shutil.which("mise")
+        cmake_real = shutil.which("cmake")
+        self.assertIsNotNone(mise_real, msg="mise must be on PATH")
+        self.assertIsNotNone(cmake_real, msg="cmake must be on PATH")
+        assert mise_real is not None and cmake_real is not None
 
-        # Disposable git copy for real mise dry-run verification
         scratch = self.root / "mise-repo"
         scratch.mkdir()
         shas = self._setup_ut_scenario()
-        for rel in (
-            "mise.toml",
-            "cmake/vcpkg-upgrade.cmake",
-            "vcpkg.json",
-            "vcpkg-configuration.json",
-            "ports/ut/vcpkg.json",
-            "ports/ut/portfile.cmake",
-        ):
+        for rel in ("mise.toml", "cmake/vcpkg-upgrade.cmake"):
             src = REPO_ROOT / rel
             dst = scratch / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
-        # Replace ut REF with the local bare repo tag SHA so ut can compare cleanly
-        make_shipkit_tree(scratch, baseline=OLD_BASELINE, ut_ver="1.2.1", ut_ref=shas["v1.2.1"])
+        make_shipkit_tree(
+            scratch, baseline=OLD_BASELINE, ut_ver="1.2.1", ut_ref=shas["v1.2.1"]
+        )
         (scratch / "triplets").mkdir(exist_ok=True)
         run_git(scratch, "init", "-b", "main")
         run_git(scratch, "add", ".")
@@ -829,22 +1072,29 @@ class VcpkgUpgradeProviderTest(unittest.TestCase):
         self._configure_baseline_routes(OLD_BASELINE, self.vcpkg_head)
         cmake_dir = self.root / "cmake-bin"
         cmake_dir.mkdir(exist_ok=True)
-        cmake_real = shutil.which("cmake")
-        self.assertIsNotNone(cmake_real)
-        assert cmake_real is not None
         (cmake_dir / "cmake").symlink_to(cmake_real)
+        mise_home = self.root / "mise-home"
+        for sub in ("cfg", "data", "cache", "state"):
+            (mise_home / sub).mkdir(parents=True, exist_ok=True)
+        empty_toml = mise_home / "empty.toml"
+        empty_toml.write_text("", encoding="utf-8")
+
         env = self._base_env(
             MISE_EXPERIMENTAL="1",
             MISE_NO_HOOKS="1",
             MISE_TRUSTED_CONFIG_PATHS=str(scratch),
-            MISE_CONFIG_DIR=str(self.root / "empty-mise-cfg"),
+            MISE_CONFIG_DIR=str(mise_home / "cfg"),
+            MISE_DATA_DIR=str(mise_home / "data"),
+            MISE_CACHE_DIR=str(mise_home / "cache"),
+            MISE_STATE_DIR=str(mise_home / "state"),
+            MISE_GLOBAL_CONFIG_FILE=str(empty_toml),
+            MISE_SYSTEM_CONFIG_FILE=str(empty_toml),
             PATH=f"{cmake_dir}{os.pathsep}{os.environ['PATH']}",
         )
-        (self.root / "empty-mise-cfg").mkdir(exist_ok=True)
 
-        # 1. Whole-project mise deps upgrade --dry-run exits 0 (disjoint ownership)
+        # 1. Whole-project mise deps upgrade --dry-run exits 0 and plans both providers
         deps_dry = subprocess.run(
-            ["mise", "deps", "upgrade", "--dry-run"],
+            [mise_real, "deps", "upgrade", "--dry-run"],
             cwd=scratch,
             env=env,
             capture_output=True,
@@ -852,12 +1102,17 @@ class VcpkgUpgradeProviderTest(unittest.TestCase):
             timeout=30,
         )
         self.assertEqual(
-            deps_dry.returncode, 0, msg=f"stdout={deps_dry.stdout}\nstderr={deps_dry.stderr}"
+            deps_dry.returncode,
+            0,
+            msg=f"stdout={deps_dry.stdout}\nstderr={deps_dry.stderr}",
         )
+        self.assertIn("microsoft-vcpkg", deps_dry.stdout)
+        self.assertIn(self.vcpkg_head, deps_dry.stdout)
+        self.assertIn("ut", deps_dry.stdout)
 
-        # 2. mise upgrade --pr --dry-run --json lists only vcpkg-baseline and vcpkg-ut
+        # 2. mise upgrade --pr --dry-run --json lists only vcpkg-baseline and vcpkg-ut with expected targets
         all_groups = subprocess.run(
-            ["mise", "upgrade", "--pr", "--dry-run", "--json"],
+            [mise_real, "upgrade", "--pr", "--dry-run", "--json"],
             cwd=scratch,
             env=env,
             capture_output=True,
@@ -870,15 +1125,27 @@ class VcpkgUpgradeProviderTest(unittest.TestCase):
             msg=f"stdout={all_groups.stdout}\nstderr={all_groups.stderr}",
         )
         parsed = json.loads(all_groups.stdout)
-        group_names = sorted(entry["group"] for entry in parsed)
-        self.assertEqual(group_names, ["vcpkg-baseline", "vcpkg-ut"])
+        by_group = {entry["group"]: entry for entry in parsed}
+        self.assertEqual(sorted(by_group), ["vcpkg-baseline", "vcpkg-ut"])
+        self.assertEqual(by_group["vcpkg-baseline"]["packages"][0]["to"], self.vcpkg_head)
+        self.assertEqual(by_group["vcpkg-ut"]["packages"][0]["to"], "1.3.0")
 
         # 3. ut outage does NOT block vcpkg-baseline
         self.server.set_json(
-            "/repos/stephenberry/ut/releases?per_page=20", {"message": "down"}, status=500
+            "/repos/stephenberry/ut/releases?per_page=100",
+            {"message": "down"},
+            status=500,
         )
         only_baseline = subprocess.run(
-            ["mise", "upgrade", "--pr", "--dry-run", "--json", "--group", "vcpkg-baseline"],
+            [
+                mise_real,
+                "upgrade",
+                "--pr",
+                "--dry-run",
+                "--json",
+                "--group",
+                "vcpkg-baseline",
+            ],
             cwd=scratch,
             env=env,
             capture_output=True,
@@ -890,11 +1157,14 @@ class VcpkgUpgradeProviderTest(unittest.TestCase):
             0,
             msg=f"stdout={only_baseline.stdout}\nstderr={only_baseline.stderr}",
         )
-        self.assertEqual(json.loads(only_baseline.stdout)[0]["group"], "vcpkg-baseline")
+        baseline_out = json.loads(only_baseline.stdout)
+        self.assertEqual(len(baseline_out), 1)
+        self.assertEqual(baseline_out[0]["group"], "vcpkg-baseline")
+        self.assertEqual(baseline_out[0]["packages"][0]["to"], self.vcpkg_head)
 
         # 4. baseline outage does NOT block vcpkg-ut
         self.server.set_json(
-            "/repos/stephenberry/ut/releases?per_page=20",
+            "/repos/stephenberry/ut/releases?per_page=100",
             [
                 {
                     "tag_name": "v1.3.0",
@@ -907,7 +1177,7 @@ class VcpkgUpgradeProviderTest(unittest.TestCase):
         env_bad_vcpkg = env.copy()
         env_bad_vcpkg["VCPKG_UPGRADE_VCPKG_URL"] = f"file://{self.root / 'missing.git'}"
         only_ut = subprocess.run(
-            ["mise", "upgrade", "--pr", "--dry-run", "--json", "--group", "vcpkg-ut"],
+            [mise_real, "upgrade", "--pr", "--dry-run", "--json", "--group", "vcpkg-ut"],
             cwd=scratch,
             env=env_bad_vcpkg,
             capture_output=True,
@@ -919,7 +1189,10 @@ class VcpkgUpgradeProviderTest(unittest.TestCase):
             0,
             msg=f"stdout={only_ut.stdout}\nstderr={only_ut.stderr}",
         )
-        self.assertEqual(json.loads(only_ut.stdout)[0]["group"], "vcpkg-ut")
+        ut_out = json.loads(only_ut.stdout)
+        self.assertEqual(len(ut_out), 1)
+        self.assertEqual(ut_out[0]["group"], "vcpkg-ut")
+        self.assertEqual(ut_out[0]["packages"][0]["to"], "1.3.0")
 
 
 if __name__ == "__main__":

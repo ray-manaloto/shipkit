@@ -49,6 +49,9 @@ function(checked_hex value width label)
 endfunction()
 
 function(checked_url url allow_file label)
+  if(url MATCHES "^[a-zA-Z]+://[^/?#]*@")
+    die("URL with embedded credentials rejected for ${label}")
+  endif()
   if(url MATCHES "^https://")
     return()
   endif()
@@ -58,7 +61,7 @@ function(checked_url url allow_file label)
   if(allow_file AND url MATCHES "^file://")
     return()
   endif()
-  die("unsupported URL scheme for ${label}: ${url}")
+  die("unsupported URL scheme for ${label}")
 endfunction()
 
 function(checked_timestamp ts label)
@@ -74,7 +77,11 @@ function(download_file url dest label is_api)
   set(headers HTTPHEADER "User-Agent: shipkit-vcpkg-upgrade")
   if(is_api)
     list(APPEND headers HTTPHEADER "Accept: application/vnd.github+json")
-    if(DEFINED ENV{DEPS_UPGRADE_READ_TOKEN} AND NOT "$ENV{DEPS_UPGRADE_READ_TOKEN}" STREQUAL "")
+    if(
+      url MATCHES "^https://api\\.github\\.com/"
+      AND DEFINED ENV{DEPS_UPGRADE_READ_TOKEN}
+      AND NOT "$ENV{DEPS_UPGRADE_READ_TOKEN}" STREQUAL ""
+    )
       list(APPEND headers HTTPHEADER "Authorization: Bearer $ENV{DEPS_UPGRADE_READ_TOKEN}")
     endif()
   endif()
@@ -90,7 +97,7 @@ function(download_file url dest label is_api)
   list(GET dl_status 0 dl_code)
   list(GET dl_status 1 dl_msg)
   if(NOT dl_code EQUAL 0)
-    die("${label} lookup failed (${url}): ${dl_msg}")
+    die("${label} lookup failed: ${dl_msg}")
   endif()
 endfunction()
 
@@ -122,15 +129,21 @@ function(verify_fast_forward repo_path old_sha new_sha label)
   endif()
 endfunction()
 
-function(edit_unique path old_text new_text)
-  file(READ "${path}" before)
-  string(FIND "${before}" "${old_text}" first_pos)
-  string(FIND "${before}" "${old_text}" last_pos REVERSE)
+function(
+  replace_unique
+  content
+  old_text
+  new_text
+  label
+  out_var
+)
+  string(FIND "${content}" "${old_text}" first_pos)
+  string(FIND "${content}" "${old_text}" last_pos REVERSE)
   if(first_pos LESS 0 OR NOT first_pos EQUAL last_pos)
-    die("ambiguous or missing pin in ${path}")
+    die("ambiguous or missing pin in ${label}")
   endif()
-  string(REPLACE "${old_text}" "${new_text}" after "${before}")
-  file(WRITE "${path}" "${after}")
+  string(REPLACE "${old_text}" "${new_text}" updated "${content}")
+  set(${out_var} "${updated}" PARENT_SCOPE)
 endfunction()
 
 function(is_overlay_port dep_name cfg_json out_var)
@@ -204,8 +217,10 @@ if(provider STREQUAL "vcpkg-baseline")
   string(JSON old ERROR_VARIABLE no_old GET "${manifest}" builtin-baseline)
   if(no_reg AND NOT no_old)
     set(path "vcpkg.json")
+    set(target_text "${manifest}")
   elseif(no_old AND NOT no_reg)
     set(path "vcpkg-configuration.json")
+    set(target_text "${cfg}")
     string(JSON kind ERROR_VARIABLE no_kind GET "${reg}" kind)
     if(no_kind OR NOT kind STREQUAL "builtin")
       die("unexpected default-registry kind in vcpkg-configuration.json")
@@ -227,7 +242,7 @@ if(provider STREQUAL "vcpkg-baseline")
     OUTPUT_STRIP_TRAILING_WHITESPACE
   )
   if(NOT ls_rc EQUAL 0)
-    die("vcpkg ls-remote failed (${vcpkg_url}): ${ls_err}")
+    die("vcpkg ls-remote failed (exit ${ls_rc})")
   endif()
   if(NOT ls_out MATCHES "^([0-9a-f]+)\tHEAD$")
     die("vcpkg ls-remote returned unexpected output")
@@ -312,7 +327,7 @@ if(provider STREQUAL "vcpkg-baseline")
         else()
           set(new_major "")
         endif()
-        if(NOT old_major OR NOT new_major OR NOT old_major STREQUAL new_major)
+        if(old_major STREQUAL "" OR new_major STREQUAL "" OR NOT old_major STREQUAL new_major)
           set(held true)
         endif()
       endforeach()
@@ -320,7 +335,8 @@ if(provider STREQUAL "vcpkg-baseline")
 
     propose("microsoft-vcpkg" "${path}" "${old}" "${next}" "${stamp}" "${held}")
     if(take)
-      edit_unique("${path}" "${old}" "${next}")
+      replace_unique("${target_text}" "${old}" "${next}" "${path}" updated_text)
+      file(WRITE "${path}" "${updated_text}")
     endif()
   endif()
 
@@ -360,7 +376,7 @@ elseif(provider STREQUAL "vcpkg-ut")
   checked_hex("${old_sha512}" 128 "ut SHA512")
 
   fetch_json(
-    "${api_url}/repos/${repo}/releases?per_page=20"
+    "${api_url}/repos/${repo}/releases?per_page=100"
     "ut releases"
     TRUE
     releases_json
@@ -376,11 +392,13 @@ elseif(provider STREQUAL "vcpkg-ut")
   if(rel_len GREATER 0)
     math(EXPR last_rel "${rel_len} - 1")
     foreach(ri RANGE 0 ${last_rel})
-      string(JSON is_draft ERROR_VARIABLE err_d GET "${releases_json}" ${ri} draft)
-      string(JSON is_pre ERROR_VARIABLE err_p GET "${releases_json}" ${ri} prerelease)
-      if(err_d OR err_p)
-        die("ut release entry missing draft/prerelease fields")
+      string(JSON d_type ERROR_VARIABLE err_dt TYPE "${releases_json}" ${ri} draft)
+      string(JSON p_type ERROR_VARIABLE err_pt TYPE "${releases_json}" ${ri} prerelease)
+      if(err_dt OR err_pt OR NOT d_type STREQUAL "BOOLEAN" OR NOT p_type STREQUAL "BOOLEAN")
+        die("ut release entry missing boolean draft/prerelease fields")
       endif()
+      string(JSON is_draft GET "${releases_json}" ${ri} draft)
+      string(JSON is_pre GET "${releases_json}" ${ri} prerelease)
       if(is_draft OR is_pre)
         continue()
       endif()
@@ -420,16 +438,23 @@ elseif(provider STREQUAL "vcpkg-ut")
     OUTPUT_STRIP_TRAILING_WHITESPACE
   )
   if(NOT tag_rc EQUAL 0 OR tag_out STREQUAL "")
-    die("ut tag lookup failed for ${next_tag}: ${tag_err}")
+    die("ut tag lookup failed for ${next_tag} (exit ${tag_rc})")
   endif()
   string(REPLACE "\n" ";" tag_lines "${tag_out}")
   set(direct_sha "")
   set(peeled_sha "")
   foreach(line IN LISTS tag_lines)
-    if(line MATCHES "^([0-9a-f]+)\trefs/tags/${next_tag}\\^\\{\\}$")
-      set(peeled_sha "${CMAKE_MATCH_1}")
-    elseif(line MATCHES "^([0-9a-f]+)\trefs/tags/${next_tag}$")
-      set(direct_sha "${CMAKE_MATCH_1}")
+    string(FIND "${line}" "\t" tab_pos)
+    if(tab_pos LESS 1)
+      continue()
+    endif()
+    string(SUBSTRING "${line}" 0 ${tab_pos} line_sha)
+    math(EXPR ref_start "${tab_pos} + 1")
+    string(SUBSTRING "${line}" ${ref_start} -1 line_ref)
+    if(line_ref STREQUAL "refs/tags/${next_tag}^{}")
+      set(peeled_sha "${line_sha}")
+    elseif(line_ref STREQUAL "refs/tags/${next_tag}")
+      set(direct_sha "${line_sha}")
     endif()
   endforeach()
   if(NOT peeled_sha STREQUAL "")
@@ -443,7 +468,9 @@ elseif(provider STREQUAL "vcpkg-ut")
 
   if(next_ver VERSION_EQUAL old_ver)
     if(NOT next_ref STREQUAL old_ref)
-      die("ut tag ${next_tag} moved (${old_ref} -> ${next_ref}); requires manual review")
+      die(
+        "ut tag ${next_tag} moved (${old_ref} -> ${next_ref}); requires manual review"
+      )
     endif()
   else()
     verify_fast_forward("${repo}" "${old_ref}" "${next_ref}" "ut release")
@@ -469,13 +496,30 @@ elseif(provider STREQUAL "vcpkg-ut")
       file(SHA512 "${archive_path}" next_sha512)
       file(REMOVE "${archive_path}")
       checked_hex("${next_sha512}" 128 "ut downloaded SHA512")
-      edit_unique("${portfile_path}" "REF ${old_ref}" "REF ${next_ref}")
-      edit_unique("${portfile_path}" "SHA512 ${old_sha512}" "SHA512 ${next_sha512}")
-      edit_unique(
-        "${meta_path}"
+      # Validate all three unique replacements in memory before writing either file.
+      replace_unique(
+        "${recipe}"
+        "REF ${old_ref}"
+        "REF ${next_ref}"
+        "${portfile_path}"
+        new_recipe
+      )
+      replace_unique(
+        "${new_recipe}"
+        "SHA512 ${old_sha512}"
+        "SHA512 ${next_sha512}"
+        "${portfile_path}"
+        new_recipe
+      )
+      replace_unique(
+        "${meta}"
         "\"version\": \"${old_ver}\""
         "\"version\": \"${next_ver}\""
+        "${meta_path}"
+        new_meta
       )
+      file(WRITE "${portfile_path}" "${new_recipe}")
+      file(WRITE "${meta_path}" "${new_meta}")
     endif()
   endif()
 

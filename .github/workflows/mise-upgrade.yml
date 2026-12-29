@@ -65,6 +65,12 @@ jobs:
         run: |
           args=(upgrade --pr)
           if [[ -n "${GROUP}" ]]; then
-            args+=(--group "${GROUP}")
+            case "${GROUP}" in
+              vcpkg-baseline | vcpkg-ut) args+=("--group=${GROUP}") ;;
+              *)
+                echo "ERROR: unknown group '${GROUP}' (expected vcpkg-baseline or vcpkg-ut)" >&2
+                exit 1
+                ;;
+            esac
           fi
           mise "${args[@]}"

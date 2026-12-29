@@ -135,6 +135,11 @@ local const fastSteps: Mapping<String, Step | Group> = (picked) {
     exclude = buildExcludes
     check = "rc=0; rg -n '/(Users|home)/[A-Za-z0-9._-]+/' {{files}} || rc=$?; test $rc -eq 1"
   }
+  ["renovate-vcpkg-separation"] = new Step {
+    glob = List("renovate.json")
+    check =
+      #"python3 -I -c 'import json, sys; need = {"vcpkg.json", "vcpkg-configuration.json", "ports/**"}; state = {}; cfg = json.load(open(sys.argv[1], encoding="utf-8")); [state.update({p: False for p in (set(r.get("matchFileNames", ())) & need)}) if r.get("enabled") is False and not (set(r) - {"description", "matchFileNames", "enabled"}) else (state.update({p: True for p in (need if "matchFileNames" not in r or "*" in r.get("matchFileNames", ()) else (set(r.get("matchFileNames", ())) & need))}) if r.get("enabled") is True else None) for r in cfg.get("packageRules", [])]; bad = sorted(p for p in need if state.get(p) is not False); sys.exit(f"renovate.json does not keep disabled: {bad}" if bad else 0)' renovate.json"#
+  }
 }
 
 steps = fastSteps
