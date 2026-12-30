@@ -1309,6 +1309,37 @@ jobs:
     expect(ship_res->required_source == "head-check-runs");
     expect(ship_res->ready_command.find("--match-head-commit " + head) != std::string::npos);
 
+    {
+      // A GitHub App token cannot read /user. The ship then takes git's noreply address, and
+      // refuses a private one before the push without showing it.
+      auto const signed_in = runner.handler;
+      runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+        if (shipkit::util::join(spec.argv, " ") == "gh api user") {
+          return {1, "", "gh: Resource not accessible by integration (HTTP 403)\n", false};
+        }
+        return signed_in(spec);
+      };
+      std::string const app = "123456+my-app[bot]@users.noreply.github.com";
+      (void)git_cmd(real_runner, main_repo, {"config", "user.email", app});
+      auto as_app = shipkit::run_pr_ship(runner, ship_opts, out, err_out);
+      expect(as_app.has_value() && as_app->author_email == app)
+        << (as_app.has_value() ? as_app->author_email : as_app.error().message);
+      expect(as_app.has_value() && as_app->ready_command.ends_with("--author-email '" + app + "'"));
+
+      std::string const address = "someone@example.com";
+      (void)git_cmd(real_runner, main_repo, {"config", "user.email", address});
+      runner.recorded.clear();
+      std::ostringstream said;
+      auto refused = shipkit::run_pr_ship(runner, ship_opts, said, said);
+      expect(!refused.has_value() && refused.error().code == shipkit::ExitCode::refused);
+      expect(!refused.has_value() && !(said.str() + refused.error().message).contains(address));
+      expect(std::ranges::none_of(runner.recorded, [](std::vector<std::string> const &argv) {
+        return std::ranges::find(argv, std::string("push")) != argv.end();
+      }));
+      (void)git_cmd(real_runner, main_repo, {"config", "--unset", "user.email"});
+      runner.handler = signed_in;
+    }
+
     struct VerdictCase {
       std::string check;
       std::string other;
@@ -1818,6 +1849,71 @@ jobs:
         if (mode == "occupied" || mode == "new checkout" || concurrent_checkout) {
           expect(git_cmd(real, other, {"rev-parse", "HEAD"}) == expected_tip) << mode;
         }
+      }
+    }
+  };
+
+  "installation token 403 on gh api user falls back to a noreply git email"_test = [] {
+    ScopedEnv pin_host("GH_HOST", "github.com");
+    MockRunner runner;
+    shipkit::ProcessResult user_res{0, R"({"id":12345,"login":"octo-cat"})", "", false};
+    shipkit::ProcessResult email_res{0, "", "", false};
+    runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+      auto joined = shipkit::util::join(spec.argv, " ");
+      if (joined.find("api user") != std::string::npos) {
+        return user_res;
+      }
+      expect(joined.find("config --get user.email") != std::string::npos) << joined;
+      return email_res;
+    };
+    auto const cwd = std::filesystem::temp_directory_path();
+    shipkit::GitHubClient gh(runner, cwd);
+    shipkit::GitClient git(runner, cwd);
+
+    auto user = gh.detect_noreply_email(git);
+    expect(user.has_value() && *user == "12345+octo-cat@users.noreply.github.com");
+
+    user_res = {1, "", "gh: Resource not accessible by integration (HTTP 403)\n", false};
+    for (std::string const noreply :
+         {"41898282+app-bot@users.noreply.github.com", "app-bot@users.noreply.github.com",
+          "123456+my-app[bot]@users.noreply.github.com"}) {
+      email_res = {0, noreply + "\n", "", false};
+      auto fallback = gh.detect_noreply_email(git);
+      expect(fallback.has_value() && *fallback == noreply)
+        << (fallback.has_value() ? *fallback : fallback.error().message);
+    }
+
+    for (auto const &configured :
+         std::vector<shipkit::ProcessResult>{{0, "dev@example.com\n", "", false},
+                                             {0, "x1+bot@users.noreply.github.com\n", "", false},
+                                             {0, "bot@users.noreply.github.com.evil\n", "", false},
+                                             {0, "1+[bot]@users.noreply.github.com\n", "", false},
+                                             {1, "", "", false}}) {
+      email_res = configured;
+      auto refused = gh.detect_noreply_email(git);
+      expect(!refused.has_value());
+      if (!refused.has_value()) {
+        expect(refused.error().code == shipkit::ExitCode::refused);
+        expect(refused.error().message.find("--author-email") != std::string::npos);
+        expect(refused.error().message.find(".shipkit.toml") != std::string::npos);
+        auto const address = shipkit::util::trim(configured.stdout_str);
+        expect(address.empty() || !refused.error().message.contains(address));
+      }
+    }
+
+    // Any other answer keeps its own error and never consults git config.
+    for (auto const &[answer, expected] :
+         std::vector<std::pair<shipkit::ProcessResult, std::string>>{
+           {{1, "", "gh: Bad credentials (HTTP 401)\n", false}, "HTTP 401"},
+           {{1, "", "gh: Resource protected by organization SAML (HTTP 403)\n", false}, "SAML"},
+           {{1, "", "gh: Resource not accessible by integration (HTTP 404)\n", false}, "HTTP 404"},
+           {{0, R"({"login":"octo-cat"})", "", false}, "no valid account id and login"}}) {
+      runner.recorded.clear();
+      user_res = answer;
+      auto other = gh.detect_noreply_email(git);
+      expect(!other.has_value() && other.error().message.contains(expected)) << expected;
+      for (auto const &argv : runner.recorded) {
+        expect(argv.front() == "gh") << shipkit::util::join(argv, " ");
       }
     }
   };
@@ -3102,6 +3198,41 @@ jobs:
              && r2->removed_worktree && r2->deleted_branch);
       expect(!fs::exists(sib2) && !fs::exists(new2));
     }
+  };
+
+  "worktree new creates nothing when the worktrees cannot be listed"_test = [] {
+    ScopedEnv git_no_sys("GIT_CONFIG_NOSYSTEM", "1");
+    ScopedEnv git_no_glob("GIT_CONFIG_GLOBAL", "/dev/null");
+    ScopedEnv no_root("SHIPKIT_WORKTREE_ROOT", std::nullopt);
+    TempDir tmp("shipkit-nolist");
+    ScopedEnv home("HOME", tmp.path.string());
+    auto const release = tmp.path / ".local" / "share" / "agy-pwf" / "current";
+    write_file(release / ".agy-pwf-release.json", R"({"skill_pkg_rel":"p"})");
+    for (auto const *name : {"init-session", "resolve-plan-dir", "attest-plan", "plan-doctor"}) {
+      write_file(release / "p" / "scripts" / (std::string(name) + ".sh"), "exit 0\n");
+    }
+    shipkit::SystemProcessRunner real_runner;
+    auto const repo = tmp.path / "repo";
+    (void)git_cmd(real_runner, tmp.path, {"init", "-q", "-b", "main", repo.string()});
+    commit_file(real_runner, repo, "README");
+
+    MockRunner runner;
+    bool listed = false;
+    runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+      auto const joined = shipkit::util::join(spec.argv, " ");
+      if (joined.find("worktree list") != std::string::npos && listed) {
+        return {128, "", "fatal: cannot list", false};
+      }
+      listed = listed || joined.find("worktree list") != std::string::npos;
+      return real_runner.run(spec);
+    };
+    shipkit::WorktreeNewOptions opts{"feat", "HEAD", std::nullopt, repo};
+    std::ostringstream out;
+    std::ostringstream err_out;
+    auto const res = shipkit::run_worktree_new(runner, opts, out, err_out);
+    expect(!res.has_value() && res.error().message.find("cannot list") != std::string::npos)
+      << (res.has_value() ? "created" : res.error().message);
+    expect(!std::filesystem::exists(tmp.path / "repo-feat"));
   };
 
   "worktree root may not put worktrees inside the repository or another checkout"_test = [] {
