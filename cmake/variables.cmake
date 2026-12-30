@@ -1,5 +1,24 @@
 include(CMakeDependentOption)
 
+# LLVM can find its own libc++ even when the Linux loader has no entry for it.
+# Use the compiler's search order for build targets only.
+if(
+  PROJECT_IS_TOP_LEVEL
+  AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+  AND SHIPKIT_COMPILER STREQUAL "clang23"
+)
+  find_path(
+    _shipkit_libcxx_dir
+    NAMES libc++.so.1
+    PATHS ${CMAKE_CXX_IMPLICIT_LINK_DIRECTORIES}
+    NO_DEFAULT_PATH
+    NO_CACHE
+  )
+  if(_shipkit_libcxx_dir)
+    list(APPEND CMAKE_BUILD_RPATH "${_shipkit_libcxx_dir}")
+  endif()
+endif()
+
 if(PROJECT_IS_TOP_LEVEL)
   cmake_dependent_option(
     shipkit_DEVELOPER_MODE
