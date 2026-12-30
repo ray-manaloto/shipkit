@@ -149,9 +149,12 @@ hooks {
     stash = "git"
     steps = fastSteps
   }
-  // Compares the pushed commits with main, so it has nothing to do in the other hooks.
   ["pre-push"] {
-    steps {
+    steps = (fastSteps) {
+      ["betterleaks"] = (Builtins.betterleaks) {
+        scan = "commits"
+        extra_args = List("--include=merges")
+      }
       ["script-reuse"] = helpers.lintSteps()["script-reuse"]
     }
   }

@@ -5,7 +5,7 @@ Shared PR ship/land, `wt/*` worktree lifecycle, branch audit, and Herdr tab clea
 ## Install
 
 ```sh
-mise use -g "github:ray-manaloto/shipkit@0.1.9"
+mise use -g "github:ray-manaloto/shipkit@0.1.10"
 ```
 
 ## Subcommands
@@ -71,6 +71,12 @@ and scans the Herdr launch request with inline exemptions disabled. A failed ver
 check or scan stops the handoff.
 
 Landing requires `shipkit-land-gh` on the caller and worker PATH. It accepts GitHub CLI arguments, authenticates each call for the current repository, and returns gh's output and exit status. A failed lookup leaves the caller and worktree in place.
+Only a first stderr line beginning with `shipkit-land-gh:` is shown when the helper fails.
+
+When the main checkout is on another branch, landing fast-forwards the local base ref directly.
+It leaves that checkout's files and index alone, skips `land:post` and saves the plan under
+`<git-common-dir>/.planning/<PLAN_ID>`. A base branch with unpushed commits or checked out
+in another worktree blocks the update. On the base branch, tracked changes still block landing.
 
 Shipkit reports plain terminals using the worktree. Move their shell to another directory or close them before retrying. Before retiring agent tabs, Shipkit checks the registered worktree, Git locks, directory permissions and, for unforced Git removal, cleanliness and submodules.
 
