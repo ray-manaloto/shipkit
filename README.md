@@ -131,3 +131,24 @@ runtime. It instruments Shipkit, runs the ordinary tests and checks valid and
 invalid worktree slugs inside a nonblocking function. A separate process must
 report a forbidden mutex lock. This check covers slug validation only. Git,
 process execution and filesystem work stay outside that boundary.
+
+### Build metrics
+
+With CMake 4.5 or newer, run `cmake --workflow --preset gcc16-metrics` or
+`cmake --workflow --preset clang23-metrics`. Each workflow inherits the matching
+debug configuration and uses its own build tree. The build asks sccache to
+recompile scheduled work so a cache hit cannot hide a compiler trace.
+Clang also records per-file timings with `-ftime-trace`.
+
+This query lists the ten longest GCC compile steps with duration in milliseconds,
+source and peak resident memory in KiB when available. Memory can refer to a
+compiler launcher. CMake can record separate scans and compiles for one source.
+
+```sh
+jq -r 'map(select(.cat == "compile")) | sort_by(-.dur) | .[:10][] |
+  [.dur / 1000, .args.source, .args.processMetrics.maxRSS] | @tsv' build/gcc16-metrics/.cmake/instrumentation/v1/data/trace/*.json
+```
+
+Compare runs with the same input, cache state and parallelism. An unchanged
+build has no compiles to rank. Save the trace before rerunning and keep raw
+files local because commands can contain private paths.

@@ -71,6 +71,14 @@
       }
     },
     {
+      "name": "gcc16-metrics",
+      "displayName": "GCC 16 debug with build metrics",
+      "inherits": "gcc16-debug",
+      "cacheVariables": {
+        "SHIPKIT_BUILD_METRICS": true
+      }
+    },
+    {
       "name": "gcc16-release",
       "displayName": "macOS GCC 16 release",
       "inherits": ["sk-macos", "sk-release", "sk-base"],
@@ -103,6 +111,14 @@
       "inherits": "clang23-debug",
       "cacheVariables": {
         "SHIPKIT_SANITIZER": "rtsan"
+      }
+    },
+    {
+      "name": "clang23-metrics",
+      "displayName": "Clang 23 debug with build metrics",
+      "inherits": "clang23-debug",
+      "cacheVariables": {
+        "SHIPKIT_BUILD_METRICS": true
       }
     },
     {
@@ -182,10 +198,24 @@
   ],
   "buildPresets": [
     { "name": "gcc16-debug", "configurePreset": "gcc16-debug" },
+    {
+      "name": "gcc16-metrics",
+      "configurePreset": "gcc16-metrics",
+      "environment": {
+        "SCCACHE_RECACHE": "1"
+      }
+    },
     { "name": "gcc16-release", "configurePreset": "gcc16-release" },
     { "name": "gcc16-asan", "configurePreset": "gcc16-asan" },
     { "name": "clang23-debug", "configurePreset": "clang23-debug" },
     { "name": "clang23-rtsan", "configurePreset": "clang23-rtsan" },
+    {
+      "name": "clang23-metrics",
+      "configurePreset": "clang23-metrics",
+      "environment": {
+        "SCCACHE_RECACHE": "1"
+      }
+    },
     { "name": "clang23-release", "configurePreset": "clang23-release" },
     { "name": "clang23-asan", "configurePreset": "clang23-asan" },
     { "name": "appleclang-debug", "configurePreset": "appleclang-debug" },
@@ -205,6 +235,11 @@
     {
       "name": "gcc16-debug",
       "configurePreset": "gcc16-debug",
+      "inherits": "checks"
+    },
+    {
+      "name": "gcc16-metrics",
+      "configurePreset": "gcc16-metrics",
       "inherits": "checks"
     },
     {
@@ -233,6 +268,11 @@
       "environment": {
         "RTSAN_OPTIONS": "halt_on_error=1:abort_on_error=0:color=never"
       }
+    },
+    {
+      "name": "clang23-metrics",
+      "configurePreset": "clang23-metrics",
+      "inherits": "checks"
     },
     {
       "name": "clang23-release",
@@ -290,6 +330,14 @@
       ]
     },
     {
+      "name": "gcc16-metrics",
+      "steps": [
+        { "type": "configure", "name": "gcc16-metrics" },
+        { "type": "build", "name": "gcc16-metrics" },
+        { "type": "test", "name": "gcc16-metrics" }
+      ]
+    },
+    {
       "name": "gcc16-asan",
       "steps": [
         { "type": "configure", "name": "gcc16-asan" },
@@ -311,6 +359,14 @@
         { "type": "configure", "name": "clang23-rtsan" },
         { "type": "build", "name": "clang23-rtsan" },
         { "type": "test", "name": "clang23-rtsan" }
+      ]
+    },
+    {
+      "name": "clang23-metrics",
+      "steps": [
+        { "type": "configure", "name": "clang23-metrics" },
+        { "type": "build", "name": "clang23-metrics" },
+        { "type": "test", "name": "clang23-metrics" }
       ]
     },
     {
