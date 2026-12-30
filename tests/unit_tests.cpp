@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iostream>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -93,6 +94,11 @@ void write_file(std::filesystem::path const &p, std::string_view content) {
   ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
 }
 
+void write_script(std::filesystem::path const &p, std::string_view body) {
+  write_file(p, std::string("#!/bin/sh\n") + std::string(body));
+  std::filesystem::permissions(p, std::filesystem::perms::owner_all);
+}
+
 class MockRunner final : public shipkit::ProcessRunner {
 public:
   using Handler = std::function<shipkit::ProcessResult(shipkit::ProcessSpec const &)>;
@@ -101,6 +107,20 @@ public:
   std::vector<std::string> tools_on_path{"git", "gh", "shipkit-land-gh", "hc", "sh", "hk"};
   std::vector<std::vector<std::string>> recorded;
   shipkit::SystemProcessRunner real;
+  // When set, time stands still except for the pauses the code under test asks for.
+  std::optional<std::chrono::steady_clock::time_point> fake_now;
+
+  auto now() const -> std::chrono::steady_clock::time_point override {
+    return fake_now.has_value() ? *fake_now : shipkit::ProcessRunner::now();
+  }
+
+  void pause_until(std::chrono::steady_clock::time_point until) override {
+    if (fake_now.has_value()) {
+      fake_now = std::max(*fake_now, until);
+    } else {
+      shipkit::ProcessRunner::pause_until(until);
+    }
+  }
 
   auto run(shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult override {
     recorded.push_back(spec.argv);
@@ -135,6 +155,47 @@ void commit_file(shipkit::ProcessRunner &runner, std::filesystem::path const &re
   write_file(repo / name, body);
   (void)git_cmd(runner, repo, {"add", name});
   (void)git_cmd(runner, repo, {"commit", "-q", "-m", "add " + name});
+}
+
+auto merged_pr_response(shipkit::SystemProcessRunner &real_runner,
+                        shipkit::ProcessSpec const &request, std::string const &head,
+                        std::string const &merged_sha) -> shipkit::ProcessResult {
+  auto spec = request;
+  if (spec.argv.front() == "shipkit-land-gh") {
+    spec.argv.front() = "gh";
+  } else {
+    expect(spec.argv.front() != "gh");
+  }
+  if (spec.argv[0] == "ps") {
+    return {0, "1 0 S init\n", "", false};
+  }
+  if (spec.argv[0] == "hc" && spec.argv[1] == "ls") {
+    return {0, "[]", "", false};
+  }
+  if (spec.argv[0] != "gh") {
+    return real_runner.run(spec);
+  }
+  auto joined = shipkit::util::join(spec.argv, " ");
+  if (joined.find("repo view") != std::string::npos) {
+    expect(joined.find("autoMergeAllowed") == std::string::npos);
+    return {0, R"({"nameWithOwner":"ray-manaloto/demo","defaultBranchRef":{"name":"main"}})", "",
+            false};
+  }
+  if (spec.argv.size() == 3 && spec.argv[1] == "api" && spec.argv[2] == "repos/ray-manaloto/demo") {
+    return {0, R"({"allow_auto_merge":false})", "", false};
+  }
+  if (joined.find("pr list") != std::string::npos) {
+    return {0, R"([{"number":7}])", "", false};
+  }
+  if (joined.find("pr view") != std::string::npos) {
+    return {
+      0,
+      R"({"state":"MERGED","url":"https://github.com/ray-manaloto/demo/pull/7","headRefName":"wt/feat","baseRefName":"main","headRefOid":")"
+        + head + R"(","mergeCommit":{"oid":")" + merged_sha
+        + R"("},"commits":[{"committedDate":"1970-01-01T00:00:00Z"}],"autoMergeRequest":null})",
+      "", false};
+  }
+  return {0, "", "", false};
 }
 
 } // namespace
@@ -561,6 +622,39 @@ suite shipkit_tests = [] {
            != std::string::npos)
       << handoff;
     expect(handoff.find(secret) == std::string::npos);
+  };
+
+  "a landing run logs names and redacted arguments only at debug level"_test = [] {
+    // Assembled from pieces so that the secret scan of this file stays clean.
+    std::string const hidden = "not" + std::string("-a-real-one");
+    std::string const token = "ghs" + std::string("_") + "NotARealToken";
+    ScopedEnv plan("PLAN_ID", "plan-" + hidden);
+    ScopedEnv data("MISE_DATA_DIR", "/opt/" + hidden);
+    ScopedEnv dropped("MISE_GITHUB_TOKEN", hidden);
+    shipkit::ProcessSpec spec;
+    spec.argv = {"true",
+                 token,
+                 "--header=" + token,
+                 "https://user:" + hidden + "@example.com/repo",
+                 "SSH_AUTH_SOCK=/run/" + hidden,
+                 "http.extraHeader=Authorization: Basic " + hidden};
+    auto logged = [&](bool landing, std::optional<std::string> level) {
+      ScopedEnv log("SHIPKIT_LOG", std::move(level));
+      std::ostringstream captured;
+      auto *previous = std::cerr.rdbuf(captured.rdbuf());
+      auto const res = shipkit::SystemProcessRunner(landing).run(spec);
+      std::cerr.rdbuf(previous);
+      expect(res.exit_code == 0);
+      return captured.str();
+    };
+    auto const text = logged(true, "debug");
+    expect(text.contains("landing argv: true <redacted>")) << text;
+    expect(text.contains("SSH_AUTH_SOCK=<hidden>")) << text;
+    expect(text.contains("MISE_DATA_DIR") && text.contains("PLAN_ID")) << text;
+    expect(!text.contains(hidden) && !text.contains(token));
+    expect(!text.contains("MISE_GITHUB_TOKEN")) << text;
+    expect(logged(true, std::nullopt).empty());
+    expect(logged(false, "debug").empty());
   };
 
   "nested agent processes belong to their terminal until it disappears"_test = [] {
@@ -1350,41 +1444,8 @@ jobs:
     (void)git_cmd(real_runner, main_repo, {"push", "-q", "origin", "main"});
     (void)git_cmd(real_runner, main_repo, {"reset", "--hard", "HEAD~1"});
 
-    runner.handler = [&](shipkit::ProcessSpec const &request) -> shipkit::ProcessResult {
-      auto spec = request;
-      if (spec.argv.front() == "shipkit-land-gh") {
-        spec.argv.front() = "gh";
-      } else {
-        expect(spec.argv.front() != "gh");
-      }
-      if (spec.argv[0] == "hc" && spec.argv[1] == "ls") {
-        return {0, "[]", "", false};
-      }
-      if (spec.argv[0] != "gh") {
-        return real_runner.run(spec);
-      }
-      auto joined = shipkit::util::join(spec.argv, " ");
-      if (joined.find("repo view") != std::string::npos) {
-        expect(joined.find("autoMergeAllowed") == std::string::npos);
-        return {0, R"({"nameWithOwner":"ray-manaloto/demo","defaultBranchRef":{"name":"main"}})",
-                "", false};
-      }
-      if (spec.argv.size() == 3 && spec.argv[1] == "api"
-          && spec.argv[2] == "repos/ray-manaloto/demo") {
-        return {0, R"({"allow_auto_merge":false})", "", false};
-      }
-      if (joined.find("pr list") != std::string::npos) {
-        return {0, R"([{"number":7}])", "", false};
-      }
-      if (joined.find("pr view") != std::string::npos) {
-        return {
-          0,
-          R"({"state":"MERGED","url":"https://github.com/ray-manaloto/demo/pull/7","headRefName":"wt/feat","baseRefName":"main","headRefOid":")"
-            + head + R"(","mergeCommit":{"oid":")" + merged_sha
-            + R"("},"commits":[{"committedDate":"1970-01-01T00:00:00Z"}],"autoMergeRequest":null})",
-          "", false};
-      }
-      return {0, "", "", false};
+    runner.handler = [&](shipkit::ProcessSpec const &request) {
+      return merged_pr_response(real_runner, request, head, merged_sha);
     };
 
     shipkit::PrLandOptions land_opts;
@@ -1396,6 +1457,9 @@ jobs:
     runner.tools_on_path.emplace_back("shipkit-land-gh");
     auto blocked = shipkit::run_pr_land(runner, land_opts, out, err_out);
     expect(!blocked.has_value() && blocked.error().code == shipkit::ExitCode::refused);
+    expect(!blocked && blocked.error().message.contains("no post-task-learn review"));
+    expect(std::filesystem::is_directory(feature));
+    expect(git_cmd(real_runner, main_repo, {"rev-parse", "refs/heads/wt/feat"}) == head);
 
     write_file(
       tmp.path / "state" / "agy-learn" / "reviews.jsonl",
@@ -1403,8 +1467,354 @@ jobs:
     auto landed = shipkit::run_pr_land(runner, land_opts, out, err_out);
     expect(landed.has_value()) << (landed.has_value() ? "" : landed.error().message);
     expect(!std::filesystem::exists(feature));
+    expect(git_cmd(real_runner, main_repo, {"branch", "--list", "wt/feat"}).empty());
     expect(
       std::filesystem::is_regular_file(main_repo / ".planning" / "plan-feat" / "task_plan.md"));
+  };
+
+  "land reports only a leading helper diagnostic and does not retry it"_test = [] {
+    ScopedEnv no_sleep("SHIPKIT_NO_SLEEP", "1");
+    std::string const line = "shipkit-land-gh: no lease for demo";
+    for (std::string const detail : {"shipkit-land-gh: no lease for demo\r\nhidden",
+                                     "hidden\nshipkit-land-gh: also hidden", ""}) {
+      MockRunner runner;
+      runner.handler = [&](shipkit::ProcessSpec const &) -> shipkit::ProcessResult {
+        return {1, "shipkit-land-gh: hidden stdout", detail, false};
+      };
+      auto result = shipkit::GitHubClient(runner, ".", "shipkit-land-gh").detect_repo();
+      if (detail.starts_with(line)) {
+        expect(!result && result.error().code == shipkit::ExitCode::refused
+               && result.error().message == line);
+        expect(runner.recorded.size() == 1U);
+      } else {
+        expect(!result && result.error().code == shipkit::ExitCode::api_unavailable
+               && !result.error().message.contains("hidden"));
+        expect(runner.recorded.size() == 3U);
+      }
+    }
+  };
+
+  "a landing hands MISE_DATA_DIR to gh in the pull and in land_post"_test = [] {
+    TempDir tmp("shipkit-land-mise");
+    ScopedEnv git_no_sys("GIT_CONFIG_NOSYSTEM", "1");
+    ScopedEnv git_no_glob("GIT_CONFIG_GLOBAL", "/dev/null");
+    ScopedEnv xdg("XDG_STATE_HOME", (tmp.path / "state").string());
+    shipkit::SystemProcessRunner real;
+    auto const upstream = tmp.path / "upstream";
+    auto const local = tmp.path / "local";
+    auto const topic = tmp.path / "topic";
+    (void)git_cmd(real, tmp.path, {"init", "-q", "-b", "main", upstream.string()});
+    commit_file(real, upstream, ".gitignore", "mise.local.toml\n");
+    (void)git_cmd(real, tmp.path, {"clone", "-q", upstream.string(), local.string()});
+    (void)git_cmd(real, local, {"worktree", "add", "-q", "-b", "wt/feat", topic.string()});
+    auto const head = git_cmd(real, topic, {"rev-parse", "HEAD"});
+    commit_file(real, upstream, "merged.txt");
+    auto const merged = git_cmd(real, upstream, {"rev-parse", "HEAD"});
+    write_file(topic / "mise.local.toml", "[env]\nPLAN_ID = \"plan-feat\"\n");
+    write_file(
+      shipkit::reviews_ledger_path(),
+      R"({"plan_id":"plan-feat","outcome":"no_new_proposals","timestamp_unix_ns":1900000000000000000})"
+      "\n");
+
+    // Like a mise wrapper, this gh works only when it can find the mise data directory. Git
+    // starts it during the pull, as it does a credential helper.
+    auto const calls = tmp.path / "calls";
+    write_script(tmp.path / "bin" / "gh",
+                 "test -n \"$MISE_DATA_DIR\" || { echo 'gh: no mise data' >&2; exit 1; }\n"
+                 "echo \"$1 $MISE_DATA_DIR\" >> '"
+                   + calls.string()
+                   + "'\n"
+                     "test \"$1\" = upload-pack || exit 0\n"
+                     "shift\nexec git upload-pack \"$@\"\n");
+    (void)git_cmd(real, local, {"config", "remote.origin.uploadpack", "gh upload-pack"});
+    write_file(local / ".shipkit.toml", "[hooks]\nland_post = \"gh land-post\"\n");
+    ScopedEnv path("PATH", (tmp.path / "bin").string() + ":" + std::getenv("PATH"));
+
+    shipkit::SystemProcessRunner landing(true);
+    MockRunner runner;
+    runner.handler = [&](shipkit::ProcessSpec const &spec) {
+      return merged_pr_response(landing, spec, head, merged);
+    };
+    shipkit::PrLandOptions opts;
+    opts.cwd = topic;
+    opts.no_herdr_tidy = true;
+    opts.no_audit_warn = true;
+    std::ostringstream out, errors;
+    {
+      ScopedEnv no_data("MISE_DATA_DIR", std::nullopt);
+      auto refused = shipkit::run_pr_land(runner, opts, out, errors);
+      expect(!refused && refused.error().message.contains("no mise data"));
+      expect(std::filesystem::exists(topic));
+    }
+    ScopedEnv data("MISE_DATA_DIR", "/opt/mise");
+    auto landed = shipkit::run_pr_land(runner, opts, out, errors);
+    expect(landed.has_value()) << (landed.has_value() ? "" : landed.error().message);
+    expect(landed.has_value() && landed->warnings.empty()) << errors.str();
+    std::ostringstream seen;
+    seen << std::ifstream(calls).rdbuf();
+    expect(seen.str() == "upload-pack /opt/mise\nland-post /opt/mise\n") << seen.str();
+  };
+
+  "pr land cleans up only the verified squash head"_test = [] {
+    TempDir tmp("shipkit-squash");
+    ScopedEnv git_no_sys("GIT_CONFIG_NOSYSTEM", "1");
+    ScopedEnv git_no_glob("GIT_CONFIG_GLOBAL", "/dev/null");
+    ScopedEnv xdg("XDG_STATE_HOME", (tmp.path / "state").string());
+    shipkit::SystemProcessRunner real;
+    auto const upstream = tmp.path / "upstream";
+    auto const source = tmp.path / "source";
+    (void)git_cmd(real, tmp.path, {"init", "-q", "-b", "main", upstream.string()});
+    commit_file(real, upstream, ".gitignore", ".planning/\nmise.local.toml\n");
+    auto const base = git_cmd(real, upstream, {"rev-parse", "HEAD"});
+    (void)git_cmd(real, upstream, {"worktree", "add", "-q", "-b", "source", source.string()});
+    commit_file(real, source, "squashed.txt");
+    auto const head = git_cmd(real, source, {"rev-parse", "HEAD"});
+    (void)git_cmd(real, upstream, {"merge", "-q", "--squash", "source"});
+    (void)git_cmd(real, upstream, {"commit", "-q", "-m", "squash #7"});
+    auto const merged = git_cmd(real, upstream, {"rev-parse", "HEAD"});
+    commit_file(real, upstream, "unrelated.txt");
+    auto const later = git_cmd(real, upstream, {"rev-parse", "HEAD"});
+    expect(head != merged && merged != later);
+    write_file(
+      shipkit::reviews_ledger_path(),
+      R"({"plan_id":"plan-feat","outcome":"no_new_proposals","timestamp_unix_ns":1900000000000000000})"
+      "\n");
+
+    for (std::string const mode : {"success",
+                                   "advanced",
+                                   "missing merge",
+                                   "dirty",
+                                   "locked",
+                                   "occupied",
+                                   "rebase",
+                                   "bisect",
+                                   "update-refs",
+                                   "moved during pull",
+                                   "moved during scan",
+                                   "switched",
+                                   "moved at delete",
+                                   "new checkout",
+                                   "failed rescan",
+                                   "checkout at delete",
+                                   "recreated",
+                                   "restore collision",
+                                   "dirty base",
+                                   "base ahead",
+                                   "off base",
+                                   "off base dirty",
+                                   "off base ahead",
+                                   "off base missing merge",
+                                   "off base occupied"}) {
+      bool const off_base = mode.starts_with("off base");
+      bool const success = mode == "success" || mode == "off base" || mode == "off base dirty";
+      bool const concurrent_checkout = mode == "checkout at delete" || mode == "restore collision";
+      bool const new_owner = mode == "recreated" || mode == "restore collision";
+      auto const root = tmp.path / mode;
+      auto const local = root / "local";
+      auto const topic = root / "topic";
+      auto const other = root / "other";
+      auto const plan = std::filesystem::path(".planning/plan-feat/task_plan.md");
+      auto const ref = "refs/heads/wt/feat";
+      (void)git_cmd(real, tmp.path, {"clone", "-q", upstream.string(), local.string()});
+      (void)git_cmd(real, local, {"worktree", "add", "-q", "-b", "wt/feat", topic.string(), head});
+      expect(git_cmd(real, topic, {"for-each-ref", "--format=%(upstream)", ref}).empty());
+      (void)git_cmd(real, topic, {"config", "branch.wt/feat.description", "land me"});
+      write_file(topic / "mise.local.toml", "[env]\nPLAN_ID = \"plan-feat\"\n");
+      write_file(topic / plan, "# squash plan\n");
+      if (mode == "dirty base") {
+        write_file(local / "squashed.txt", "keep me\n");
+      } else if (mode == "base ahead") {
+        commit_file(real, local, "local-only.txt");
+      } else if (off_base) {
+        if (mode == "off base ahead") {
+          commit_file(real, local, "local-only.txt");
+        }
+        (void)git_cmd(
+          real, local,
+          {"switch", "-q", "-c", "in-progress", mode == "off base missing merge" ? head : base});
+        if (mode != "off base ahead") {
+          (void)git_cmd(real, local, {"update-ref", "refs/heads/main", base, later});
+        }
+        if (mode == "off base") {
+          // No configured mapping for main. Landing must refresh its tracking ref too.
+          (void)git_cmd(
+            real, local,
+            {"config", "remote.origin.fetch", "+refs/heads/source:refs/remotes/origin/source"});
+          (void)git_cmd(real, local, {"update-ref", "refs/remotes/origin/main", base, later});
+        } else if (mode == "off base dirty") {
+          write_file(local / "squashed.txt", "staged\n");
+          (void)git_cmd(real, local, {"add", "squashed.txt"});
+          write_file(local / "squashed.txt", "unstaged\n");
+          write_file(local / ".shipkit.toml", "[hooks]\nland_post = \"touch wrong-hook\"\n");
+          write_file(local / plan, "# existing plan\n");
+        } else if (mode == "off base occupied") {
+          (void)git_cmd(real, local, {"worktree", "add", "-q", other.string(), "main"});
+        }
+      }
+      auto const old_base = git_cmd(real, local, {"rev-parse", "refs/heads/main"});
+      std::string expected_tip = head;
+      auto advance = [&] {
+        (void)git_cmd(real, topic, {"commit", "-q", "--allow-empty", "-m", "new work"});
+        expected_tip = git_cmd(real, topic, {"rev-parse", "HEAD"});
+      };
+      if (mode == "advanced") {
+        advance();
+      } else if (mode == "dirty") {
+        write_file(topic / "untracked", "keep me\n");
+      } else if (mode == "locked") {
+        (void)git_cmd(real, local, {"worktree", "lock", topic.string()});
+      } else if (mode == "occupied") {
+        (void)git_cmd(real, local, {"worktree", "add", "-q", "--force", other.string(), "wt/feat"});
+      } else if (mode == "rebase" || mode == "bisect" || mode == "update-refs") {
+        (void)git_cmd(real, local, {"worktree", "add", "-q", "--detach", other.string(), head});
+        std::filesystem::path const admin =
+          git_cmd(real, other, {"rev-parse", "--absolute-git-dir"});
+        if (mode == "bisect") {
+          write_file(admin / "BISECT_START", "wt/feat\n");
+        } else if (mode == "update-refs") {
+          write_file(admin / "rebase-merge/update-refs",
+                     "refs/heads/wt/feat\n" + head + "\n" + later + "\n");
+        } else {
+          write_file(admin / "rebase-merge/head-name", "refs/heads/wt/feat\n");
+        }
+      }
+
+      MockRunner runner;
+      bool removed = false;
+      auto recreate = [&] {
+        (void)git_cmd(real, local, {"update-ref", ref, later, ""});
+        (void)git_cmd(real, local, {"config", "branch.wt/feat.description", "new owner"});
+        expected_tip = later;
+      };
+      runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+        auto const &args = spec.argv;
+        if (args[0] == "ps" && mode == "moved during scan" && expected_tip == head) {
+          advance();
+        }
+        if (args[0] == "git" && args.size() >= 5 && args[1] == "-C") {
+          // The pull carries a per-command Git configuration override.
+          bool const pulling = std::find(args.begin(), args.end(), "pull") != args.end();
+          if (pulling && mode == "moved during pull") {
+            advance();
+          } else if (pulling && mode == "switched") {
+            (void)git_cmd(real, topic, {"switch", "-q", "-c", "wt/replacement"});
+          } else if (args[3] == "worktree" && args[4] == "remove") {
+            auto result = real.run(spec);
+            removed = result.exit_code == 0;
+            if (removed && mode == "new checkout") {
+              (void)git_cmd(real, local, {"worktree", "add", "-q", other.string(), "wt/feat"});
+            }
+            return result;
+          } else if (removed && args[3] == "worktree" && args[4] == "list"
+                     && mode == "failed rescan") {
+            return {1, "", "unavailable", false};
+          } else if (args[3] == "update-ref" && mode == "moved at delete") {
+            (void)git_cmd(real, local, {"update-ref", ref, later, head});
+            expected_tip = later;
+          } else if (args[3] == "update-ref"
+                     && std::find(args.begin(), args.end(), "-d") != args.end()) {
+            if (concurrent_checkout) {
+              (void)git_cmd(real, local, {"worktree", "add", "-q", other.string(), "wt/feat"});
+            } else if (mode == "recreated") {
+              auto result = real.run(spec);
+              expect(result.exit_code == 0);
+              recreate();
+              return result;
+            }
+          } else if (args[3] == "update-ref" && mode == "restore collision") {
+            recreate();
+          }
+        }
+        return merged_pr_response(real, spec, head,
+                                  mode.ends_with("missing merge") ? head : merged);
+      };
+      shipkit::PrLandOptions opts;
+      opts.cwd = topic;
+      opts.no_herdr_tidy = true;
+      opts.no_audit_warn = true;
+      std::ostringstream out, errors;
+      auto landed = shipkit::run_pr_land(runner, opts, out, errors);
+      bool const late = mode == "moved at delete" || mode == "new checkout"
+                        || mode == "failed rescan" || concurrent_checkout || new_owner;
+      expect(removed == (success || late)) << mode;
+      expect(std::filesystem::exists(topic) == !removed) << mode;
+      std::string saved;
+      auto const archive = off_base ? local / ".git" : local;
+      std::getline(std::ifstream((removed ? archive : topic) / plan), saved);
+      expect(saved == "# squash plan") << mode;
+      if (off_base) {
+        expect(git_cmd(real, local, {"branch", "--show-current"}) == "in-progress") << mode;
+        expect(git_cmd(real, local, {"rev-parse", "HEAD"})
+               == (mode == "off base missing merge" ? head : base))
+          << mode;
+        if (mode == "off base ahead" || mode == "off base occupied") {
+          expect(git_cmd(real, local, {"rev-parse", "refs/heads/main"}) == old_base) << mode;
+        }
+        if (mode == "off base dirty") {
+          expect(errors.str().contains("skipping land:post"));
+          expect(git_cmd(real, local, {"show", ":squashed.txt"}) == "staged");
+          std::getline(std::ifstream(local / "squashed.txt"), saved);
+          expect(saved == "unstaged");
+          std::getline(std::ifstream(local / plan), saved);
+          expect(saved == "# existing plan");
+          expect(!std::filesystem::exists(local / "wrong-hook"));
+        } else {
+          expect(!std::filesystem::exists(local / ".planning"));
+        }
+      }
+      auto review = shipkit::has_review_for_land(shipkit::reviews_ledger_path(), "plan-feat",
+                                                 "feat", "1970-01-01T00:00:00Z");
+      expect(review && *review) << mode;
+      auto const tip = git_cmd(real, local, {"for-each-ref", "--format=%(objectname)", ref});
+      if (success) {
+        expect(landed && landed->merge_commit == merged) << (landed ? "" : landed.error().message);
+        expect(git_cmd(real, local, {"rev-parse", "refs/heads/main"}) == later);
+        expect(tip.empty());
+        shipkit::GitClient git(real, local);
+        expect(!git.ok({"config", "--get", "branch.wt/feat.description"}));
+      } else {
+        expect(!landed && landed.error().code == shipkit::ExitCode::refused) << mode;
+        if (mode.starts_with("moved") || mode == "advanced") {
+          expect(expected_tip != head) << mode;
+        }
+        if (mode.ends_with("missing merge")) {
+          expect(!landed && landed.error().message.contains("merge commit")
+                 && landed.error().message.contains("is not on main"))
+            << mode;
+        } else if (mode == "off base ahead" || mode == "off base occupied") {
+          expect(!landed && landed.error().message.contains("could not fast-forward")) << mode;
+        } else if (mode == "dirty base") {
+          expect(!landed && landed.error().message.contains("uncommitted tracked changes")) << mode;
+        } else if (mode == "base ahead") {
+          expect(!landed
+                 && landed.error().message.contains("Local commits absent from origin/main"));
+          expect(git_cmd(real, local, {"rev-parse", "HEAD"}) == old_base);
+        } else if (mode == "advanced") {
+          expect(!landed && landed.error().message.contains("extra commits")) << mode;
+        } else if (mode == "switched" || mode == "moved during pull"
+                   || mode == "moved during scan") {
+          expect(!landed && landed.error().message.contains("no longer on wt/feat")) << mode;
+        } else if (mode == "rebase" || mode == "bisect" || mode == "update-refs") {
+          expect(!landed && landed.error().message.contains("is in use by")) << mode;
+        }
+        expect(tip == expected_tip) << mode;
+        expect(git_cmd(real, local, {"config", "--get", "branch.wt/feat.description"})
+               == (new_owner ? "new owner" : "land me"))
+          << mode;
+        if (late) {
+          auto const detail = mode == "restore collision"    ? "could not restore branch wt/feat"
+                              : mode == "checkout at delete" ? "restored branch wt/feat"
+                              : mode == "recreated"          ? "wt/feat was recreated"
+                                                             : "did not delete branch wt/feat";
+          expect(!landed && landed.error().message.contains("removed worktree")
+                 && landed.error().message.contains(detail))
+            << mode;
+        }
+        if (mode == "occupied" || mode == "new checkout" || concurrent_checkout) {
+          expect(git_cmd(real, other, {"rev-parse", "HEAD"}) == expected_tip) << mode;
+        }
+      }
+    }
   };
 
   "detect_repo reads allow_auto_merge from rest api and rejects unknown fields"_test = [] {
@@ -1441,6 +1851,51 @@ jobs:
     expect(!fail.has_value());
     expect(fail.error().code == shipkit::ExitCode::refused);
     expect(runner.recorded.size() == std::size_t{1});
+  };
+
+  "self-land verifies the handoff with either Betterleaks CLI"_test = [] {
+    TempDir tmp("shipkit-scan");
+    ScopedEnv path("PATH", tmp.path.string());
+    ScopedEnv home("HOME", tmp.path.string());
+    shipkit::SystemProcessRunner runner(true);
+    shipkit::ProcessSpec request;
+    request.argv = {"hc", "run", "fixture-command"};
+    auto const scanner = tmp.path / "betterleaks";
+    write_script(tmp.path / "hc", "echo dispatched\n");
+    auto refused = [&] {
+      auto res = runner.run(request);
+      expect(res.exit_code != 0);
+      expect(res.stdout_str.empty());
+      expect(res.stderr_str == "refused unverified Herdr handoff arguments or environment");
+    };
+    auto exercise = [&](std::string const &version, std::string const &flag) {
+      write_script(scanner,
+                   "if [ \"$1\" = version ]; then echo " + version
+                     + "; exit 0; fi\n"
+                       "test \"$*\" = 'stdin --no-banner --redact "
+                     + flag
+                     + "' || exit 126\n"
+                       "while IFS= read -r line || [ -n \"$line\" ]; do\n"
+                       "  case \"$line\" in\n"
+                       "    fixture-command) command_seen=yes ;;\n"
+                       "    PLAN_ID=deny) echo 'private scanner diagnostic' >&2; exit 1 ;;\n"
+                       "  esac\n"
+                       "done\n"
+                       "test \"$command_seen\" = yes\n");
+      ScopedEnv allowed("PLAN_ID", "safe");
+      auto res = runner.run(request);
+      expect(res.exit_code == 0);
+      expect(res.stdout_str == "dispatched\n");
+      ScopedEnv denied("PLAN_ID", "deny");
+      refused();
+    };
+    exercise("1.10.1", "--ignore-gitleaks-allow");
+    exercise("2.0.3", "--no-allow-signatures");
+    // A successful scan cannot compensate for an unreadable or unsupported version.
+    write_script(scanner, "if [ \"$1\" = version ]; then echo unknown; fi\nexit 0\n");
+    refused();
+    write_script(scanner, "if [ \"$1\" = version ]; then echo 2.0.3; exit 7; fi\nexit 0\n");
+    refused();
   };
 
   "process stderr line callback cancels the child cleanly"_test = [] {
@@ -1562,6 +2017,143 @@ jobs:
     };
     auto failed = git.ls_remote_ref("origin", "refs/heads/wt/feat");
     expect(!failed.has_value());
+  };
+
+  "a failed push says who stopped it and keeps everything git printed"_test = [] {
+    ScopedEnv git_no_sys("GIT_CONFIG_NOSYSTEM", "1");
+    ScopedEnv git_no_glob("GIT_CONFIG_GLOBAL", "/dev/null");
+    ScopedEnv no_trace("GIT_TRACE2_EVENT", std::nullopt);
+    TempDir tmp("shipkit-push");
+    ScopedEnv state("XDG_STATE_HOME", (tmp.path / "state").string());
+    shipkit::SystemProcessRunner runner;
+    auto const origin = tmp.path / "origin.git";
+    auto const repo = tmp.path / "repo";
+    (void)git_cmd(runner, tmp.path, {"init", "-q", "--bare", "-b", "main", origin.string()});
+    (void)git_cmd(runner, tmp.path, {"init", "-q", "-b", "main", repo.string()});
+    (void)git_cmd(runner, repo, {"remote", "add", "origin", origin.string()});
+    commit_file(runner, repo, "README");
+    shipkit::GitClient git(runner, repo);
+    auto const local_hook = repo / ".git" / "hooks" / "pre-push";
+    write_script(local_hook, "echo first-hook-line >&2\necho last-hook-line >&2\nexit 7\n");
+    auto by_hook = git.push_head("origin", "wt/x");
+    expect(!by_hook.has_value());
+    if (!by_hook.has_value()) {
+      auto const &m = by_hook.error().message;
+      expect(m.find("local pre-push hook failed (exit 7)") != std::string::npos) << m;
+      expect(m.find("first-hook-line") != std::string::npos) << m;
+      expect(m.find("last-hook-line") != std::string::npos) << m;
+    }
+    // A long hook output: only its end is shown, redacted; the whole goes to a private file.
+    std::string const token = std::string("gh") + "p_" + "1234567890abcdefghijklmnop";
+    write_script(local_hook,
+                 "i=1\nwhile [ $i -le 30 ]; do echo \"hook-line-$i.\" >&2; i=$((i+1)); done\n"
+                 "echo 'found "
+                   + token + "' >&2\nexit 3\n");
+    auto noisy = git.push_head("origin", "wt/x");
+    expect(!noisy.has_value());
+    if (!noisy.has_value()) {
+      auto const &m = noisy.error().message;
+      expect(m.find("hook-line-30.") != std::string::npos) << m;
+      expect(m.find("hook-line-5.") == std::string::npos) << m;
+      expect(m.find(token) == std::string::npos) << m;
+      std::string const marker = "full output (only you can read it): ";
+      auto const at = m.find(marker);
+      expect(at != std::string::npos) << m;
+      if (at != std::string::npos) {
+        std::filesystem::path const saved = m.substr(at + marker.size());
+        std::ifstream in(saved);
+        std::string const whole{std::istreambuf_iterator<char>(in),
+                                std::istreambuf_iterator<char>()};
+        expect(whole.find("hook-line-1.") != std::string::npos) << whole;
+        expect(whole.find(token) == std::string::npos);
+        expect(std::filesystem::status(saved).permissions()
+               == (std::filesystem::perms::owner_read | std::filesystem::perms::owner_write));
+      }
+    }
+    // A long line of two-byte characters is cut between characters.
+    std::string wide = "x";
+    for (int i = 0; i < 300; ++i) {
+      wide += "\xC3\xA9";
+    }
+    write_script(local_hook, "echo '" + wide + "' >&2\nexit 3\n");
+    auto cut = git.push_head("origin", "wt/x");
+    expect(!cut.has_value());
+    if (!cut.has_value()) {
+      auto const &m = cut.error().message;
+      expect(m.find("\n" + wide.substr(0, 499) + "\n") != std::string::npos) << m;
+    }
+    std::filesystem::remove(local_hook);
+    auto const server_hook = origin / "hooks" / "pre-receive";
+    write_script(server_hook, "echo branch-is-protected >&2\nexit 1\n");
+    auto by_remote = git.push_head("origin", "wt/x");
+    expect(!by_remote.has_value());
+    if (!by_remote.has_value()) {
+      auto const &m = by_remote.error().message;
+      expect(m.find("the remote refused the update") != std::string::npos) << m;
+      expect(m.find("branch-is-protected") != std::string::npos) << m;
+      expect(m.find("full output") == std::string::npos) << m;
+    }
+    std::filesystem::remove(server_hook);
+    expect(git.push_head("origin", "wt/x").has_value());
+  };
+
+  "the head wait switches to the accepted events when the check event is refused"_test = [] {
+    ScopedEnv no_sleep("SHIPKIT_NO_SLEEP", "1");
+    std::string const head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    MockRunner runner;
+    std::vector<std::string> types;
+    int views = 0;
+    runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+      if (spec.argv[1] == "event") {
+        types.push_back(spec.argv[6]);
+        if (spec.argv[6] == std::string(shipkit::kPrEventTypes)) {
+          return {1, "", "HTTP 422: Unsupported event types: check_suite", false};
+        }
+        return {0, "", "", false};
+      }
+      ++views;
+      return {
+        0,
+        R"({"state":"OPEN","url":"u","headRefName":"wt/x","baseRefName":"main","headRefOid":")"
+          + head + R"(","mergeCommit":null,"commits":[],"autoMergeRequest":null})",
+        "", false};
+    };
+    shipkit::GitHubClient gh(runner, std::filesystem::temp_directory_path());
+    std::ostringstream log;
+    auto res = gh.wait_for_pr_head("ray-manaloto/demo", 7, "u", head, std::string(40, 'a'),
+                                   std::chrono::seconds{60}, log);
+    expect(res.has_value()) << log.str();
+    expect(types.size() == std::size_t{2}
+           && types[1] == std::string(shipkit::kPrNoCheckEventTypes));
+    expect(gh.check_events_refused() && views == 1);
+  };
+
+  "a refused check event still waits on the accepted events, 60s at most"_test = [] {
+    MockRunner runner;
+    std::vector<std::vector<std::string>> listens;
+    runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+      listens.push_back(spec.argv);
+      if (spec.argv[6] == std::string(shipkit::kPrEventTypes)) {
+        return {1, "", "HTTP 422: Unsupported event types: check_suite", false};
+      }
+      return {8, "", "Listening for events.", false};
+    };
+    shipkit::GitHubClient gh(runner, std::filesystem::temp_directory_path());
+    std::ostringstream log;
+    auto const url = "https://github.com/ray-manaloto/demo/pull/7";
+    expect(gh.listen_pr_events(url, "10m", &log) == 8);
+    expect(gh.listen_pr_events(url, "30s", &log) == 8);
+    expect(gh.check_events_refused());
+    expect(listens.size() == std::size_t{3});
+    if (listens.size() == 3) {
+      expect(listens[1][6] == std::string(shipkit::kPrNoCheckEventTypes));
+      expect(listens[1][8] == "60s");
+      expect(listens[2][6] == std::string(shipkit::kPrNoCheckEventTypes));
+      expect(listens[2][8] == "30s");
+    }
+    auto const said = log.str();
+    expect(said.find("Unsupported event types") != std::string::npos) << said;
+    expect(said.find("Unsupported event types") == said.rfind("Unsupported event types")) << said;
   };
 
   "gh pr create stdout url supplies the PR number without re-listing"_test = [] {
@@ -1885,6 +2477,8 @@ jobs:
       int views = 0;
       int listens = 0;
       int ls_remote_calls = 0;
+      bool allow_auto_merge = false;
+      bool pr_auto_merge = false;
       std::string ls_remote_override;
       std::string issue_comments = "[]";
     } st;
@@ -1911,7 +2505,10 @@ jobs:
         }
         if (spec.argv.size() == 3 && spec.argv[1] == "api"
             && spec.argv[2] == "repos/ray-manaloto/demo") {
-          return {0, R"({"allow_auto_merge":false})", "", false};
+          return {0,
+                  std::string(R"({"allow_auto_merge":)") + (st.allow_auto_merge ? "true" : "false")
+                    + "}",
+                  "", false};
         }
         if (joined.find("gh api user") != std::string::npos) {
           return {0, R"({"id":1428022,"login":"sortakool"})", "", false};
@@ -1935,7 +2532,8 @@ jobs:
             0,
             R"({"state":"OPEN","url":"https://github.com/ray-manaloto/demo/pull/7","headRefName":"wt/feat","baseRefName":"main","headRefOid":")"
               + (lag ? stale : head)
-              + R"(","mergeCommit":null,"commits":[{"committedDate":"1970-01-01T00:00:00Z"}],"autoMergeRequest":null})",
+              + R"(","mergeCommit":null,"commits":[{"committedDate":"1970-01-01T00:00:00Z"}],"autoMergeRequest":)"
+              + (st.pr_auto_merge ? R"({"enabledBy":"x"})" : "null") + "}",
             "", false};
         }
         if (joined.find("/rules/branches/") != std::string::npos) {
@@ -1981,6 +2579,102 @@ jobs:
       expect(res.has_value() && res->pr_number == 7);
       expect(res.has_value() && res->bot_comments.size() == std::size_t{1});
       expect(out.str().find("https://x/openai") != std::string::npos);
+      // No pr:land task here, so the hint names the shipkit command.
+      expect(out.str().find("shipkit pr land --pr 7") != std::string::npos) << out.str();
+      expect(out.str().find("mise run pr:land") == std::string::npos);
+    }
+    {
+      // A refused check event shortens the waits without shortening the total: CI that needs more
+      // than max_waits re-reads still ends GREEN.
+      MockRunner runner;
+      make_runner(runner);
+      st = State{};
+      st.stale_views = 0;
+      int reads = 0;
+      auto const gh_and_git = runner.handler;
+      runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+        auto const joined = shipkit::util::join(spec.argv, " ");
+        if (joined.find("event listen") != std::string::npos) {
+          if (spec.argv[6] == std::string(shipkit::kPrEventTypes)) {
+            return {1, "", "HTTP 422: Unsupported event types: check_suite", false};
+          }
+          return {8, "", "", false};
+        }
+        if (joined.find("/check-runs") != std::string::npos && ++reads <= 20) {
+          return {0, R"({"check_runs":[{"name":"ci","status":"in_progress","conclusion":null}]})",
+                  "", false};
+        }
+        return gh_and_git(spec);
+      };
+      std::ostringstream out;
+      std::ostringstream err_out;
+      auto res = ship(runner, out, err_out);
+      expect(res.has_value() && res->verdict == "GREEN")
+        << (res.has_value() ? res->verdict : res.error().message);
+      expect(reads > 13);
+    }
+    // A listener that returns at once: reads stay 10s apart, on both wait paths.
+    for (bool const refused : {false, true}) {
+      MockRunner runner;
+      make_runner(runner);
+      st = State{};
+      st.stale_views = 0;
+      runner.fake_now = std::chrono::steady_clock::time_point{};
+      int reads = 0;
+      auto const gh_and_git = runner.handler;
+      runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+        auto const joined = shipkit::util::join(spec.argv, " ");
+        if (joined.find("event listen") != std::string::npos) {
+          if (refused && spec.argv[6] == std::string(shipkit::kPrEventTypes)) {
+            return {1, "", "HTTP 422: Unsupported event types: check_suite", false};
+          }
+          return {0, "", "", false};
+        }
+        if (joined.find("/check-runs") != std::string::npos) {
+          ++reads;
+          return {0, R"({"check_runs":[{"name":"ci","status":"in_progress","conclusion":null}]})",
+                  "", false};
+        }
+        return gh_and_git(spec);
+      };
+      shipkit::PrShipOptions opts;
+      opts.title = "Add feature";
+      opts.body_file = body_file;
+      opts.cwd = feature;
+      opts.wait_timeout = "60s";
+      opts.max_waits = 6;
+      std::ostringstream out;
+      std::ostringstream err_out;
+      auto res = shipkit::run_pr_ship(runner, opts, out, err_out);
+      expect(!res.has_value() && res.error().code == shipkit::ExitCode::timeout);
+      auto const elapsed =
+        std::chrono::duration_cast<std::chrono::seconds>(runner.fake_now->time_since_epoch())
+          .count();
+      // Not refused: 6 waits, so 7 reads, 60s. Refused: the 360s total, one read per 10s.
+      expect(elapsed == (refused ? 360 : 60)) << elapsed;
+      expect(reads == (refused ? 37 : 7)) << reads;
+    }
+    {
+      // A repository with its own pr:land task is told to run it.
+      MockRunner runner;
+      make_runner(runner);
+      st = State{};
+      st.stale_views = 0;
+      runner.tools_on_path.emplace_back("mise");
+      auto const gh_and_git = runner.handler;
+      runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+        if (spec.argv[0] == "mise") {
+          return {0,
+                  R"([{"name":"pr:land","source":")" + (feature / "mise.toml").string() + R"("}])",
+                  "", false};
+        }
+        return gh_and_git(spec);
+      };
+      std::ostringstream out;
+      std::ostringstream err_out;
+      auto res = ship(runner, out, err_out);
+      expect(res.has_value()) << (res.has_value() ? "" : res.error().message);
+      expect(out.str().find("mise run pr:land") != std::string::npos) << out.str();
     }
     {
       // Someone else moved the branch: fail closed with no listen at all.
@@ -2007,6 +2701,36 @@ jobs:
       auto res = ship(runner, out, err_out);
       expect(res.has_value());
       expect(st.ls_remote_calls == 0 && st.listens == 0);
+    }
+    {
+      // Repo-level allow_auto_merge is only a capability: warn and proceed when the PR
+      // itself has no auto-merge request.
+      MockRunner runner;
+      make_runner(runner);
+      st = State{};
+      st.stale_views = 0;
+      st.allow_auto_merge = true;
+      std::ostringstream out;
+      std::ostringstream err_out;
+      auto res = ship(runner, out, err_out);
+      expect(res.has_value()) << (res.has_value() ? "" : res.error().message);
+      expect(res.has_value() && res->verdict == "GREEN");
+      expect(err_out.str().find("allow_auto_merge is on") != std::string::npos);
+    }
+    {
+      // An actual auto-merge request on the PR still refuses, because shipkit merges directly.
+      MockRunner runner;
+      make_runner(runner);
+      st = State{};
+      st.stale_views = 0;
+      st.allow_auto_merge = true;
+      st.pr_auto_merge = true;
+      std::ostringstream out;
+      std::ostringstream err_out;
+      auto res = ship(runner, out, err_out);
+      expect(!res.has_value() && res.error().code == shipkit::ExitCode::refused);
+      expect(!res.has_value()
+             && res.error().message.find("auto-merge is set on #7") != std::string::npos);
     }
   };
 
@@ -2110,6 +2834,311 @@ jobs:
       }
     }
   };
+
+  "worktree root resolution: precedence, expansion and validation"_test = [] {
+    namespace fs = std::filesystem;
+    fs::path const main_root = "/srv/src/repo";
+    auto resolve = [&](shipkit::WorktreeRootInput in) {
+      if (!in.home.has_value()) {
+        in.home = "/srv/tester-home";
+      }
+      return shipkit::resolve_worktree_root(in, main_root);
+    };
+
+    {
+      // Root unset: no root, no warning.
+      auto r = resolve({});
+      expect(r.has_value() && !r->root.has_value() && r->warnings.empty());
+    }
+    {
+      // Root from env.
+      auto r = resolve({.env = "/wt"});
+      expect(r.has_value() && r->root == fs::path("/wt"));
+      expect(r.has_value() && r->source == "SHIPKIT_WORKTREE_ROOT");
+    }
+    {
+      // Root from config.
+      auto r = resolve({.config = "/cfg/wt"});
+      expect(r.has_value() && r->root == fs::path("/cfg/wt"));
+      expect(r.has_value() && r->source.find(".shipkit.toml") != std::string::npos);
+    }
+    {
+      // Flag beats env beats config.
+      auto all = resolve({.flag = "/from-flag", .env = "/from-env", .config = "/from-config"});
+      expect(all.has_value() && all->root == fs::path("/from-flag"));
+      auto env_cfg = resolve({.env = "/from-env", .config = "/from-config"});
+      expect(env_cfg.has_value() && env_cfg->root == fs::path("/from-env"));
+    }
+    {
+      // A leading ~/ expands to $HOME; so does a bare ~.
+      auto r = resolve({.env = "~/dev/worktrees"});
+      expect(r.has_value() && r->root == fs::path("/srv/tester-home/dev/worktrees"));
+      auto bare = resolve({.flag = "~"});
+      expect(bare.has_value() && bare->root == fs::path("/srv/tester-home"));
+      // ~/ without a usable $HOME is refused rather than guessed.
+      auto no_home = shipkit::resolve_worktree_root({.env = "~/wt"}, main_root);
+      expect(!no_home.has_value());
+    }
+    {
+      // Trailing slashes and dot segments normalize away.
+      auto r = resolve({.env = "/wt/./a/../b/"});
+      expect(r.has_value() && r->root == fs::path("/wt/b"));
+    }
+    {
+      // Relative roots are rejected, from any layer.
+      expect(!resolve({.flag = "relative/wt"}).has_value());
+      expect(!resolve({.env = "wt"}).has_value());
+      expect(!resolve({.config = "./wt"}).has_value());
+      expect(!resolve({.env = "~other/wt"}).has_value());
+    }
+    {
+      // The repository itself and anything inside it are rejected; a sibling
+      // directory with a shared name prefix is fine; the parent is refused (see below).
+      expect(!resolve({.env = "/srv/src/repo"}).has_value());
+      expect(!resolve({.env = "/srv/src/repo/"}).has_value());
+      expect(!resolve({.env = "/srv/src/repo/.worktrees"}).has_value());
+      expect(!resolve({.flag = "/srv/src/repo/a/b"}).has_value());
+      expect(!resolve({.env = "/srv/src"}).has_value());
+      expect(resolve({.env = "/srv/src/repo-worktrees"}).has_value());
+    }
+    {
+      // The filesystem root is never a worktree root.
+      expect(!resolve({.env = "/"}).has_value());
+    }
+    {
+      // An empty env value is unset (with a warning) and falls through to config.
+      auto r = resolve({.env = ""});
+      expect(r.has_value() && !r->root.has_value());
+      expect(r.has_value() && r->warnings.size() == 1u);
+      auto cfg = resolve({.env = "", .config = "/cfg/wt"});
+      expect(cfg.has_value() && cfg->root == fs::path("/cfg/wt"));
+      expect(cfg.has_value() && cfg->warnings.size() == 1u);
+      // An empty flag or config value is an error, never a path at /.
+      expect(!resolve({.flag = ""}).has_value());
+      expect(!resolve({.config = ""}).has_value());
+    }
+  };
+
+  "worktree path helper: sibling by default, <root>/<repo>/<slug> with a root"_test = [] {
+    namespace fs = std::filesystem;
+    fs::path const main_root = "/srv/src/repo";
+    expect(shipkit::worktree_dir_for(main_root, "topic", std::nullopt)
+           == fs::path("/srv/src/repo-topic"));
+    expect(shipkit::worktree_dir_for(main_root, "topic", fs::path("/wt"))
+           == fs::path("/wt/repo/topic"));
+
+    auto unset = shipkit::worktree_known_paths(main_root, "topic", std::nullopt);
+    expect(unset == std::vector<fs::path>{"/srv/src/repo-topic"});
+
+    auto set = shipkit::worktree_known_paths(main_root, "topic", fs::path("/wt"));
+    expect(set.size() == 3u);
+    expect(set.front() == fs::path("/wt/repo/topic"));
+    expect(set[1] == fs::path("/srv/src/repo-topic"));
+    expect(set[2] == fs::path("/srv/src/repo.worktrees/topic"));
+  };
+
+  "worktree root from .shipkit.toml, env and flag via current_worktree_root"_test = [] {
+    namespace fs = std::filesystem;
+    TempDir tmp("shipkit-root-cfg");
+    auto const repo = tmp.path / "repo";
+    fs::create_directories(repo);
+    auto const base = shipkit::util::normalize_path(tmp.path);
+    auto const cfg_root = base / "cfg-root";
+    auto const env_root = base / "env-root";
+    auto const flag_root = base / "flag-root";
+    ScopedEnv home("HOME", base.string());
+
+    {
+      // No config, no env: unset.
+      ScopedEnv env("SHIPKIT_WORKTREE_ROOT", std::nullopt);
+      auto r = shipkit::current_worktree_root(repo);
+      expect(r.has_value() && !r->root.has_value());
+    }
+
+    write_file(repo / ".shipkit.toml", "[worktree]\nroot = \"~/cfg-root\" # declared once\n");
+    auto cfg = shipkit::load_repo_config(repo);
+    expect(cfg.has_value() && cfg->worktree_root == std::optional<std::string>("~/cfg-root"));
+
+    {
+      ScopedEnv env("SHIPKIT_WORKTREE_ROOT", std::nullopt);
+      auto r = shipkit::current_worktree_root(repo);
+      expect(r.has_value() && r->root == cfg_root) << (r.has_value() ? "" : r.error().message);
+    }
+    {
+      ScopedEnv env("SHIPKIT_WORKTREE_ROOT", env_root.string());
+      auto r = shipkit::current_worktree_root(repo);
+      expect(r.has_value() && r->root == env_root);
+      auto flagged = shipkit::current_worktree_root(repo, flag_root.string());
+      expect(flagged.has_value() && flagged->root == flag_root);
+    }
+    {
+      // Empty env: unset plus a warning, so the config root still applies.
+      ScopedEnv env("SHIPKIT_WORKTREE_ROOT", "");
+      auto r = shipkit::current_worktree_root(repo);
+      expect(r.has_value() && r->root == cfg_root && r->warnings.size() == 1u);
+    }
+    {
+      // A root inside the repository is refused even when it comes from the environment.
+      ScopedEnv env("SHIPKIT_WORKTREE_ROOT", (repo / "wt").string());
+      expect(!shipkit::current_worktree_root(repo).has_value());
+    }
+
+    write_file(repo / ".shipkit.toml", "[worktree]\nbogus = \"x\"\n");
+    expect(!shipkit::load_repo_config(repo).has_value());
+  };
+
+  "worktree rm and prune recognise legacy layouts with a root set"_test = [] {
+    namespace fs = std::filesystem;
+    TempDir tmp("shipkit-wt-root");
+    ScopedEnv git_no_sys("GIT_CONFIG_NOSYSTEM", "1");
+    ScopedEnv git_no_glob("GIT_CONFIG_GLOBAL", "/dev/null");
+    ScopedEnv xdg("XDG_STATE_HOME", (tmp.path / "state").string());
+    ScopedEnv home("HOME", tmp.path.string());
+    auto const root = tmp.path / "wt-root";
+    ScopedEnv env_root("SHIPKIT_WORKTREE_ROOT", root.string());
+    MockRunner runner;
+    runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+      if (spec.argv.front() == "hc") {
+        return {0, "[]", "", false};
+      }
+      if (spec.argv.front() == "ps") {
+        return {0, "1 0 S init\n", "", false};
+      }
+      return runner.real.run(spec);
+    };
+
+    auto origin = tmp.path / "origin.git";
+    auto main_repo = tmp.path / "src" / "repo";
+    (void)git_cmd(runner, tmp.path, {"init", "-q", "--bare", "-b", "main", origin.string()});
+    (void)git_cmd(runner, tmp.path, {"init", "-q", "-b", "main", main_repo.string()});
+    (void)git_cmd(runner, main_repo, {"remote", "add", "origin", origin.string()});
+    write_file(main_repo / ".gitignore", ".planning/\nmise.local.toml\n");
+    commit_file(runner, main_repo, "README");
+    (void)git_cmd(runner, main_repo, {"add", ".gitignore"});
+    (void)git_cmd(runner, main_repo, {"commit", "-q", "-m", "ignore plans"});
+    (void)git_cmd(runner, main_repo, {"push", "-q", "-u", "origin", "main"});
+    (void)git_cmd(runner, main_repo, {"remote", "set-head", "origin", "main"});
+
+    // Four merged wt/* worktrees: legacy sibling, legacy .worktrees, the new root, and one
+    // somewhere shipkit never put a worktree.
+    auto const sibling = main_repo.parent_path() / "repo-sib";
+    auto const dotwt = main_repo.parent_path() / "repo.worktrees" / "dot";
+    auto const rooted = root / "repo" / "new";
+    auto const stray = tmp.path / "elsewhere" / "stray";
+    std::string reviews;
+    auto add_merged = [&](std::string const &slug, fs::path const &where) {
+      fs::create_directories(where.parent_path());
+      (void)git_cmd(runner, main_repo,
+                    {"worktree", "add", "-q", "-b", "wt/" + slug, where.string()});
+      commit_file(runner, where, slug + ".txt");
+      write_file(where / "mise.local.toml", "[env]\nPLAN_ID = \"plan-" + slug + "\"\n");
+      reviews += "{\"plan_id\":\"plan-" + slug
+                 + "\",\"outcome\":\"applied\",\"timestamp_unix_ns\":1800000000000000000}\n";
+    };
+    add_merged("sib", sibling);
+    add_merged("dot", dotwt);
+    add_merged("new", rooted);
+    add_merged("stray", stray);
+    write_file(tmp.path / "state" / "agy-learn" / "reviews.jsonl", reviews);
+    for (auto const *slug : {"sib", "dot", "new", "stray"}) {
+      (void)git_cmd(
+        runner, main_repo,
+        {"merge", "-q", "--no-ff", "-m", std::string("merge ") + slug, std::string("wt/") + slug});
+    }
+    (void)git_cmd(runner, main_repo, {"push", "-q", "origin", "main"});
+
+    // Prune keeps only the stray one: location alone must not strand the two legacy layouts.
+    std::ostringstream out;
+    std::ostringstream err_out;
+    auto prune = shipkit::run_worktree_audit(runner, {main_repo, std::nullopt, true, false, 3.0},
+                                             out, err_out);
+    expect(prune.has_value()) << (prune.has_value() ? "" : prune.error().message);
+    expect(!fs::exists(sibling));
+    expect(!fs::exists(dotwt));
+    expect(!fs::exists(rooted));
+    expect(fs::exists(stray));
+    bool stray_kept = false;
+    if (prune.has_value() && prune->prune.has_value()) {
+      for (auto const &line : prune->prune->kept) {
+        stray_kept = stray_kept
+                     || (line.find("wt/stray") != std::string::npos
+                         && line.find("needs owner approval") != std::string::npos);
+      }
+    }
+    expect(stray_kept);
+
+    // rm finds each worktree through git, whichever layout it uses and whether or not the
+    // environment still names the root it was created under.
+    {
+      auto res = shipkit::run_worktree_rm(runner, {"stray", true, false, main_repo});
+      expect(res.has_value()) << (res.has_value() ? "" : res.error().message);
+      expect(res.has_value()
+             && (res.has_value()
+                 && shipkit::util::normalize_path(res->worktree_dir)
+                      == shipkit::util::normalize_path(stray))
+             && res->removed_worktree);
+      expect(!fs::exists(stray));
+    }
+    {
+      auto sib2 = main_repo.parent_path() / "repo-sib2";
+      auto new2 = root / "repo" / "new2";
+      (void)git_cmd(runner, main_repo, {"worktree", "add", "-q", "-b", "wt/sib2", sib2.string()});
+      (void)git_cmd(runner, main_repo, {"worktree", "add", "-q", "-b", "wt/new2", new2.string()});
+      auto r1 = shipkit::run_worktree_rm(runner, {"sib2", false, false, main_repo});
+      expect(r1.has_value()
+             && shipkit::util::normalize_path(r1->worktree_dir)
+                  == shipkit::util::normalize_path(sib2)
+             && r1->removed_worktree && r1->deleted_branch);
+      ScopedEnv unset_root("SHIPKIT_WORKTREE_ROOT", std::nullopt);
+      auto r2 = shipkit::run_worktree_rm(runner, {"new2", false, false, main_repo});
+      expect(r2.has_value()
+             && shipkit::util::normalize_path(r2->worktree_dir)
+                  == shipkit::util::normalize_path(new2)
+             && r2->removed_worktree && r2->deleted_branch);
+      expect(!fs::exists(sib2) && !fs::exists(new2));
+    }
+  };
+
+  "worktree root may not put worktrees inside the repository or another checkout"_test = [] {
+    namespace fs = std::filesystem;
+    fs::path const main_root = "/srv/src/repo";
+    auto resolve = [&](std::string const &root) {
+      return shipkit::resolve_worktree_root({.env = root, .home = "/srv/tester-home"}, main_root);
+    };
+    // The repository's parent would give <main_root>/<slug>, a nested worktree.
+    auto parent = resolve("/srv/src");
+    expect(!parent.has_value());
+    expect(!parent.has_value()
+           && parent.error().message.find("/srv/src/repo") != std::string::npos);
+    expect(!resolve("/srv/src/").has_value());
+    // A directory beside the repository, or elsewhere, is fine.
+    expect(resolve("/srv/src-worktrees").has_value());
+    expect(resolve("/srv/other").has_value());
+    expect(resolve("/srv").has_value());
+
+    // At the final path: inside the main checkout or another registered worktree is refused.
+    std::vector<fs::path> const registered{main_root, "/wt/repo/a"};
+    expect(shipkit::worktree_nesting_conflict("/srv/src/repo/slug", registered).has_value());
+    expect(shipkit::worktree_nesting_conflict("/wt/repo/a/b", registered).has_value());
+    expect(!shipkit::worktree_nesting_conflict("/wt/repo/a", registered).has_value());
+    expect(!shipkit::worktree_nesting_conflict("/wt/repo/b", registered).has_value());
+    expect(!shipkit::worktree_nesting_conflict("/srv/src/repo-b", registered).has_value());
+  };
+
+  "worktree root: blank env is unset, and WorktreeNewOptions keeps cwd in the fourth slot"_test =
+    [] {
+      namespace fs = std::filesystem;
+      fs::path const main_root = "/srv/src/repo";
+      auto blank = shipkit::resolve_worktree_root({.env = "   \t", .config = "/cfg/wt"}, main_root);
+      expect(blank.has_value() && blank->root == fs::path("/cfg/wt"));
+      expect(blank.has_value() && blank->warnings.size() == 1u);
+      auto only = shipkit::resolve_worktree_root({.env = " "}, main_root);
+      expect(only.has_value() && !only->root.has_value() && only->warnings.size() == 1u);
+
+      // Positional initialization written before `root` existed still means slug, base, issue, cwd.
+      shipkit::WorktreeNewOptions const opts{"slug", "HEAD", std::nullopt, fs::path("/x")};
+      expect(opts.cwd == fs::path("/x") && !opts.root.has_value());
+    };
 };
 
 auto main() -> int {}

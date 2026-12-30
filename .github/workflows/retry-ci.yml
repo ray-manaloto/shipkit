@@ -1,0 +1,22 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+name: Retry CI
+
+on:
+  workflow_run: # zizmor: ignore[dangerous-triggers] D582 through 2027-03-31. Only default-branch code, no PR checkout or artifacts.
+    workflows: [CI]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  retry:
+    name: Retry unassigned jobs
+    uses: $/.github/workflows/retry-unassigned.yml
+    permissions: # Upper bound. The called workflow separates retry and reporting.
+      actions: write # Restart an unassigned job or dispatch recovery.
+      checks: read # Check GitHub's acquisition annotation.
+      contents: read # Check the branch tip.
+      pull-requests: read # Check the PR head.
+      issues: write # Report an exhausted head.
+    with:
+      upgrade_groups: '["vcpkg-baseline","vcpkg-ut"]'

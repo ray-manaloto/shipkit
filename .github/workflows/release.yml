@@ -47,10 +47,8 @@ jobs:
           WORKSPACE: ${{ github.workspace }}
         run: echo "MISE_TRUSTED_CONFIG_PATHS=${WORKSPACE}" >> "${GITHUB_ENV}"
       - name: Set up mise tools
-        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        uses: $/.github/actions/setup-tools
         with:
-          version: 2026.11.14
-          install_args: --locked
           cache: false
       - name: Ensure Linux build dependencies
         if: ${{ runner.os == 'Linux' }}
@@ -71,14 +69,16 @@ jobs:
           test -n "${VCPKG_ROOT}"
           cmake --workflow --preset "${PRESET}"
           if [[ "${TARGET}" == macos-* ]]; then
-            otool -L "build/${PRESET}/shipkit"
-            if otool -L "build/${PRESET}/shipkit" | grep -qE '/opt/homebrew|/usr/local'; then
+            linked="$(otool -L "build/${PRESET}/shipkit")"
+            echo "${linked}"
+            if grep -qE '/opt/homebrew|/usr/local' <<< "${linked}"; then
               echo "ERROR: shipkit links Homebrew or /usr/local libraries" >&2
               exit 1
             fi
           else
-            ldd "build/${PRESET}/shipkit"
-            if ldd "build/${PRESET}/shipkit" | grep -qE 'libstdc\+\+|libgcc_s'; then
+            linked="$(ldd "build/${PRESET}/shipkit")"
+            echo "${linked}"
+            if grep -qE 'libstdc\+\+|libgcc_s' <<< "${linked}"; then
               echo "ERROR: shipkit dynamically links libstdc++ or libgcc_s" >&2
               exit 1
             fi
@@ -106,7 +106,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: build
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: write # Create GitHub release and upload release assets

@@ -1,0 +1,11 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-action.json
+name: Retry unassigned hosted jobs
+description: Verify a completed attempt or report that its head exhausted the retry limit
+outputs:
+  exhausted:
+    description: True only for a current unassigned run at the attempt limit
+  pr:
+    description: Number of the verified open pull request, or zero for a branch
+runs:
+  using: node24
+  main: index.mjs

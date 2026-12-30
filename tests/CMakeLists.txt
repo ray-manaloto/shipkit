@@ -9,6 +9,43 @@ target_compile_options(
 )
 
 add_test(NAME shipkit-tests COMMAND shipkit-tests)
+add_test(
+  NAME shipkit-vcpkg-upgrade
+  COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_SOURCE_DIR}/vcpkg-upgrade.cmake"
+)
+set_tests_properties(shipkit-vcpkg-upgrade PROPERTIES TIMEOUT 60)
+
+if(SHIPKIT_SANITIZER STREQUAL "rtsan")
+  add_executable(shipkit-realtime realtime.cpp)
+  target_link_libraries(shipkit-realtime PRIVATE shipkit::shipkit)
+  add_test(NAME realtime-slug COMMAND shipkit-realtime task-2 slug/invalid)
+  add_test(NAME realtime-must-detect COMMAND shipkit-realtime --lock)
+  set_tests_properties(
+    realtime-must-detect
+    PROPERTIES
+      PASS_REGULAR_EXPRESSION
+        "RealtimeSanitizer: unsafe-library-call[\r\n]+Intercepted call to real-time unsafe function .pthread_mutex_lock."
+  )
+endif()
+
+if(
+  PROJECT_IS_TOP_LEVEL
+  AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+  AND SHIPKIT_COMPILER STREQUAL "clang23"
+  AND NOT CMAKE_CROSSCOMPILING
+)
+  find_program(_shipkit_loader NAMES ld.so NO_CACHE)
+  if(_shipkit_loader)
+    add_test(
+      NAME shipkit-clang23-loader
+      COMMAND "${_shipkit_loader}" --inhibit-cache "$<TARGET_FILE:shipkit>" --version
+    )
+    set_tests_properties(
+      shipkit-clang23-loader
+      PROPERTIES ENVIRONMENT_MODIFICATION "LD_LIBRARY_PATH=unset:;LD_PRELOAD=unset:"
+    )
+  endif()
+endif()
 
 find_program(HERDR_CLI hc)
 find_program(BETTERLEAKS_CLI betterleaks)

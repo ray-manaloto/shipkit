@@ -1,16 +1,16 @@
-// hk-config v1.2.0 — pinned to immutable commit SHA.
+// hk-config v3.2.1 — pin both imports to the same commit.
 amends
-  "https://raw.githubusercontent.com/ray-manaloto/hk-config/be984a17e01d35b1984f07238c1b299a03032e4a/presets.pkl"
+  "hk:/git/github.com/ray-manaloto/hk-config@3dd72e7212b6592797c04aa07b8301471db7b430/presets.pkl"
 
+import "hk:/Builtins.pkl"
 import
-  "https://raw.githubusercontent.com/ray-manaloto/hk-config/be984a17e01d35b1984f07238c1b299a03032e4a/helpers.pkl"
-import "package://github.com/jdx/hk/releases/download/v2.14.0/hk@2.14.0#/Builtins.pkl"
+  "hk:/git/github.com/ray-manaloto/hk-config@3dd72e7212b6592797c04aa07b8301471db7b430/helpers.pkl"
 
 recheck_after_fix = true
 
 env { ["GIT_OPTIONAL_LOCKS"] = "0" }
 
-local const buildExcludes = List("build/**", "vcpkg_installed/**", ".mise/**", "mise.lock")
+local const buildExcludes = List("build/**", "vcpkg_installed/**", ".venv/**")
 
 local const cxxGlob =
   List(
@@ -28,6 +28,7 @@ local const picked =
   helpers.pick(new Listing {
     "agnix"
     "betterleaks"
+    "gersemi"
     "github-actions"
     "hk"
     "hygiene"
@@ -37,6 +38,7 @@ local const picked =
     "shell"
     "tombi"
     "typos"
+    "vcpkg-baseline"
   })
 
 local const betterleaksStep = picked["betterleaks"] as Step
@@ -48,21 +50,50 @@ local const tombiGroup = picked["tombi"] as Group
 local const typosStep = picked["typos"] as Step
 
 local const fastSteps: Mapping<String, Step | Group> = (picked) {
+  ["ai-pr-caller"] = new Step {
+    // Bind the lint exceptions to the caller that checks both PR author and sender.
+    check =
+      #"""
+      echo 'D343 allows @main and one optional secret in ai-pr.yml at lines 29 and 32 through 2027-12-31.'
+      test "$(git hash-object --no-filters .github/workflows/ai-pr.yml)" = cfe2b2ff3e4e6bbf65beab3a7a74f0620bcba605
+      """#
+  }
   ["clang-format"] = (Builtins.clang_format) {
     glob = cxxGlob
     exclude = buildExcludes
+    check = new CommandSpec {
+      command = "uv run --locked clang-format --dry-run -Werror {{files}}"
+      effect = "read"
+    }
+    fix = new CommandSpec {
+      command = "uv run --locked clang-format -i {{files}}"
+      effect = "write"
+    }
   }
   ["cpp-lint"] = (Builtins.cpp_lint) {
     glob = cxxGlob
     exclude = buildExcludes
-    check = new CommandSpec { command = "cpplint --config=.cpplint {{files}}"; effect = "read" }
+    check = new CommandSpec {
+      command = "uv run --locked cpplint --config=.cpplint {{files}}"
+      effect = "read"
+    }
   }
-  ["gersemi"] = new Step {
-    glob = List("**/CMakeLists.txt", "**/*.cmake")
-    exclude = buildExcludes + List("ports/**", "triplets/**")
-    batch = true
-    check = new CommandSpec { command = "gersemi --check {{files}}"; effect = "read" }
-    fix = new CommandSpec { command = "gersemi --in-place {{files}}"; effect = "write" }
+  ["vcpkg-baseline"] = (picked["vcpkg-baseline"] as Step) {
+    exclude = super.exclude + List(".venv/**")
+  }
+  ["gersemi"] = (picked["gersemi"] as Step) {
+    exclude = super.exclude + List(".venv/**", "triplets/**")
+    // Keep the pinned virtual environment for the shared check and fix.
+    check {
+      command {
+        argv = List("uv", "run", "--locked") + super.argv
+      }
+    }
+    fix {
+      command {
+        argv = List("uv", "run", "--locked") + super.argv
+      }
+    }
   }
   ["betterleaks"] = (betterleaksStep) {
     exclude = (betterleaksStep.exclude ?? List()) + buildExcludes
@@ -118,20 +149,39 @@ local const fastSteps: Mapping<String, Step | Group> = (picked) {
     exclude = buildExcludes
     check = "rc=0; rg -n '/(Users|home)/[A-Za-z0-9._-]+/' {{files}} || rc=$?; test $rc -eq 1"
   }
+  ["renovate-vcpkg-separation"] = new Step {
+    glob = List("renovate.json")
+    // The last matching package rule wins. Require an unconditional exclusion.
+    check =
+      #"jq -e '.packageRules[-1] | del(.description) == {enabled:false, matchFileNames:["vcpkg.json","vcpkg-configuration.json","ports/**"]}' renovate.json"#
+  }
 }
 
 steps = fastSteps
 
 hooks {
+  // Run only after Clang has produced the compilation database.
+  ["cpp-analyze"] {
+    steps = helpers.pick(new Listing { "clang-tidy" })
+  }
   ["pre-commit"] {
     fix = true
     stash = "git"
     steps = fastSteps
   }
+  ["pre-push"] {
+    steps = (fastSteps) {
+      ["betterleaks"] = (Builtins.betterleaks) {
+        scan = "commits"
+        extra_args = List("--include=merges")
+      }
+      ["script-reuse"] = helpers.lintSteps()["script-reuse"]
+    }
+  }
   ["commit-msg"] {
     steps {
       ["typos-msg"] = new Step {
-        check = "typos {{ commit_msg_file }}"
+        check = "typos --config .typos.toml {{ commit_msg_file }}"
       }
     }
   }

@@ -5,17 +5,107 @@ Shared PR ship/land, `wt/*` worktree lifecycle, branch audit, and Herdr tab clea
 ## Install
 
 ```sh
-mise use -g "github:ray-manaloto/shipkit@0.1.6"
+mise use -g "github:ray-manaloto/shipkit@0.1.10"
 ```
 
 ## Subcommands
 
 - `shipkit pr ship` — run repo gates, push `wt/*`, open or inspect PR, wait via `gh event listen`, sweep bot comments, and print `READY` with the sanctioned merge command.
 - `shipkit pr land` — verify merged state and `post-task-learn` review, fast-forward base, run repo post-land hooks, preserve `.planning/<PLAN_ID>`, remove worktree and branch, and tidy finished Herdr agent tabs.
-- `shipkit worktree new <slug>` — create `<repo>-<slug>` on `wt/<slug>`, initialize `planning-with-files`, optionally link `--issue`, and pin `mise.local.toml`.
-- `shipkit worktree rm <slug>` — remove sibling `<repo>-<slug>` and delete `wt/<slug>`.
+- `shipkit worktree new <slug>` — create the worktree (see [Worktree location](#worktree-location)) on `wt/<slug>`, initialize `planning-with-files`, optionally link `--issue`, and pin `mise.local.toml`.
+- `shipkit worktree rm <slug>` — remove the worktree checked out on `wt/<slug>` (wherever git lists it) and delete the branch.
 - `shipkit worktree audit` — classify local branches/worktrees (`--prune-merged`, `--doctor`).
 - `shipkit herdr tidy` — list or close finished Herdr agent tabs whose worktree is gone.
+
+## Daily vcpkg updates
+
+The [upgrade workflow](.github/workflows/mise-upgrade.yml) checks the registry baseline and UT
+separately. The upgrade App opens one PR per group so CI starts without approval. Each run disables
+auto-merge before mise can move the branch. It checks the new commit, App, paths and effective
+rules on `main` before asking GitHub to squash that exact head when the required checks pass.
+Agent PRs still stop at READY.
+
+Enable squash and auto-merge, require the four checks in [.shipkit.toml](.shipkit.toml) from GitHub
+Actions on `main`, and limit writes to `mise/upgrade-vcpkg-*` to the upgrade App. Give it no bypass
+on `main`. Set `MISE_UPGRADE_APP_CLIENT_ID` as a repository variable. Limit the App's OIDC trust to
+the workflow on `main`, environment `mise-upgrade`, for scheduled and manual runs. The job gives
+mise a short-lived installation token. Keep providers on trusted main and only inspect or hash
+downloads in this job. Build the proposed dependencies in unprivileged PR checks.
+
+Other public callers can pin this workflow by commit and pass one `provider` per matrix job,
+plus JSON arrays of allowed `pins` and required `checks`. Every upgrade caller must grant
+`actions: read` to the calling job before updating its pin, even when retries are off.
+GitHub checks the called job's permissions before it runs. Bind trust to the caller and pinned
+workflow. A failed update stays open on the task board. The agent handling that PR should inspect
+the failed checks and fix the cause on `main` so the next run can retry.
+
+## Retrying unassigned hosted jobs
+
+The [CI listener](.github/workflows/retry-ci.yml) runs on the default branch when CI completes.
+It calls the [shared workflow](.github/workflows/retry-unassigned.yml) without checking out PR
+code or downloading artifacts. Only the retry job has `actions: write`. It checks the current
+attempt, the open PR or `main` tip and every unsuccessful job. It asks GitHub to rerun failed
+jobs only for cancellations with zero steps, no assigned runner and GitHub's hosted runner
+acquisition error. A test failure stops the retry. For PRs and pushes, the six-attempt limit
+counts every run of the workflow on that commit across triggers. Each manual dispatch has its own six
+attempts because different publications can use the same commit. A separate job opens one
+tracking issue per exhausted head or dispatch and links it on the PR when applicable.
+A later exhaustion after closure reopens that same issue.
+
+To adopt this policy, copy the listener and pin its `uses` to
+`ray-manaloto/shipkit/.github/workflows/retry-unassigned.yml@<commit-on-main>`. Match
+`workflows` to the CI name and `workflow` to its filename (default `ci.yml`). Set
+`allow_dispatch` for manual runs and `skipped` to a JSON list of intentional skips if needed.
+For a final `if: always()` job that fails when a prerequisite was cancelled, pass its exact
+display name in `aggregates`, for example `aggregates: '["ci"]'`. Each listed name must
+match exactly one job. A failed collector is allowed only alongside a verified unassigned
+job. Never list a build or test job. GitHub reruns failed jobs and their dependents, so check
+that they can still use the outputs of successful jobs from the previous attempt.
+If CI cancels earlier runs by ref, [give reruns their own concurrency group](.github/workflows/ci.yml)
+so a late retry cannot cancel the checks for a newer commit.
+
+Omit `upgrade_groups` unless the upgrade workflow supports `recover_sha`. For those groups,
+an unassigned required check can wait with auto-merge armed. GitHub still requires the restarted
+check to pass. If CI passes with an unarmed App PR, the listener dispatches `mise-upgrade.yml`
+on `main` with that exact head. The guard verifies the PR again without publishing or disarming
+it. Recovery respects a maintainer disabling auto-merge. It checks the last auto-merge event
+before dispatch and again before arming. To enable recovery, a reusable upgrade caller must
+set `retry_unassigned` to `true` for the covered groups and forward `recover_sha`.
+Other upgrade callers still stop on a cancellation.
+
+## Worktree location
+
+By default `shipkit worktree new <slug>` creates the sibling `<parent>/<repo>-<slug>`. Declare a
+root and every worktree goes to `<root>/<repo>/<slug>` instead, with missing parent directories
+created. The root comes from the first of these that is set:
+
+1. `shipkit worktree new --root <dir>`
+
+2. the environment variable `SHIPKIT_WORKTREE_ROOT`
+
+3. `.shipkit.toml` in the repository root:
+
+   ```toml
+   [worktree]
+   root = "~/dev/worktrees"
+   ```
+
+The root must be absolute (a leading `~/` expands to `$HOME`) and outside the repository. A relative
+root, the repository or a path inside it, `/`, and an empty `--root` or config value are refused. An
+empty `SHIPKIT_WORKTREE_ROOT` counts as unset and prints a warning. With no root set, `worktree new` says so on stderr and behaves as before:
+the sibling path is used.
+
+The directory under the root is the repository checkout's directory name (the same name the legacy sibling path uses), so a root equal to the repository's parent directory is refused (it would nest the worktree in the checkout), as is any path inside the main checkout or another registered worktree. Two checkouts that share a directory name share `<root>/<name>/`; a clashing slug fails with "worktree directory already exists" before `git worktree add` runs.
+
+Setting a root does not strand older worktrees. `worktree rm <slug>` removes whatever worktree git lists
+on `wt/<slug>`, and `worktree audit --prune-merged` still treats `wt/<slug>` worktrees at the sibling
+path `<parent>/<repo>-<slug>` and at `<parent>/<repo>.worktrees/<slug>` as shipkit-managed. Branch
+naming (`wt/<slug>`), `PLAN_ID` pinning and the post-create hook are unchanged.
+
+Repository-level `allow_auto_merge` alone does not refuse `pr ship`: shipkit warns once
+(`repo allow_auto_merge is on; proceeding ...`) and continues. It still refuses if the
+target PR itself has an auto-merge request, because shipkit merges directly via the
+printed `gh pr merge ...` command; disable it first with `gh pr merge --disable-auto`.
 
 Pass `--allow-docs-only-skips "Lint, Gates, and Tests" --allow-docs-only-skips "Bootstrap Convergence"`
 to allow just those two exact names. Repeat the option once per eligible check.
@@ -32,7 +122,23 @@ output, other skips and neutral conclusions prevent READY. This flag takes prece
 Shipkit checks Herdr tabs and local agent processes immediately before removing a worktree.
 An occupied worktree or an incomplete scan stops removal. When an agent lands its own
 worktree, a separate Herdr terminal in the main checkout closes the calling tab, scans again, and completes removal.
-Self-land also requires `betterleaks` on PATH to check the Herdr launch request before dispatch. Landing requires `shipkit-land-gh` on the caller and worker PATH. It accepts GitHub CLI arguments, authenticates each call for the current repository, and returns gh's output and exit status. A failed lookup leaves the caller and worktree in place. Landing processes inherit only an allowlist of environment variables; `shipkit pr land --print-helper-env` prints the names, and `SHIPKIT_LOG=debug` logs each landing process's redacted argv (with `NAME=value` arguments shown as `NAME=<hidden>`) and inherited variable names (never values) to stderr.
+Self-land requires Betterleaks 1.x or 2.x on PATH. Shipkit checks the scanner version
+and scans the Herdr launch request with inline exemptions disabled. A failed version
+check or scan stops the handoff.
+
+Landing requires `shipkit-land-gh` on the caller and worker PATH. It accepts GitHub CLI arguments, authenticates each call for the current repository, and returns gh's output and exit status. A failed lookup leaves the caller and worktree in place.
+Only a first stderr line beginning with `shipkit-land-gh:` is shown when the helper fails.
+
+Landing processes inherit only an allowlist of environment variables, among them `MISE_DATA_DIR`,
+`MISE_CONFIG_DIR`, `MISE_CACHE_DIR` and `MISE_STATE_DIR`. `shipkit pr land --print-helper-env` prints the
+allowed names, one per line. With `SHIPKIT_LOG=debug`, each landing
+process logs its redacted arguments and the names of the variables it receives to stderr. A
+`NAME=value` argument is shown as `NAME=<hidden>`. Values are never printed.
+
+When the main checkout is on another branch, landing fast-forwards the local base ref directly.
+It leaves that checkout's files and index alone, skips `land:post` and saves the plan under
+`<git-common-dir>/.planning/<PLAN_ID>`. A base branch with unpushed commits or checked out
+in another worktree blocks the update. On the base branch, tracked changes still block landing.
 
 Shipkit reports plain terminals using the worktree. Move their shell to another directory or close them before retrying. Before retiring agent tabs, Shipkit checks the registered worktree, Git locks, directory permissions and, for unforced Git removal, cleanliness and submodules.
 
@@ -43,9 +149,57 @@ to identify a calling agent that needs a handoff.
 
 ## Build and Test
 
+Shipkit uses the global [dotfiles-v2](https://github.com/ray-manaloto/dotfiles-v2)
+mise tools. The [setup action](.github/actions/setup-tools/action.yml) pins the
+configuration and lockfile revision for CI and releases. When updating tools,
+advance that revision and check the hk preset in `hk.pkl` against the new hk
+and Pkl versions. The C++ and CMake checks use `uv run --locked` to install
+clang-format, cpplint and gersemi from `uv.lock` on first use.
+
 ```sh
 cmake --workflow --preset appleclang-release
 cmake --workflow --preset gcc16-debug
 cmake --workflow --preset clang23-debug
 hk check --all
 ```
+
+Run `mise run cpp:analyze` on Linux or macOS with Clang 23, clang-tidy and jq on
+`PATH`. It builds and tests `clang23-debug` for the host, then passes its
+compilation database to the pinned hk-config clang-tidy step. The analysis
+command fails on findings. The quick checks run independently of the build.
+
+Use `cmake --workflow --preset clang23-rtsan` with the Clang 23 RealtimeSanitizer
+runtime. It instruments Shipkit, runs the ordinary tests and checks valid and
+invalid worktree slugs inside a nonblocking function. A separate process must
+report a forbidden mutex lock. This check covers slug validation only. Git,
+process execution and filesystem work stay outside that boundary.
+
+On Linux, `mise run cpp:profile` uses Clang 23 and `llvm-xray` to measure a
+read-only `worktree audit` of the current repository against HEAD. The
+`clang23-profile` workflow builds and tests first. It instruments only
+`src/lib/worktree.cpp`. Leaving the process launcher out keeps forked
+children from flushing the parent's trace buffer before `exec`. Each run
+writes a fresh trace and a `build/clang23-profile/xray.*/account.csv` report.
+The task checks for a symbolized worktree audit function. Branch count and
+Git subprocess time affect this workload. Keep raw traces local.
+
+### Build metrics
+
+With CMake 4.5 or newer, run `cmake --workflow --preset gcc16-metrics` or
+`cmake --workflow --preset clang23-metrics`. Each workflow inherits the matching
+debug configuration and uses its own build tree. The build asks sccache to
+recompile scheduled work so a cache hit cannot hide a compiler trace.
+Clang also records per-file timings with `-ftime-trace`.
+
+This query lists the ten longest GCC compile steps with duration in milliseconds,
+source and peak resident memory in KiB when available. Memory can refer to a
+compiler launcher. CMake can record separate scans and compiles for one source.
+
+```sh
+jq -r 'map(select(.cat == "compile")) | sort_by(-.dur) | .[:10][] |
+  [.dur / 1000, .args.source, .args.processMetrics.maxRSS] | @tsv' build/gcc16-metrics/.cmake/instrumentation/v1/data/trace/*.json
+```
+
+Compare runs with the same input, cache state and parallelism. An unchanged
+build has no compiles to rank. Save the trace before rerunning and keep raw
+files local because commands can contain private paths.

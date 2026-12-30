@@ -255,7 +255,7 @@ auto load_repo_config(std::filesystem::path const &repo_root) -> Result<ShipConf
     }
     if (clean.front() == '[' && clean.back() == ']') {
       section = std::string(util::trim(clean.substr(1, clean.size() - 2)));
-      if (section != "ship" && section != "hooks") {
+      if (section != "ship" && section != "hooks" && section != "worktree") {
         return err(ExitCode::refused, path.string() + ":" + std::to_string(idx + 1)
                                         + ": unknown section [" + section + "]");
       }
@@ -321,6 +321,16 @@ auto load_repo_config(std::filesystem::path const &repo_root) -> Result<ShipConf
         return err(ExitCode::refused, path.string() + ":" + std::to_string(idx + 1)
                                         + ": unknown key [ship]." + std::string(key));
       }
+    } else if (section == "worktree") {
+      if (key != "root") {
+        return err(ExitCode::refused, path.string() + ":" + std::to_string(idx + 1)
+                                        + ": unknown key [worktree]." + std::string(key));
+      }
+      auto s = parse_toml_string(val_buf);
+      if (!s.has_value()) {
+        return err(ExitCode::refused, path.string() + ": invalid string for worktree.root");
+      }
+      cfg.worktree_root = std::move(*s);
     } else if (section == "hooks") {
       auto s = parse_toml_string(val_buf);
       if (!s.has_value()) {
@@ -339,7 +349,7 @@ auto load_repo_config(std::filesystem::path const &repo_root) -> Result<ShipConf
       }
     } else {
       return err(ExitCode::refused, path.string() + ":" + std::to_string(idx + 1)
-                                      + ": top-level key outside [ship] or [hooks]");
+                                      + ": top-level key outside [ship], [hooks] or [worktree]");
     }
   }
   return cfg;

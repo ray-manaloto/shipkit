@@ -5,6 +5,7 @@
 #include <optional>
 #include <ostream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "shipkit/process.hpp"
@@ -17,6 +18,8 @@ struct WorktreeNewOptions {
   std::string base = "HEAD";
   std::optional<int> issue;
   std::filesystem::path cwd;
+  // `--root`: highest-precedence worktree root (see resolve_worktree_root).
+  std::optional<std::string> root;
 };
 
 struct WorktreeNewReport {
@@ -77,6 +80,58 @@ struct WorktreeAuditReport {
   std::vector<std::string> doctor_warnings;
   std::string doctor_summary;
 };
+
+inline constexpr std::string_view kWorktreeRootEnv = "SHIPKIT_WORKTREE_ROOT";
+
+// The layers a worktree root can come from. `resolve_worktree_root` applies them in this
+// precedence order: flag, env, config. An unset layer is std::nullopt.
+struct WorktreeRootInput {
+  std::optional<std::string> flag = std::nullopt; // `worktree new --root <dir>`
+  std::optional<std::string> env =
+    std::nullopt; // $SHIPKIT_WORKTREE_ROOT; an empty or blank value means unset (warns)
+  std::optional<std::string> config = std::nullopt; // `.shipkit.toml` `[worktree] root`
+  std::optional<std::string> home = std::nullopt; // $HOME, for a leading `~/`
+};
+
+struct WorktreeRoot {
+  // Absolute, normalized root, or std::nullopt when no layer set one (sibling layout).
+  std::optional<std::filesystem::path> root;
+  std::string source; // "--root", "SHIPKIT_WORKTREE_ROOT", ".shipkit.toml [worktree] root" or ""
+  std::vector<std::string> warnings;
+};
+
+// Pick and validate the worktree root. Rejects (check_failed) an empty flag or config value, a
+// relative path after `~/` expansion, the filesystem root, and the repository or anything inside
+// it. An empty env value is treated as unset and warns.
+[[nodiscard]] auto resolve_worktree_root(WorktreeRootInput const &input,
+                                         std::filesystem::path const &main_root)
+  -> Result<WorktreeRoot>;
+
+// Resolve the root for `main_root` from the real environment ($SHIPKIT_WORKTREE_ROOT, $HOME) and
+// `<main_root>/.shipkit.toml`; `flag` is the `--root` value if given.
+[[nodiscard]] auto current_worktree_root(std::filesystem::path const &main_root,
+                                         std::optional<std::string> const &flag = std::nullopt)
+  -> Result<WorktreeRoot>;
+
+// The one place a worktree's path is computed. Root set: `<root>/<repo-dir-name>/<slug>`;
+// unset: the sibling `<parent>/<repo-dir-name>-<slug>`.
+[[nodiscard]] auto worktree_dir_for(std::filesystem::path const &main_root, std::string_view slug,
+                                    std::optional<std::filesystem::path> const &root)
+  -> std::filesystem::path;
+
+// Every path a shipkit-managed `wt/<slug>` worktree may sit at, `worktree_dir_for` first. With a
+// root set this also lists the legacy sibling `<parent>/<repo>-<slug>` and
+// `<parent>/<repo>.worktrees/<slug>`; with no root only the sibling.
+[[nodiscard]] auto worktree_known_paths(std::filesystem::path const &main_root,
+                                        std::string_view slug,
+                                        std::optional<std::filesystem::path> const &root)
+  -> std::vector<std::filesystem::path>;
+
+// An error message when `wt_dir` equals or sits inside any of `registered` (the main checkout and
+// every other registered worktree), else std::nullopt.
+[[nodiscard]] auto worktree_nesting_conflict(std::filesystem::path const &wt_dir,
+                                             std::vector<std::filesystem::path> const &registered)
+  -> std::optional<std::string>;
 
 [[nodiscard]] auto run_worktree_new(ProcessRunner &runner, WorktreeNewOptions const &opts,
                                     std::ostream &out, std::ostream &err_out)
