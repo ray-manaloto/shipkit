@@ -9,23 +9,15 @@ target_compile_options(
 )
 
 add_test(NAME shipkit-tests COMMAND shipkit-tests)
+add_test(
+  NAME shipkit-vcpkg-upgrade
+  COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_SOURCE_DIR}/vcpkg-upgrade.cmake"
+)
+set_tests_properties(shipkit-vcpkg-upgrade PROPERTIES TIMEOUT 60)
 
 find_program(HERDR_CLI hc)
 find_program(BETTERLEAKS_CLI betterleaks)
 find_package(Python3 QUIET COMPONENTS Interpreter)
-find_program(GIT_CLI git)
-if(Python3_Interpreter_FOUND AND GIT_CLI)
-  add_test(
-    NAME shipkit-vcpkg-upgrade
-    COMMAND
-      "${Python3_EXECUTABLE}" -I -B -m unittest discover -s "${CMAKE_CURRENT_SOURCE_DIR}" -p
-      "test_*.py"
-  )
-  set_tests_properties(
-    shipkit-vcpkg-upgrade
-    PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 60
-  )
-endif()
 if(HERDR_CLI AND BETTERLEAKS_CLI AND Python3_Interpreter_FOUND)
   add_test(
     NAME shipkit-self-land

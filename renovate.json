@@ -12,7 +12,7 @@
       "automerge": false
     },
     {
-      "description": "vcpkg baseline and overlay port pins are updated by mise upgrade --pr; keep Renovate off them so only one updater writes each pin.",
+      "description": "mise upgrade --pr owns the vcpkg baseline and overlay pins.",
       "matchFileNames": ["vcpkg.json", "vcpkg-configuration.json", "ports/**"],
       "enabled": false
     }

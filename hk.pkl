@@ -137,8 +137,9 @@ local const fastSteps: Mapping<String, Step | Group> = (picked) {
   }
   ["renovate-vcpkg-separation"] = new Step {
     glob = List("renovate.json")
+    // The last matching package rule wins. Require an unconditional exclusion.
     check =
-      #"python3 -I -c 'import json, re, sys; need = {"vcpkg.json", "vcpkg-configuration.json", "ports/**"}; plain = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$"); cfg = json.load(open(sys.argv[1], encoding="utf-8")); rules = cfg.get("packageRules", []); disabled = set(); bad_en = [i for i, r in enumerate(rules) if r.get("enabled") is True and not (isinstance(r.get("matchFileNames"), list) and r.get("matchFileNames") and all(isinstance(p, str) and plain.fullmatch(p) and all(s not in (".", "..") for s in p.split("/")) and p not in need and p != "ports" and not p.startswith("ports/") for p in r["matchFileNames"]))]; [disabled.update(set(r["matchFileNames"]) & need) for r in rules if r.get("enabled") is False and isinstance(r.get("matchFileNames"), list) and not (set(r) - {"description", "matchFileNames", "enabled"})]; miss = sorted(need - disabled); sys.exit(f"renovate.json vcpkg separation failed (bad_en={bad_en}, missing={miss})" if (bad_en or miss) else 0)' renovate.json"#
+      #"jq -e '.packageRules[-1] | del(.description) == {enabled:false, matchFileNames:["vcpkg.json","vcpkg-configuration.json","ports/**"]}' renovate.json"#
   }
 }
 
