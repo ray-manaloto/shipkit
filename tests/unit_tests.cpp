@@ -1,6 +1,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -2687,6 +2688,40 @@ jobs:
       expect(fs::is_regular_file(plan / "task_plan.md"));
     }
     {
+      // A link to the entry that it would replace, or into it, is refused and that entry stays.
+      TempDir back("plan-copy-back");
+      auto const kept = back.path / "main" / "plan";
+      write_file(kept / "notes" / "sub" / "a.md", "only copy");
+      auto const plan = back.path / "wt" / "plan";
+      fs::create_directories(plan);
+      for (auto const &target : {kept / "notes", kept / "notes" / "sub"}) {
+        fs::remove(plan / "notes");
+        fs::create_symlink(target, plan / "notes");
+        expect(!shipkit::util::copy_plan_tree(plan, kept).has_value());
+        std::error_code ec; // A link to itself would make the plain call throw.
+        expect(fs::is_regular_file(kept / "notes" / "sub" / "a.md", ec));
+      }
+    }
+    {
+      // An entry that cannot be copied leaves the older copy alone, and no temporary file behind.
+      TempDir part("plan-copy-part");
+      auto const plan = part.path / "wt";
+      auto const kept = part.path / "main";
+      fs::create_directories(plan);
+      expect(::mkfifo((plan / "notes.md").c_str(), 0600) == 0);
+      write_file(kept / "notes.md", "older copy");
+      expect(!shipkit::util::copy_plan_tree(plan, kept).has_value());
+      expect(fs::is_regular_file(kept / "notes.md"));
+      if (::geteuid() != 0) {
+        fs::remove(plan / "notes.md");
+        write_file(plan / "notes.md", "new");
+        fs::permissions(plan / "notes.md", fs::perms::none);
+        expect(!shipkit::util::copy_plan_tree(plan, kept).has_value());
+        expect(fs::is_regular_file(kept / "notes.md"));
+      }
+      expect(std::distance(fs::directory_iterator(kept), fs::directory_iterator()) == 1);
+    }
+    {
       // A genuine error names the conflicting path.
       TempDir t3("plan-copy-ro");
       auto const s3 = t3.path / "src";
@@ -2874,7 +2909,7 @@ jobs:
       return runner.real.run(spec);
     };
     auto read = [](fs::path const &file) -> std::string {
-      if (!fs::is_regular_file(file)) {
+      if (std::error_code ec; !fs::is_regular_file(file, ec)) {
         return "not a file";
       }
       std::ifstream in(file);
@@ -2886,7 +2921,7 @@ jobs:
     (void)git_cmd(runner, tmp.path, {"init", "-q", "--bare", "-b", "main", origin.string()});
     (void)git_cmd(runner, tmp.path, {"init", "-q", "-b", "main", main_repo.string()});
     (void)git_cmd(runner, main_repo, {"remote", "add", "origin", origin.string()});
-    write_file(main_repo / ".gitignore", ".planning\nmise.local.toml\n");
+    write_file(main_repo / ".gitignore", ".planning\nmise.local.toml\nscratch\n");
     commit_file(runner, main_repo, "README");
     (void)git_cmd(runner, main_repo, {"add", ".gitignore"});
     (void)git_cmd(runner, main_repo, {"commit", "-q", "-m", "ignore plans"});
@@ -2925,6 +2960,23 @@ jobs:
     auto const linked = add_merged("linked");
     fs::create_directories(linked / ".planning");
     fs::create_directory_symlink(outside, linked / ".planning" / "plan-linked");
+    // A link back to the main checkout's own copy: refused, and that copy stays.
+    auto const back = add_merged("back");
+    write_file(plans / "plan-back" / "notes.md", "only copy");
+    fs::create_directories(back / ".planning" / "plan-back");
+    fs::create_symlink(plans / "plan-back" / "notes.md",
+                       back / ".planning" / "plan-back" / "notes.md");
+    // A link to an ignored file that goes away with the worktree: refused.
+    auto const scratch = add_merged("scratch");
+    write_file(scratch / "scratch" / "data.md", "only copy");
+    fs::create_directories(scratch / ".planning" / "plan-scratch");
+    fs::create_symlink("../../scratch/data.md", scratch / ".planning" / "plan-scratch" / "data.md");
+    // A link to another saved plan of the same worktree is fine.
+    auto const sibling = add_merged("sibling");
+    write_file(sibling / ".planning" / "plan-other" / "notes.md", "other");
+    fs::create_directories(sibling / ".planning" / "plan-sibling");
+    fs::create_symlink("../plan-other/notes.md",
+                       sibling / ".planning" / "plan-sibling" / "notes.md");
     (void)git_cmd(runner, main_repo, {"push", "-q", "origin", "main"});
     write_file(tmp.path / "state" / "agy-learn" / "reviews.jsonl", reviews);
 
@@ -2955,6 +3007,16 @@ jobs:
 
     expect(fs::exists(linked) && failed("wt/linked"));
     expect(!fs::exists(plans / "plan-linked"));
+
+    expect(fs::exists(back) && failed("wt/back"));
+    expect(read(plans / "plan-back" / "notes.md") == "only copy");
+
+    expect(fs::exists(scratch) && failed("wt/scratch"));
+    expect(read(scratch / "scratch" / "data.md") == "only copy");
+
+    expect(!fs::exists(sibling) && !failed("wt/sibling"));
+    expect(fs::is_symlink(plans / "plan-sibling" / "notes.md"));
+    expect(read(plans / "plan-sibling" / "notes.md") == "other");
 
     expect(read(outside / "private.md") == "private");
 

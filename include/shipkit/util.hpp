@@ -287,33 +287,62 @@ namespace detail {
     return {};
   }
 
-  // Anything that is not a directory replaces whatever the destination holds
-  // (remove_all unlinks a symlink itself, never its target).
-  if (dst_exists) {
-    fs::remove_all(dst, ec);
-    if (ec) {
-      return fail(dst, "cannot replace existing entry", ec);
+  // A link to what it would replace: the link would remain and its content would be gone.
+  if (fs::is_symlink(src_st) && dst_exists && !fs::is_symlink(dst_st)) {
+    // A link that does not resolve has no content to lose.
+    if (auto const target = fs::canonical(src, ec); !ec) {
+      auto const replaced = fs::canonical(dst, ec);
+      if (ec) {
+        return fail(dst, "cannot resolve", ec);
+      }
+      if (is_inside(target, replaced)) {
+        return std::unexpected(src.string() + ": links to the entry it would replace");
+      }
     }
+    ec.clear();
+  }
+
+  // Anything that is not a directory replaces whatever the destination holds. It is written beside
+  // the destination first, so that a failed copy leaves the older entry alone.
+  auto const tmp = dst.parent_path() / ("." + dst.filename().string() + ".shipkit-tmp");
+  auto give_up = [&](fs::path const &where, std::string_view what, std::error_code const &why) {
+    std::error_code ignored;
+    fs::remove(tmp, ignored);
+    return fail(where, what, why);
+  };
+  fs::remove(tmp, ec);
+  if (ec) {
+    return fail(tmp, "cannot remove old temporary file", ec);
   }
   if (fs::is_symlink(src_st)) {
     auto const target = fs::read_symlink(src, ec);
     if (ec) {
       return fail(src, "cannot read symlink", ec);
     }
-    fs::create_symlink(target, dst, ec);
+    fs::create_symlink(target, tmp, ec);
     if (ec) {
-      return fail(dst, "cannot create symlink", ec);
+      return give_up(dst, "cannot create symlink", ec);
     }
-    return {};
-  }
-  if (fs::is_regular_file(src_st)) {
-    fs::copy_file(src, dst, fs::copy_options::overwrite_existing, ec);
+  } else if (fs::is_regular_file(src_st)) {
+    fs::copy_file(src, tmp, ec);
     if (ec) {
-      return fail(dst, "cannot copy file", ec);
+      return give_up(dst, "cannot copy file", ec);
     }
-    return {};
+  } else {
+    return std::unexpected(src.string() + ": unsupported file type");
   }
-  return std::unexpected(src.string() + ": unsupported file type");
+  if (fs::is_directory(dst_st)) {
+    fs::remove_all(dst, ec);
+    if (ec) {
+      return give_up(dst, "cannot replace existing entry", ec);
+    }
+  }
+  // rename() replaces a symlink itself, never its target.
+  fs::rename(tmp, dst, ec);
+  if (ec) {
+    return give_up(dst, "cannot replace existing entry", ec);
+  }
+  return {};
 }
 
 } // namespace detail
@@ -323,7 +352,8 @@ namespace detail {
 // overwritten, and an entry whose type differs from the source is replaced. Files
 // that exist only in `dst` are kept (unless a directory there is replaced by a non-directory).
 // Symlink targets are copied verbatim. The error names the offending path.
-// The same folder reached by two paths is refused: replacing its entries would delete them.
+// The same folder reached by two paths is refused, and so is a link to the entry it would
+// replace: both would delete the files.
 [[nodiscard]] inline auto copy_plan_tree(std::filesystem::path const &src,
                                          std::filesystem::path const &dst)
   -> std::expected<void, std::string> {
