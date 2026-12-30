@@ -1267,13 +1267,9 @@ auto prune_merged_worktrees(ProcessRunner &runner, std::filesystem::path const &
                 preserve_failed = true;
                 break;
               }
-              std::filesystem::copy(p.path(), dst,
-                                    std::filesystem::copy_options::recursive
-                                      | std::filesystem::copy_options::overwrite_existing,
-                                    ec);
-              if (ec) {
+              if (auto copied = util::copy_plan_tree(p.path(), dst); !copied.has_value()) {
                 report.failed.push_back(label + ": cannot preserve " + p.path().string() + ": "
-                                        + ec.message());
+                                        + copied.error());
                 preserve_failed = true;
                 break;
               }

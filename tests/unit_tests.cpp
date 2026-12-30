@@ -2672,6 +2672,21 @@ jobs:
       expect(!shipkit::util::copy_plan_tree(root_link, t2.path / "dst2").has_value());
     }
     {
+      // The same folder reached by another way is refused and keeps its files. A destination that
+      // is only a link to the source becomes a real copy.
+      TempDir same("plan-copy-same");
+      auto const plan = same.path / "real" / "plan";
+      write_file(plan / "task_plan.md", "keep");
+      fs::create_symlink(same.path / "real", same.path / "alias");
+      expect(!shipkit::util::copy_plan_tree(plan, same.path / "alias" / "plan").has_value());
+      expect(fs::is_regular_file(plan / "task_plan.md"));
+      auto const link = same.path / "link";
+      fs::create_symlink(plan, link);
+      expect(shipkit::util::copy_plan_tree(plan, link).has_value());
+      expect(!fs::is_symlink(link) && fs::is_regular_file(link / "task_plan.md"));
+      expect(fs::is_regular_file(plan / "task_plan.md"));
+    }
+    {
       // A genuine error names the conflicting path.
       TempDir t3("plan-copy-ro");
       auto const s3 = t3.path / "src";
@@ -2838,6 +2853,126 @@ jobs:
 
     write_file(repo / ".shipkit.toml", "[worktree]\nbogus = \"x\"\n");
     expect(!shipkit::load_repo_config(repo).has_value());
+  };
+
+  "prune keeps symlinks in plan folders and never follows them"_test = [] {
+    namespace fs = std::filesystem;
+    TempDir tmp("shipkit-prune-links");
+    ScopedEnv git_no_sys("GIT_CONFIG_NOSYSTEM", "1");
+    ScopedEnv git_no_glob("GIT_CONFIG_GLOBAL", "/dev/null");
+    ScopedEnv xdg("XDG_STATE_HOME", (tmp.path / "state").string());
+    ScopedEnv home("HOME", tmp.path.string());
+    ScopedEnv no_root("SHIPKIT_WORKTREE_ROOT", std::nullopt);
+    MockRunner runner;
+    runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+      if (spec.argv.front() == "hc") {
+        return {0, "[]", "", false};
+      }
+      if (spec.argv.front() == "ps") {
+        return {0, "1 0 S init\n", "", false};
+      }
+      return runner.real.run(spec);
+    };
+    auto read = [](fs::path const &file) -> std::string {
+      if (!fs::is_regular_file(file)) {
+        return "not a file";
+      }
+      std::ifstream in(file);
+      return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+
+    auto const origin = tmp.path / "origin.git";
+    auto const main_repo = tmp.path / "repo";
+    (void)git_cmd(runner, tmp.path, {"init", "-q", "--bare", "-b", "main", origin.string()});
+    (void)git_cmd(runner, tmp.path, {"init", "-q", "-b", "main", main_repo.string()});
+    (void)git_cmd(runner, main_repo, {"remote", "add", "origin", origin.string()});
+    write_file(main_repo / ".gitignore", ".planning\nmise.local.toml\n");
+    commit_file(runner, main_repo, "README");
+    (void)git_cmd(runner, main_repo, {"add", ".gitignore"});
+    (void)git_cmd(runner, main_repo, {"commit", "-q", "-m", "ignore plans"});
+    (void)git_cmd(runner, main_repo, {"push", "-q", "-u", "origin", "main"});
+    (void)git_cmd(runner, main_repo, {"remote", "set-head", "origin", "main"});
+
+    std::string reviews;
+    auto add_merged = [&](std::string const &slug) {
+      auto const where = tmp.path / ("repo-" + slug);
+      (void)git_cmd(runner, main_repo,
+                    {"worktree", "add", "-q", "-b", "wt/" + slug, where.string()});
+      commit_file(runner, where, slug + ".txt");
+      write_file(where / "mise.local.toml", "[env]\nPLAN_ID = \"plan-" + slug + "\"\n");
+      reviews += "{\"plan_id\":\"plan-" + slug
+                 + "\",\"outcome\":\"applied\",\"timestamp_unix_ns\":1800000000000000000}\n";
+      (void)git_cmd(runner, main_repo,
+                    {"merge", "-q", "--no-ff", "-m", "merge " + slug, "wt/" + slug});
+      return where;
+    };
+    auto const plans = main_repo / ".planning";
+    auto const outside = tmp.path / "outside";
+    write_file(outside / "private.md", "private");
+
+    // Links to a file and to a folder outside the tree.
+    auto const links = add_merged("links");
+    write_file(links / ".planning" / "plan-links" / "task_plan.md", "# plan\n");
+    fs::create_symlink(outside / "private.md", links / ".planning" / "plan-links" / "file.md");
+    fs::create_symlink(outside, links / ".planning" / "plan-links" / "folder");
+    // A file where the main checkout has a folder, and the reverse.
+    auto const types = add_merged("types");
+    write_file(types / ".planning" / "plan-types" / "was_folder", "file now");
+    write_file(types / ".planning" / "plan-types" / "was_file" / "notes.md", "folder now");
+    write_file(plans / "plan-types" / "was_folder" / "old.md", "old");
+    write_file(plans / "plan-types" / "was_file", "old");
+    // The plan folder itself is a link: refused, and the worktree stays.
+    auto const linked = add_merged("linked");
+    fs::create_directories(linked / ".planning");
+    fs::create_directory_symlink(outside, linked / ".planning" / "plan-linked");
+    (void)git_cmd(runner, main_repo, {"push", "-q", "origin", "main"});
+    write_file(tmp.path / "state" / "agy-learn" / "reviews.jsonl", reviews);
+
+    std::ostringstream out;
+    std::ostringstream err_out;
+    auto const res = shipkit::run_worktree_audit(
+      runner, {main_repo, std::nullopt, true, false, 3.0}, out, err_out);
+    expect(!res.has_value() && res.error().code == shipkit::ExitCode::check_failed);
+    auto failed = [&](std::string const &branch) {
+      std::istringstream lines(out.str());
+      for (std::string line; std::getline(lines, line);) {
+        if (line.starts_with("failed: ") && line.contains(branch)) {
+          expect(line.contains("cannot preserve")) << line;
+          return true;
+        }
+      }
+      return false;
+    };
+
+    expect(!fs::exists(links) && !failed("wt/links"));
+    expect(read(plans / "plan-links" / "task_plan.md") == "# plan\n");
+    expect(fs::is_symlink(plans / "plan-links" / "file.md"));
+    expect(fs::is_symlink(plans / "plan-links" / "folder"));
+
+    expect(!fs::exists(types) && !failed("wt/types"));
+    expect(read(plans / "plan-types" / "was_folder") == "file now");
+    expect(read(plans / "plan-types" / "was_file" / "notes.md") == "folder now");
+
+    expect(fs::exists(linked) && failed("wt/linked"));
+    expect(!fs::exists(plans / "plan-linked"));
+
+    expect(read(outside / "private.md") == "private");
+
+    // A worktree that shares the main checkout's plans: refused, and no plan entry is lost.
+    auto const shared = add_merged("shared");
+    fs::create_directory_symlink(plans, shared / ".planning");
+    (void)git_cmd(runner, main_repo, {"push", "-q", "origin", "main"});
+    write_file(tmp.path / "state" / "agy-learn" / "reviews.jsonl", reviews);
+    auto entries = [&] {
+      return std::distance(fs::recursive_directory_iterator(plans),
+                           fs::recursive_directory_iterator());
+    };
+    auto const before = entries();
+    out.str("");
+    auto const again = shipkit::run_worktree_audit(
+      runner, {main_repo, std::nullopt, true, false, 3.0}, out, err_out);
+    expect(!again.has_value() && fs::exists(shared) && failed("wt/shared"));
+    expect(entries() == before);
   };
 
   "worktree rm and prune recognise legacy layouts with a root set"_test = [] {

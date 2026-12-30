@@ -323,6 +323,7 @@ namespace detail {
 // overwritten, and an entry whose type differs from the source is replaced. Files
 // that exist only in `dst` are kept (unless a directory there is replaced by a non-directory).
 // Symlink targets are copied verbatim. The error names the offending path.
+// The same folder reached by two paths is refused: replacing its entries would delete them.
 [[nodiscard]] inline auto copy_plan_tree(std::filesystem::path const &src,
                                          std::filesystem::path const &dst)
   -> std::expected<void, std::string> {
@@ -330,6 +331,15 @@ namespace detail {
   auto const st = std::filesystem::symlink_status(src, ec);
   if (ec || !std::filesystem::is_directory(st)) {
     return std::unexpected(src.string() + ": not a plain directory");
+  }
+  auto const dst_st = std::filesystem::symlink_status(dst, ec);
+  if (std::filesystem::is_directory(dst_st)) {
+    bool const same = std::filesystem::equivalent(src, dst, ec);
+    if (ec || same) {
+      return std::unexpected(dst.string() + ": "
+                             + (ec ? "cannot compare with the source: " + ec.message()
+                                   : std::string("is the source folder itself")));
+    }
   }
   return detail::copy_entry_merge(src, dst);
 }
