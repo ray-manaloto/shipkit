@@ -540,6 +540,14 @@ test("recovery requires the exact App configured by the caller", () => {
   assert.equal(f.writes[0][0], "actions/workflows/mise-upgrade.yml/dispatches");
 });
 
+test("recovery names the mistake when the slug is the full bot login", () => {
+  const f = upgrade();
+  f.pull.user.login = "tools-dependency-updater[bot]";
+  f.env.EXPECTED_APP_SLUG = "tools-dependency-updater[bot]";
+  assert.throws(() => retry(f.run, f.env, f.get, f.post), /without the \[bot\] suffix/);
+  assert.deepEqual(f.writes, []);
+});
+
 test("only a live, unarmed upgrade App PR gets a recovery dispatch", () => {
   for (const change of [
     (f) => (f.env.UPGRADE_GROUPS = "[]"),

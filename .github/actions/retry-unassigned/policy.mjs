@@ -119,6 +119,7 @@ function attempts(run, get) {
 
 export function upgradeLogin(slug) {
   assert(typeof slug === "string" && slug && slug === slug.trim(), "Invalid upgrade App slug");
+  assert(!slug.endsWith("[bot]"), "Pass the upgrade App slug without the [bot] suffix");
   return slug + "[bot]";
 }
 
