@@ -188,22 +188,25 @@
   ],
   "testPresets": [
     {
-      "name": "gcc16-debug",
-      "configurePreset": "gcc16-debug",
+      "name": "checks",
+      "hidden": true,
       "output": { "outputOnFailure": true },
       "execution": { "noTestsAction": "error" }
+    },
+    {
+      "name": "gcc16-debug",
+      "configurePreset": "gcc16-debug",
+      "inherits": "checks"
     },
     {
       "name": "gcc16-release",
       "configurePreset": "gcc16-release",
-      "output": { "outputOnFailure": true },
-      "execution": { "noTestsAction": "error" }
+      "inherits": "checks"
     },
     {
       "name": "gcc16-asan",
       "configurePreset": "gcc16-asan",
-      "output": { "outputOnFailure": true },
-      "execution": { "noTestsAction": "error" },
+      "inherits": "checks",
       "environment": {
         "ASAN_OPTIONS": "detect_leaks=0:abort_on_error=1",
         "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"
@@ -212,20 +215,17 @@
     {
       "name": "clang23-debug",
       "configurePreset": "clang23-debug",
-      "output": { "outputOnFailure": true },
-      "execution": { "noTestsAction": "error" }
+      "inherits": "checks"
     },
     {
       "name": "clang23-release",
       "configurePreset": "clang23-release",
-      "output": { "outputOnFailure": true },
-      "execution": { "noTestsAction": "error" }
+      "inherits": "checks"
     },
     {
       "name": "clang23-asan",
       "configurePreset": "clang23-asan",
-      "output": { "outputOnFailure": true },
-      "execution": { "noTestsAction": "error" },
+      "inherits": "checks",
       "environment": {
         "ASAN_OPTIONS": "detect_leaks=1:abort_on_error=1",
         "LSAN_OPTIONS": "suppressions=${sourceDir}/cmake/lsan.supp",
@@ -235,38 +235,32 @@
     {
       "name": "appleclang-debug",
       "configurePreset": "appleclang-debug",
-      "output": { "outputOnFailure": true },
-      "execution": { "noTestsAction": "error" }
+      "inherits": "checks"
     },
     {
       "name": "appleclang-release",
       "configurePreset": "appleclang-release",
-      "output": { "outputOnFailure": true },
-      "execution": { "noTestsAction": "error" }
+      "inherits": "checks"
     },
     {
       "name": "linux-x64-gcc14-release",
       "configurePreset": "linux-x64-gcc14-release",
-      "output": { "outputOnFailure": true },
-      "execution": { "noTestsAction": "error" }
+      "inherits": "checks"
     },
     {
       "name": "linux-arm64-gcc14-release",
       "configurePreset": "linux-arm64-gcc14-release",
-      "output": { "outputOnFailure": true },
-      "execution": { "noTestsAction": "error" }
+      "inherits": "checks"
     },
     {
       "name": "linux-x64-gcc16-debug",
       "configurePreset": "linux-x64-gcc16-debug",
-      "output": { "outputOnFailure": true },
-      "execution": { "noTestsAction": "error" }
+      "inherits": "checks"
     },
     {
       "name": "linux-arm64-gcc16-debug",
       "configurePreset": "linux-arm64-gcc16-debug",
-      "output": { "outputOnFailure": true },
-      "execution": { "noTestsAction": "error" }
+      "inherits": "checks"
     }
   ],
   "workflowPresets": [

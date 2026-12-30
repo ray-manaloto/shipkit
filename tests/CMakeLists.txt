@@ -9,6 +9,11 @@ target_compile_options(
 )
 
 add_test(NAME shipkit-tests COMMAND shipkit-tests)
+add_test(
+  NAME shipkit-vcpkg-upgrade
+  COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_SOURCE_DIR}/vcpkg-upgrade.cmake"
+)
+set_tests_properties(shipkit-vcpkg-upgrade PROPERTIES TIMEOUT 60)
 
 find_program(HERDR_CLI hc)
 find_program(BETTERLEAKS_CLI betterleaks)

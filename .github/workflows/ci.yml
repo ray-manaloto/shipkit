@@ -43,7 +43,7 @@ jobs:
         uses: $/.github/actions/setup-tools
         with:
           tools: >-
-            arbitre aube betterleaks ghalint github:agent-sh/agnix hk node oxfmt
+            arbitre aube betterleaks ghalint github:agent-sh/agnix hk jq node oxfmt
             pinact pkl ripgrep rumdl shellcheck shfmt tombi typos uv zizmor
       - name: Validate and run hk checks
         env:
@@ -54,6 +54,8 @@ jobs:
           hk check --all
       - name: Run reviewer unit tests
         run: python3 -B -m unittest discover -s .github/openai-review -p 'test_*.py'
+      - name: Test the vcpkg merge policy
+        run: node --test .github/actions/vcpkg-merge/index.test.mjs
 
   build-linux-gcc16:
     name: Build & Test (Linux GCC 16)

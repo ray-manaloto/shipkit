@@ -13,7 +13,6 @@
   - `cmake --workflow --preset appleclang-release`
   - `hk check --all`
 - Pushes are checked for new one-off scripts and copied code (hk step `script-reuse`). Use an existing tool or shared code instead; with a good reason, add `Reuse-Justification: <reason>` to the last paragraph of a commit message. Nobody has to approve it. To check before a push: `hk run pre-push --step script-reuse </dev/null`.
-- Repository auto-merge stays disabled (`allow_auto_merge = false`) for this repo. (`pr ship` warns
-  and proceeds when a target repo has `allow_auto_merge` enabled, but still refuses an actual
-  auto-merge request on the PR.)
+- Only the vcpkg upgrade workflow requests GitHub auto-merge, after checking the App, files,
+  commit and required checks. Keep mise's own auto-merge off. Agent PRs still stop at READY.
 - Keep `skills/shipkit/SKILL.md` compatible with `ray-manaloto/skills` (`scripts/skills.py check`): only `name`, `description`, `license`, `metadata` frontmatter keys, no `LICENSE` inside `skills/shipkit/` (mirrors root `LICENSE`), and no shell-injection markdown syntax.
