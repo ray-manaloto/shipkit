@@ -626,6 +626,24 @@ auto GitClient::pull_ff_only(std::string_view remote, std::string_view branch) c
   return {};
 }
 
+auto GitClient::fetch_ff_only(std::string_view remote, std::string_view branch) const
+  -> Result<void> {
+  auto const ref = "refs/heads/" + std::string(branch);
+  if (auto valid = git({"check-ref-format", ref}); !valid) {
+    return std::unexpected(valid.error());
+  }
+  // No force prefix. Git refuses non-fast-forwards and checked-out branches. Explicit
+  // destinations also refresh the tracking ref in clones with a narrow fetch refspec.
+  auto fetched = git({"-c", "core.hooksPath=/dev/null", "fetch", "-q", "--atomic", "--no-tags",
+                      "--no-recurse-submodules", "--no-write-fetch-head",
+                      "--refmap=", std::string(remote), ref + ":" + ref,
+                      ref + ":refs/remotes/" + std::string(remote) + "/" + std::string(branch)});
+  if (!fetched) {
+    return std::unexpected(fetched.error());
+  }
+  return {};
+}
+
 auto GitClient::push_head(std::string_view remote, std::string_view branch) const -> Result<void> {
   // Traced through the environment, not arguments: callers may match the exact push command.
   TraceFile const trace;

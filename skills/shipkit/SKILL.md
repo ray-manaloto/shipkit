@@ -8,7 +8,7 @@ description: >
 license: MIT
 metadata:
   author: ray-manaloto
-  version: "0.1.9"
+  version: "0.1.10"
 ---
 
 # shipkit
@@ -32,7 +32,7 @@ All commands accept `--json` for structured output.
 | `shipkit worktree rm <slug>` | Remove the worktree git lists on `wt/<slug>` (any layout) and delete the branch | `--force`, `--force-live-tabs` |
 | `shipkit worktree audit` | Classify branches/worktrees (`--doctor` always exits 0) | `--repo <dir>`, `--base <ref>`, `--prune-merged`, `--doctor`, `--stale-days <d>` |
 | `shipkit pr ship` | Local gates, push, open/view PR, event wait, bot sweep, READY line | `--title <t>`, `--body-file <f>`, `--skip-local-gates`, `--wait-timeout <d>`, `--max-waits <n>`, `--required <csv>`, `--allow-skipped`, `--allow-docs-only-skips <name>` (repeatable), `--base <ref>` |
-| `shipkit pr land` | Verify merge + `post-task-learn`, ff-pull base, `land:post`, keep `.planning`, remove worktree, `herdr tidy` | `--pr <n>`, `--skip-learn-check`, `--base <ref>`, `--force-live-tabs`, `--print-self-tab` |
+| `shipkit pr land` | Verify merge + `post-task-learn`, fast-forward base, `land:post`, keep `.planning`, remove worktree, `herdr tidy` | `--pr <n>`, `--skip-learn-check`, `--base <ref>`, `--force-live-tabs`, `--print-self-tab` |
 | `shipkit herdr tidy` | List or close finished Herdr agent tabs whose worktree is gone | `--apply`, `--cwd <dir>`, `--keep <csv>` |
 
 Self-land requires `betterleaks` on PATH to verify the Herdr handoff. Install `shipkit-land-gh` on the landing PATH. This executable accepts GitHub CLI arguments and obtains repository-scoped credentials at each call. The handoff worker needs access to the same executable.
@@ -99,6 +99,9 @@ root = "~/dev/worktrees" # optional; `--root` and `$SHIPKIT_WORKTREE_ROOT` take 
 - `[worktree] root` places new worktrees at `<root>/<repo>/<slug>` (see the README, "Worktree location"). Unset keeps the sibling `<repo>-<slug>` path; older sibling and `<repo>.worktrees/<slug>` worktrees stay recognised.
 - `land:post` runs in the fast-forwarded main checkout with `VIRTUAL_ENV`, `DOTFILES_DOCTOR_SCOPE`,
   `MISE_PROJECT_ROOT`, and `MISE_CONFIG_ROOT` unset (warn-only).
+  If the main checkout is on another branch, landing updates the local base ref directly,
+  skips this hook and keeps the plan under `<git-common-dir>/.planning/<PLAN_ID>`.
+  Local-only base commits still block landing.
 
 ## Shipping Protocol
 

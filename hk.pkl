@@ -135,6 +135,12 @@ local const fastSteps: Mapping<String, Step | Group> = (picked) {
     exclude = buildExcludes
     check = "rc=0; rg -n '/(Users|home)/[A-Za-z0-9._-]+/' {{files}} || rc=$?; test $rc -eq 1"
   }
+  ["renovate-vcpkg-separation"] = new Step {
+    glob = List("renovate.json")
+    // The last matching package rule wins. Require an unconditional exclusion.
+    check =
+      #"jq -e '.packageRules[-1] | del(.description) == {enabled:false, matchFileNames:["vcpkg.json","vcpkg-configuration.json","ports/**"]}' renovate.json"#
+  }
 }
 
 steps = fastSteps
@@ -149,9 +155,12 @@ hooks {
     stash = "git"
     steps = fastSteps
   }
-  // Compares the pushed commits with main, so it has nothing to do in the other hooks.
   ["pre-push"] {
-    steps {
+    steps = (fastSteps) {
+      ["betterleaks"] = (Builtins.betterleaks) {
+        scan = "commits"
+        extra_args = List("--include=merges")
+      }
       ["script-reuse"] = helpers.lintSteps()["script-reuse"]
     }
   }

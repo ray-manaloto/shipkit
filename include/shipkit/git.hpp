@@ -102,6 +102,8 @@ public:
   [[nodiscard]] auto log_oneline(std::string_view range) const -> Result<std::string>;
   [[nodiscard]] auto pull_ff_only(std::string_view remote, std::string_view branch) const
     -> Result<void>;
+  [[nodiscard]] auto fetch_ff_only(std::string_view remote, std::string_view branch) const
+    -> Result<void>;
   [[nodiscard]] auto push_head(std::string_view remote, std::string_view branch) const
     -> Result<void>;
   [[nodiscard]] auto

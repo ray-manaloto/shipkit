@@ -1,0 +1,6 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-action.json
+name: Guard vcpkg pull requests
+description: Disarm before mise pushes and approve only the checked pin changes afterwards
+runs:
+  using: node24
+  main: index.mjs
