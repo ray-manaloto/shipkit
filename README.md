@@ -126,6 +126,12 @@ Run `mise run cpp:analyze` on Linux or macOS with Clang 23, clang-tidy and jq on
 compilation database to the pinned hk-config clang-tidy step. The analysis
 command fails on findings. The quick checks run independently of the build.
 
+Use `cmake --workflow --preset clang23-rtsan` with the Clang 23 RealtimeSanitizer
+runtime. It instruments Shipkit, runs the ordinary tests and checks valid and
+invalid worktree slugs inside a nonblocking function. A separate process must
+report a forbidden mutex lock. This check covers slug validation only. Git,
+process execution and filesystem work stay outside that boundary.
+
 ### Build metrics
 
 With CMake 4.5 or newer, run `cmake --workflow --preset gcc16-metrics` or

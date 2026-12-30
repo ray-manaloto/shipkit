@@ -15,6 +15,19 @@ add_test(
 )
 set_tests_properties(shipkit-vcpkg-upgrade PROPERTIES TIMEOUT 60)
 
+if(SHIPKIT_SANITIZER STREQUAL "rtsan")
+  add_executable(shipkit-realtime realtime.cpp)
+  target_link_libraries(shipkit-realtime PRIVATE shipkit::shipkit)
+  add_test(NAME realtime-slug COMMAND shipkit-realtime task-2 slug/invalid)
+  add_test(NAME realtime-must-detect COMMAND shipkit-realtime --lock)
+  set_tests_properties(
+    realtime-must-detect
+    PROPERTIES
+      PASS_REGULAR_EXPRESSION
+        "RealtimeSanitizer: unsafe-library-call[\r\n]+Intercepted call to real-time unsafe function .pthread_mutex_lock."
+  )
+endif()
+
 if(
   PROJECT_IS_TOP_LEVEL
   AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
