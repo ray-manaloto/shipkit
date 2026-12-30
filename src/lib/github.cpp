@@ -1,5 +1,6 @@
 #include "shipkit/github.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <charconv>
 #include <chrono>
@@ -336,6 +337,28 @@ auto is_valid_github_login(std::string_view login) -> bool {
   return true;
 }
 
+// `<login>@`, `<id>+<login>@` or `<id>+<app-slug>[bot]@users.noreply.github.com`.
+auto is_github_noreply_email(std::string_view email) -> bool {
+  constexpr std::string_view kDomain = "@users.noreply.github.com";
+  if (!email.ends_with(kDomain)) {
+    return false;
+  }
+  std::string_view local = email.substr(0, email.size() - kDomain.size());
+  if (auto plus = local.find('+'); plus != std::string_view::npos) {
+    std::string_view id = local.substr(0, plus);
+    if (id.empty() || !std::ranges::all_of(id, [](char ch) {
+          return std::isdigit(static_cast<unsigned char>(ch)) != 0;
+        })) {
+      return false;
+    }
+    local = local.substr(plus + 1);
+  }
+  if (local.ends_with("[bot]")) {
+    local.remove_suffix(std::string_view("[bot]").size());
+  }
+  return is_valid_github_login(local);
+}
+
 auto parse_issue_url_num(std::string_view url) -> std::optional<int> {
   std::string_view rest = url;
   if (rest.starts_with("https://github.com/")) {
@@ -485,10 +508,22 @@ auto GitHubClient::detect_repo() const -> Result<RepoInfo> {
   return info;
 }
 
-auto GitHubClient::detect_noreply_email() const -> Result<std::string> {
+auto GitHubClient::detect_noreply_email(GitClient const &git) const -> Result<std::string> {
   auto out = gh_retry({"api", "user"});
   if (!out.has_value()) {
-    return std::unexpected(out.error());
+    // Only GitHub's answer to an App token. Any other failure, also another 403, refuses.
+    auto const &said = out.error().message;
+    if (!said.contains("Resource not accessible by integration") || !said.contains("HTTP 403")) {
+      return std::unexpected(out.error());
+    }
+    auto configured = git.git({"config", "--get", "user.email"});
+    if (configured.has_value() && is_github_noreply_email(*configured)) {
+      return *configured;
+    }
+    return err(ExitCode::refused,
+               "gh api user is not readable by a GitHub App installation token and git config "
+               "user.email is not a GitHub noreply address; pass --author-email or set "
+               "author_email in .shipkit.toml");
   }
   detail::GhUserJson user;
   constexpr glz::opts kOpts{.error_on_unknown_keys = false};

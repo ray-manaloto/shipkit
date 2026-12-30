@@ -40,25 +40,25 @@ wheels = [
 
 [[package]]
 name = "gersemi"
-version = "0.29.2"
+version = "0.30.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pyyaml" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/65/6a/278112b2d82169bfe6bd2bac025deb917d7c83f890d71509c988fedd9a01/gersemi-0.29.2.tar.gz", hash = "sha256:3acab643bec6c8174fb90ece56d76a8381847f77873a1a6ae3211f5b40472c25", size = 125254, upload-time = "2026-10-01T15:46:04.478Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/75/63/e82f9cfdb3c00f78b05cc8b0f3f12e36a2ec0f01e23d4fa0c42b2ec7a91f/gersemi-0.30.3.tar.gz", hash = "sha256:46a08c9042bc330eba52bb2caa2696ea62e60df2f44afa503bfa04898e9ad94d", size = 127136, upload-time = "2026-12-30T17:10:40.681Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/87/81/f38c59fac261cce79dc09382bda54bff9a2e452e7524ee3509132bec4d7d/gersemi-0.29.2-cp314-cp314-macosx_10_15_x86_64.whl", hash = "sha256:e618edff9d8c772a3599c4bd8b4c155e1349e3f022a221e99c530c1c403bb2d3", size = 2699291, upload-time = "2026-10-01T15:45:26.669Z" },
-    { url = "https://files.pythonhosted.org/packages/ae/53/7b1d4a364451b0746372ffd8ca59cfeee7c7292fe77a50920bf8d1d313eb/gersemi-0.29.2-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:d8a5d126d7f2ea903f8e61e9637f8f8a2b15252e553cf8d7c31d801ad5021792", size = 2498867, upload-time = "2026-10-01T15:45:28.38Z" },
-    { url = "https://files.pythonhosted.org/packages/c9/c0/6e7fc4402d423297f60d06c053224675823863b6ee9cb3e18dfcb674e1c1/gersemi-0.29.2-cp314-cp314-manylinux_2_28_aarch64.whl", hash = "sha256:a5fa40246665bf437f742873ab8a1f75789885555f4e3b80ccfe2b7d4e0d22d8", size = 2782931, upload-time = "2026-10-01T15:45:30.225Z" },
-    { url = "https://files.pythonhosted.org/packages/04/53/f2815b34359959172a6931932adde8e631de727a697a858265690030b55b/gersemi-0.29.2-cp314-cp314-manylinux_2_28_x86_64.whl", hash = "sha256:a8a851f3af50e185beff001e4666b24f4bb24b3f2810671eb4d04b30fff7066c", size = 2860881, upload-time = "2026-10-01T15:45:31.932Z" },
-    { url = "https://files.pythonhosted.org/packages/2f/a3/def49b8e304277a7c28b2c5f9c538bedb71f972c73449d505e9fa769af43/gersemi-0.29.2-cp314-cp314-win_amd64.whl", hash = "sha256:50d60f5470cf80baa07bdf993e5d9add610032d14d83e4baa6f9d248cd2811c0", size = 2450507, upload-time = "2026-10-01T15:45:33.431Z" },
-    { url = "https://files.pythonhosted.org/packages/f6/d7/66af26ce06ba7fbb3375c1e25879561ddf2a4215a0697847f9dd2f9dee8e/gersemi-0.29.2-cp314-cp314-win_arm64.whl", hash = "sha256:d44134a79f6213c22bfe2cfcb04e6afbb25e07d81c15a8f323249c336690a95a", size = 2248256, upload-time = "2026-10-01T15:45:35.292Z" },
-    { url = "https://files.pythonhosted.org/packages/35/4d/dd5dd93b7648413291c78325ee0c28933b742267ba4d614cbf09627ae4f6/gersemi-0.29.2-cp314-cp314t-macosx_10_15_x86_64.whl", hash = "sha256:0eed0afb642293c3353043a898cd5a1b9b97a3cbf441627c2bc12f4f51b9e007", size = 2640276, upload-time = "2026-10-01T15:45:36.905Z" },
-    { url = "https://files.pythonhosted.org/packages/b2/a0/7678576eea0e164678b2d71a58a4f58f5fc720fdbba54a97f0ad47609349/gersemi-0.29.2-cp314-cp314t-macosx_11_0_arm64.whl", hash = "sha256:bd862abd026a186e82aecd3fbdbb6b133bb55c7ce98dcab9dec5dfbd98c50316", size = 2500917, upload-time = "2026-10-01T15:45:38.637Z" },
-    { url = "https://files.pythonhosted.org/packages/f4/7c/5de460e93c14b05a3b216517fcebdb5f950816a65e963a713d4da4400100/gersemi-0.29.2-cp314-cp314t-manylinux_2_28_aarch64.whl", hash = "sha256:10dd77ff6f2cbd63002ac3375eb236301ff0ab7a67e7b0dc3968893a24e1422d", size = 2787812, upload-time = "2026-10-01T15:45:40.394Z" },
-    { url = "https://files.pythonhosted.org/packages/ee/62/fb42d8f6fc9078456139a48eb40b904b77c976a62dd3fe5a97767f2b8919/gersemi-0.29.2-cp314-cp314t-manylinux_2_28_x86_64.whl", hash = "sha256:90d5175c2d73596b83ece8c1fa2374c91f08488b7f02a2a5d6400e55b0d6b53b", size = 2860186, upload-time = "2026-10-01T15:45:42.03Z" },
-    { url = "https://files.pythonhosted.org/packages/bc/a1/b6c65b7b28ab87c30690ac2621197bcca28561f57c61801ea0ee47159067/gersemi-0.29.2-cp314-cp314t-win_amd64.whl", hash = "sha256:b52406f2c226bc05e9e5181844e1d91f0a3dbc64b4f63cb7af2571679399a8ff", size = 2506403, upload-time = "2026-10-01T15:45:43.586Z" },
-    { url = "https://files.pythonhosted.org/packages/f1/a6/67c58ea884f84ccab04a1952a65263b6634712b9f66b6b10437de539dad4/gersemi-0.29.2-cp314-cp314t-win_arm64.whl", hash = "sha256:7388cb05dde435dc61990a4f5e8ed8b349dd87381bb2ae3d1e54660470e3055a", size = 2243408, upload-time = "2026-10-01T15:45:45.08Z" },
+    { url = "https://files.pythonhosted.org/packages/28/25/6101766af52da6ac25ae37b29f98ebf5f7d5c64e5bfc08f89607c97a9939/gersemi-0.30.3-cp314-cp314-macosx_10_15_x86_64.whl", hash = "sha256:ad6d9d0c7c20fbd8aa9f677d64a61d29394e2c3b0bfba6a2c61357dcd441d1c8", size = 2611073, upload-time = "2026-12-30T17:09:58.119Z" },
+    { url = "https://files.pythonhosted.org/packages/26/a4/c357121b8ebdcda15feccabb77272834e3724a6ef01e851a2437be7179e0/gersemi-0.30.3-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:50c6f7e2dbcc68f1fe0e548ad47add6799bd7381617bdfccaa7b1ce454cb0a50", size = 2476402, upload-time = "2026-12-30T17:09:59.541Z" },
+    { url = "https://files.pythonhosted.org/packages/89/7d/fd446108b8fb9886e6810ad7b9799ad12970fcd6cdf21c8e546adc6ea29b/gersemi-0.30.3-cp314-cp314-manylinux_2_28_aarch64.whl", hash = "sha256:8cb018cd50ebcb1dc2b63fc81ef3bbd6a04a0a442dd55f961e45787a61d4a569", size = 2778160, upload-time = "2026-12-30T17:10:00.932Z" },
+    { url = "https://files.pythonhosted.org/packages/69/99/c5ebe7678cb0c1b32deedf5bcd3b83335f7bc0691f0b6740e6656d7acafc/gersemi-0.30.3-cp314-cp314-manylinux_2_28_x86_64.whl", hash = "sha256:cdd434895c90f4a4bebd7c4e2743c0b9c8242ee642d72bf4ce6f0b9c990a284e", size = 2847542, upload-time = "2026-12-30T17:10:02.345Z" },
+    { url = "https://files.pythonhosted.org/packages/a6/28/aa95b7ebcc69886c894552a424a03008662f7016ee060059d019c63d8428/gersemi-0.30.3-cp314-cp314-win_amd64.whl", hash = "sha256:199cbeb0a4eb314ca8e05c61aa864069e594a31580086b6bc20745b6b9375b13", size = 2500140, upload-time = "2026-12-30T17:10:03.741Z" },
+    { url = "https://files.pythonhosted.org/packages/90/46/b385deb6d997aca19b8626e2f9ebff8a3f99aaffdde779b3c2523092fc4f/gersemi-0.30.3-cp314-cp314-win_arm64.whl", hash = "sha256:b2cf444d47053fd3ab155b41c10ae53e9990c9358641a980dc527d82e4fad14d", size = 2229988, upload-time = "2026-12-30T17:10:05.028Z" },
+    { url = "https://files.pythonhosted.org/packages/c4/a2/90f0e19336ced0c2fd4f94d6563243456dcdab2ef318b54e29f62e551ecb/gersemi-0.30.3-cp314-cp314t-macosx_10_15_x86_64.whl", hash = "sha256:8c20fa149c065e324a15a80d3611d0a7b923386e23fda153890d29e997350d33", size = 2611466, upload-time = "2026-12-30T17:10:06.59Z" },
+    { url = "https://files.pythonhosted.org/packages/48/b9/ee13db5df819981398f974b79c4d6bc2db18e10c7cbb8da2dee785a4a5b0/gersemi-0.30.3-cp314-cp314t-macosx_11_0_arm64.whl", hash = "sha256:3fa4ed33298d06b8b484c982562f92764165585b11d24a1212c0ec9e6d72abe3", size = 2476978, upload-time = "2026-12-30T17:10:07.87Z" },
+    { url = "https://files.pythonhosted.org/packages/35/8e/ebaa81b75e2c7c865b050b1763b292858c4e051ae6a91632caf0ad0b2d04/gersemi-0.30.3-cp314-cp314t-manylinux_2_28_aarch64.whl", hash = "sha256:e9d14a6460e6f1b9be17b40556eebe4dd769c94ff1112f8aff52d14c04ff0e96", size = 2778316, upload-time = "2026-12-30T17:10:09.256Z" },
+    { url = "https://files.pythonhosted.org/packages/c3/8b/2062d6aad0169b0879d6cae1e202a9e16ce2b2d68e0b5456e33c28df7514/gersemi-0.30.3-cp314-cp314t-manylinux_2_28_x86_64.whl", hash = "sha256:6c25315bffd7ff7e593dde247c913e1a995b0294b302d946ca3f9d0bd9115c7d", size = 2846153, upload-time = "2026-12-30T17:10:11.064Z" },
+    { url = "https://files.pythonhosted.org/packages/59/53/0cf5af0b9f555249f7a758ffd1ab8d4de7b511c87b0e20243dfbb56cad4f/gersemi-0.30.3-cp314-cp314t-win_amd64.whl", hash = "sha256:da7544dd68232bd066b29aed303d3af1d8c2d39a268f132bb4012395dd32a37d", size = 2499718, upload-time = "2026-12-30T17:10:12.579Z" },
+    { url = "https://files.pythonhosted.org/packages/23/2e/14f2f0acdb33605fc5acc78caa2208330e63d4011e5cb1776d76fbbafd99/gersemi-0.30.3-cp314-cp314t-win_arm64.whl", hash = "sha256:bae44e95dee2aad906fa3e9ef49fcbf0dec39e166b09bd014e7bffbaa6344b30", size = 2229246, upload-time = "2026-12-30T17:10:13.937Z" },
 ]
 
 [[package]]
@@ -105,5 +105,5 @@ dev = [
 dev = [
     { name = "clang-format", specifier = "==23.1.8" },
     { name = "cpplint", specifier = "==2.0.2" },
-    { name = "gersemi", specifier = "==0.29.2" },
+    { name = "gersemi", specifier = "==0.30.3" },
 ]

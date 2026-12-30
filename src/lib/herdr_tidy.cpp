@@ -374,6 +374,19 @@ auto guard_worktree_removal(ProcessRunner &runner, std::filesystem::path const &
   return {};
 }
 
+auto land_handoff_env_names() -> std::vector<std::string_view> const & {
+  static std::vector<std::string_view> const kNames = [] {
+    std::vector<std::string_view> names{
+      "PATH",    "XDG_STATE_HOME", "XDG_CONFIG_HOME",   "PLAN_ID",
+      "GH_HOST", "SSH_AUTH_SOCK",  "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM",
+      "GIT_SSH", "MISE_ENV",       "SHIPKIT_LOG"};
+    auto const &mise = mise_location_env_names();
+    names.insert(names.end(), mise.begin(), mise.end());
+    return names;
+  }();
+  return kNames;
+}
+
 auto supervise_land(ProcessRunner &runner, std::filesystem::path const &root,
                     std::vector<std::string> const &command) -> Result<std::optional<int>> {
   if (util::getenv_opt("SHIPKIT_LAND_PARENT")
@@ -407,9 +420,8 @@ auto supervise_land(ProcessRunner &runner, std::filesystem::path const &root,
                "env",
                "SHIPKIT_LAND_PARENT=" + scan.self_tab,
                "SHIPKIT_LAND_WORKTREE=" + root.string()};
-  for (auto key : {"PATH", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "PLAN_ID", "GH_HOST",
-                   "SSH_AUTH_SOCK", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_SSH"}) {
-    if (auto value = util::getenv_opt(key)) {
+  for (auto key : land_handoff_env_names()) {
+    if (auto value = util::getenv_opt(std::string(key).c_str())) {
       spec.argv.push_back(std::string(key) + "=" + *value);
     }
   }

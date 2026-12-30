@@ -117,6 +117,11 @@ function attempts(run, get) {
   return same.reduce((sum, r) => sum + r.run_attempt, 0);
 }
 
+export function upgradeLogin(slug) {
+  assert(typeof slug === "string" && slug && slug === slug.trim(), "Invalid upgrade App slug");
+  return slug + "[bot]";
+}
+
 // A null auto_merge also describes a deliberate hold. Check this before
 // dispatch and again just before arming, using pull-requests: read.
 export function canRecover(pr, get) {
@@ -221,7 +226,7 @@ export function retry(run, env, get, post) {
     if (
       pr.auto_merge !== null ||
       pr.user.type !== "Bot" ||
-      pr.user.login !== "ray-manaloto-mise-upgrade[bot]" ||
+      pr.user.login !== upgradeLogin(env.EXPECTED_APP_SLUG) ||
       pr.base.repo.full_name !== repo ||
       pr.base.ref !== "main" ||
       !canRecover(pr, get)
