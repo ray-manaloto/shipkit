@@ -299,7 +299,8 @@ test("the limit opens one issue for the board and links it on the PR, even on re
     comments = [];
   const get = (route) => {
     if (route.startsWith("issues?")) return [issues];
-    if (route.startsWith("issues/66/comments?")) return [comments];
+    // Deleted accounts can leave comments without an author.
+    if (route.startsWith("issues/66/comments?")) return [[{ user: null }], comments];
     assert.fail(route);
   };
   const post = (route, data) => {

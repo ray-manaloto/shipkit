@@ -187,7 +187,7 @@ export function retry(run, env, get, post) {
 export function report(run, pr, get, post) {
   const title = `No hosted runner after ${MAX_ATTEMPTS} attempts (workflow ${run.workflow_id}, ${run.head_sha})`;
   const url = `https://github.com/${run.head_repository.full_name}/actions/runs/${run.id}`;
-  const byActions = (item) => item.user.id === 41898282;
+  const byActions = (item) => item.user?.id === 41898282;
   const list = (route) => get(route, "--paginate", "--slurp").flat();
   const existing = list("issues?state=all&creator=github-actions%5Bbot%5D&per_page=100").find(
     (item) => !item.pull_request && byActions(item) && item.title === title,
