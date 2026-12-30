@@ -15,6 +15,25 @@ add_test(
 )
 set_tests_properties(shipkit-vcpkg-upgrade PROPERTIES TIMEOUT 60)
 
+if(
+  PROJECT_IS_TOP_LEVEL
+  AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+  AND SHIPKIT_COMPILER STREQUAL "clang23"
+  AND NOT CMAKE_CROSSCOMPILING
+)
+  find_program(_shipkit_loader NAMES ld.so NO_CACHE)
+  if(_shipkit_loader)
+    add_test(
+      NAME shipkit-clang23-loader
+      COMMAND "${_shipkit_loader}" --inhibit-cache "$<TARGET_FILE:shipkit>" --version
+    )
+    set_tests_properties(
+      shipkit-clang23-loader
+      PROPERTIES ENVIRONMENT_MODIFICATION "LD_LIBRARY_PATH=unset:;LD_PRELOAD=unset:"
+    )
+  endif()
+endif()
+
 find_program(HERDR_CLI hc)
 find_program(BETTERLEAKS_CLI betterleaks)
 find_package(Python3 QUIET COMPONENTS Interpreter)
