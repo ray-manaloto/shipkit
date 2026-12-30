@@ -98,6 +98,14 @@
       }
     },
     {
+      "name": "clang23-rtsan",
+      "displayName": "Clang 23 RealtimeSanitizer",
+      "inherits": "clang23-debug",
+      "cacheVariables": {
+        "SHIPKIT_SANITIZER": "rtsan"
+      }
+    },
+    {
       "name": "clang23-release",
       "displayName": "macOS Clang 23 release",
       "inherits": ["sk-macos", "sk-release", "sk-base"],
@@ -177,6 +185,7 @@
     { "name": "gcc16-release", "configurePreset": "gcc16-release" },
     { "name": "gcc16-asan", "configurePreset": "gcc16-asan" },
     { "name": "clang23-debug", "configurePreset": "clang23-debug" },
+    { "name": "clang23-rtsan", "configurePreset": "clang23-rtsan" },
     { "name": "clang23-release", "configurePreset": "clang23-release" },
     { "name": "clang23-asan", "configurePreset": "clang23-asan" },
     { "name": "appleclang-debug", "configurePreset": "appleclang-debug" },
@@ -216,6 +225,14 @@
       "name": "clang23-debug",
       "configurePreset": "clang23-debug",
       "inherits": "checks"
+    },
+    {
+      "name": "clang23-rtsan",
+      "inherits": "checks",
+      "configurePreset": "clang23-rtsan",
+      "environment": {
+        "RTSAN_OPTIONS": "halt_on_error=1:abort_on_error=0:color=never"
+      }
     },
     {
       "name": "clang23-release",
@@ -286,6 +303,14 @@
         { "type": "configure", "name": "clang23-debug" },
         { "type": "build", "name": "clang23-debug" },
         { "type": "test", "name": "clang23-debug" }
+      ]
+    },
+    {
+      "name": "clang23-rtsan",
+      "steps": [
+        { "type": "configure", "name": "clang23-rtsan" },
+        { "type": "build", "name": "clang23-rtsan" },
+        { "type": "test", "name": "clang23-rtsan" }
       ]
     },
     {
