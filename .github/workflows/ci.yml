@@ -43,7 +43,7 @@ jobs:
         uses: $/.github/actions/setup-tools
         with:
           tools: >-
-            arbitre aube betterleaks ghalint github:agent-sh/agnix hk node oxfmt
+            arbitre aube betterleaks ghalint github:agent-sh/agnix hk jq node oxfmt
             pinact pkl ripgrep rumdl shellcheck shfmt tombi typos uv zizmor
       - name: Validate and run hk checks
         env:

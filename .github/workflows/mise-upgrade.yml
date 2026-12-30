@@ -1,0 +1,44 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+name: mise-upgrade
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+    inputs:
+      group:
+        description: Pins to check
+        type: choice
+        default: all
+        options: [all, vcpkg-baseline, vcpkg-ut]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  upgrade:
+    name: Check ${{ matrix.group }}
+    if: ${{ github.repository == 'ray-manaloto/shipkit' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      contents: write # Push the group's upgrade branch.
+      pull-requests: write # Open or update its PR.
+    strategy:
+      fail-fast: false
+      matrix:
+        # An unknown dispatch value has no matrix and fails before checkout.
+        group: >-
+          ${{ fromJSON(
+            (!inputs.group || inputs.group == 'all') && '["vcpkg-baseline", "vcpkg-ut"]' ||
+            inputs.group == 'vcpkg-baseline' && '["vcpkg-baseline"]' ||
+            inputs.group == 'vcpkg-ut' && '["vcpkg-ut"]' || '[]') }}
+    steps:
+      # The action owns checkout and mise upgrade --pr. Ubuntu supplies CMake.
+      - name: Open or update the pull request
+        uses: jdx/mise-action/upgrade@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+        with:
+          groups: ${{ matrix.group }}

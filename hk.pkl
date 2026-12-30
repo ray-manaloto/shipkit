@@ -135,6 +135,12 @@ local const fastSteps: Mapping<String, Step | Group> = (picked) {
     exclude = buildExcludes
     check = "rc=0; rg -n '/(Users|home)/[A-Za-z0-9._-]+/' {{files}} || rc=$?; test $rc -eq 1"
   }
+  ["renovate-vcpkg-separation"] = new Step {
+    glob = List("renovate.json")
+    // The last matching package rule wins. Require an unconditional exclusion.
+    check =
+      #"jq -e '.packageRules[-1] | del(.description) == {enabled:false, matchFileNames:["vcpkg.json","vcpkg-configuration.json","ports/**"]}' renovate.json"#
+  }
 }
 
 steps = fastSteps
