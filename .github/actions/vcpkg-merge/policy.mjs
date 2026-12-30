@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { canRecover, unassigned } from "../retry-unassigned/policy.mjs";
 
 function names(value) {
   const list = JSON.parse(value);
@@ -12,13 +13,15 @@ function names(value) {
 // The App's push preserves auto-merge. Re-read the PR on each side of publication.
 export function decide(
   phase,
-  { GITHUB_REPOSITORY: repo, GROUP, APP_SLUG, PINS, CHECKS },
+  { GITHUB_REPOSITORY: repo, GROUP, APP_SLUG, PINS, CHECKS, RECOVER_SHA, RETRY_UNASSIGNED },
   get,
   merge,
 ) {
   assert(phase === "disarm" || phase === "arm", "Unknown phase");
   const pins = names(PINS),
     checks = names(CHECKS);
+  const retries = RETRY_UNASSIGNED === "true";
+  assert(!RECOVER_SHA || (retries && phase === "arm"), "Recovery requires the retry listener");
   assert(APP_SLUG === "ray-manaloto-mise-upgrade", "Unexpected upgrade App");
   assert(/^vcpkg-[a-z0-9]+(-[a-z0-9]+)*$/.test(GROUP), "Unexpected group");
   const branch = "mise/upgrade-" + GROUP;
@@ -42,6 +45,9 @@ export function decide(
 
   // A request appearing during publication was never authorized for this tip.
   assert(Object.hasOwn(pr, "auto_merge"), "Missing auto-merge state");
+  // Recovery never publishes or disarms. Another run may already have armed
+  // this PR, or replaced the commit whose CI completion triggered us.
+  if (RECOVER_SHA && (pr.head.sha !== RECOVER_SHA || pr.auto_merge !== null)) return;
   if (pr.auto_merge !== null) {
     merge(number, "--disable-auto");
     assert(get(`pulls/${number}`).auto_merge === null, "PR still armed");
@@ -91,8 +97,31 @@ export function decide(
     "Incomplete checks",
   );
   for (const run of runs) {
-    if (checks.includes(run.name) && run.app.id === actions && run.status === "completed")
-      assert(run.conclusion === "success", "Check did not pass: " + run.name);
+    if (
+      !checks.includes(run.name) ||
+      run.app.id !== actions ||
+      run.status !== "completed" ||
+      run.conclusion === "success"
+    )
+      continue;
+    // The verified main rules still require the restarted check to pass.
+    if (
+      retries &&
+      run.conclusion === "cancelled" &&
+      run.head_sha === sha &&
+      Number.isSafeInteger(run.id)
+    ) {
+      const job = get(`actions/jobs/${run.id}`);
+      if (
+        job.id === run.id &&
+        job.head_sha === sha &&
+        job.name === run.name &&
+        unassigned(job, get)
+      )
+        continue;
+    }
+    assert.fail("Check did not pass: " + run.name);
   }
+  if (RECOVER_SHA && !canRecover(pr, get)) return;
   merge(number, "--auto", "--squash", "--match-head-commit", sha);
 }

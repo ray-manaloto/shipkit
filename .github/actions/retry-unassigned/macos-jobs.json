@@ -1,0 +1,170 @@
+{
+  "run": {
+    "conclusion": "failure",
+    "event": "pull_request",
+    "head_branch": "wt/darwin-stage1-trial",
+    "head_repository": {
+      "full_name": "ray-manaloto/toolchains"
+    },
+    "head_sha": "0b540757c1688ed8bd41a047ec40d58f5bfd63a8",
+    "id": 52175732774,
+    "path": ".github/workflows/darwin-stage1-trial.yml",
+    "pull_requests": [
+      {
+        "number": 5
+      }
+    ],
+    "run_attempt": 1,
+    "status": "completed",
+    "workflow_id": 470805430
+  },
+  "pull": { "head": { "sha": "0b540757c1688ed8bd41a047ec40d58f5bfd63a8" }, "state": "open" },
+  "branch": {
+    "commit": { "sha": "0b540757c1688ed8bd41a047ec40d58f5bfd63a8" },
+    "name": "wt/darwin-stage1-trial"
+  },
+  "attempts": [
+    {
+      "jobs": [
+        {
+          "id": 161341186470,
+          "status": "completed",
+          "conclusion": "success",
+          "labels": ["xcode-27"],
+          "runner_id": 1000065268,
+          "steps": [{ "name": "Set up job" }]
+        },
+        {
+          "id": 161341186910,
+          "status": "completed",
+          "conclusion": "cancelled",
+          "labels": ["xcode-27"],
+          "runner_id": 0,
+          "steps": []
+        }
+      ],
+      "total_count": 2
+    },
+    {
+      "jobs": [
+        {
+          "id": 161363456720,
+          "status": "completed",
+          "conclusion": "cancelled",
+          "labels": ["xcode-27"],
+          "runner_id": 0,
+          "steps": []
+        },
+        {
+          "id": 161363459406,
+          "status": "completed",
+          "conclusion": "success",
+          "labels": ["xcode-27"],
+          "runner_id": 1000065268,
+          "steps": [{ "name": "Set up job" }]
+        }
+      ],
+      "total_count": 2
+    },
+    {
+      "jobs": [
+        {
+          "id": 161369960328,
+          "status": "completed",
+          "conclusion": "cancelled",
+          "labels": ["xcode-27"],
+          "runner_id": 0,
+          "steps": []
+        },
+        {
+          "id": 161369962194,
+          "status": "completed",
+          "conclusion": "success",
+          "labels": ["xcode-27"],
+          "runner_id": 1000065268,
+          "steps": [{ "name": "Set up job" }]
+        }
+      ],
+      "total_count": 2
+    },
+    {
+      "jobs": [
+        {
+          "id": 161377984193,
+          "status": "completed",
+          "conclusion": "cancelled",
+          "labels": ["xcode-27"],
+          "runner_id": 0,
+          "steps": []
+        },
+        {
+          "id": 161377986626,
+          "status": "completed",
+          "conclusion": "success",
+          "labels": ["xcode-27"],
+          "runner_id": 1000065268,
+          "steps": [{ "name": "Set up job" }]
+        }
+      ],
+      "total_count": 2
+    },
+    {
+      "jobs": [
+        {
+          "id": 161384603474,
+          "status": "completed",
+          "conclusion": "success",
+          "labels": ["xcode-27"],
+          "runner_id": 1000065392,
+          "steps": [{ "name": "Set up job" }]
+        },
+        {
+          "id": 161384634239,
+          "status": "completed",
+          "conclusion": "success",
+          "labels": ["xcode-27"],
+          "runner_id": 1000065268,
+          "steps": [{ "name": "Set up job" }]
+        }
+      ],
+      "total_count": 2
+    }
+  ],
+  "unassigned": [
+    { "message": "The job was not acquired by Runner of type hosted even after multiple attempts" }
+  ],
+  "shipkit": [
+    {
+      "id": 147958562407,
+      "status": "completed",
+      "conclusion": "cancelled",
+      "labels": ["macos-26"],
+      "runner_id": 1000050323,
+      "steps": [{ "name": "Set up job" }]
+    },
+    {
+      "id": 160694047233,
+      "status": "completed",
+      "conclusion": "failure",
+      "labels": ["macos-26"],
+      "runner_id": 1000063425,
+      "steps": [{ "name": "Set up job" }]
+    },
+    {
+      "id": 145139115610,
+      "status": "completed",
+      "conclusion": "cancelled",
+      "labels": ["macos-26"],
+      "runner_id": 0,
+      "steps": []
+    }
+  ],
+  "replaced": [
+    {
+      "message": "Canceling since a higher priority waiting request for CI-refs/pull/21/merge exists"
+    },
+    {
+      "message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."
+    }
+  ]
+}

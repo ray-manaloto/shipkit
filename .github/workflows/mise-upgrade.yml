@@ -11,8 +11,18 @@ on:
         type: choice
         default: all
         options: [all, vcpkg-baseline, vcpkg-ut]
+      recover_sha:
+        description: Recheck an existing upgrade at this exact head without publishing
+        type: string
   workflow_call:
     inputs:
+      retry_unassigned:
+        description: The caller has installed the shared retry listener for this group
+        type: boolean
+        default: false
+      recover_sha:
+        description: Forward the caller's recovery dispatch for this exact head
+        type: string
       provider:
         description: One vcpkg group from the caller's matrix
         required: true
@@ -34,7 +44,7 @@ jobs:
     # Serialize every writer of the same branch, including reusable calls.
     concurrency:
       group: mise-upgrade-${{ matrix.group }}
-      cancel-in-progress: false
+      queue: max
     if: >-
       ${{ github.repository_owner == 'ray-manaloto' && !github.event.repository.fork &&
         github.ref == 'refs/heads/main' &&
@@ -47,6 +57,7 @@ jobs:
     permissions:
       id-token: write # Exchange this job's OIDC token for the App installation token.
       contents: read # Read the exact commit and its path list.
+      actions: read # Verify a cancelled check had no runner and ran no steps.
       pull-requests: read # Check the PR's origin, base, head and auto-merge state.
       checks: read # Refuse completed red checks on the selected head.
     strategy:
@@ -74,6 +85,7 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
       - name: Disable auto-merge before mise can move the branch
+        if: ${{ !inputs.recover_sha }}
         uses: $/.github/actions/vcpkg-merge
         env:
           PHASE: disarm
@@ -81,6 +93,7 @@ jobs:
           APP_TOKEN: ${{ steps.app.outputs.token }}
           GH_TOKEN: ${{ github.token }}
       - name: Open or update the pull request
+        if: ${{ !inputs.recover_sha }}
         uses: jdx/mise-action/upgrade@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
         env:
           MISE_NO_HOOKS: "1"
@@ -94,6 +107,8 @@ jobs:
         uses: $/.github/actions/vcpkg-merge
         env:
           PHASE: arm
+          RETRY_UNASSIGNED: ${{ !inputs.provider || inputs.retry_unassigned }}
+          RECOVER_SHA: ${{ inputs.recover_sha }}
           APP_SLUG: ${{ steps.app.outputs.app-slug }}
           APP_TOKEN: ${{ steps.app.outputs.token }}
           GH_TOKEN: ${{ github.token }}

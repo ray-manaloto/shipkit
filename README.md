@@ -33,9 +33,39 @@ mise a short-lived installation token. Keep providers on trusted main and only i
 downloads in this job. Build the proposed dependencies in unprivileged PR checks.
 
 Other public callers can pin this workflow by commit and pass one `provider` per matrix job,
-plus JSON arrays of allowed `pins` and required `checks`. Bind trust to the caller and pinned
+plus JSON arrays of allowed `pins` and required `checks`. Every upgrade caller must grant
+`actions: read` to the calling job before updating its pin, even when retries are off.
+GitHub checks the called job's permissions before it runs. Bind trust to the caller and pinned
 workflow. A failed update stays open on the task board. The agent handling that PR should inspect
 the failed checks and fix the cause on `main` so the next run can retry.
+
+## Retrying unassigned hosted jobs
+
+The [CI listener](.github/workflows/retry-ci.yml) runs on the default branch when CI completes.
+It calls the [shared workflow](.github/workflows/retry-unassigned.yml) without checking out PR
+code or downloading artifacts. Only the retry job has `actions: write`. It checks the current
+attempt, the open PR or `main` tip and every unsuccessful job. It asks GitHub to rerun failed
+jobs only for cancellations with zero steps, no assigned runner and GitHub's hosted runner
+acquisition error. A test failure stops the retry. Six attempts of the workflow on the same
+commit, including new run IDs, exhaust the budget. A separate job opens one issue for the task
+board and links it on the PR. A later exhaustion after closure reopens that same issue.
+
+To adopt this policy, copy the listener and pin its `uses` to
+`ray-manaloto/shipkit/.github/workflows/retry-unassigned.yml@<commit-on-main>`. Match
+`workflows` to the CI name and `workflow` to its filename (default `ci.yml`). Set
+`allow_dispatch` for manual runs and `skipped` to a JSON list of intentional skips if needed.
+GitHub also reruns dependent jobs. Check the workflow's dependencies before enabling retries.
+If CI cancels earlier runs by ref, [give reruns their own concurrency group](.github/workflows/ci.yml)
+so a late retry cannot cancel the checks for a newer commit.
+
+Omit `upgrade_groups` unless the upgrade workflow supports `recover_sha`. For those groups,
+an unassigned required check can wait with auto-merge armed. GitHub still requires the restarted
+check to pass. If CI passes with an unarmed App PR, the listener dispatches `mise-upgrade.yml`
+on `main` with that exact head. The guard verifies the PR again without publishing or disarming
+it. Recovery respects a maintainer disabling auto-merge. It checks the last auto-merge event
+before dispatch and again before arming. To enable recovery, a reusable upgrade caller must
+set `retry_unassigned` to `true` for the covered groups and forward `recover_sha`.
+Other upgrade callers still stop on a cancellation.
 
 ## Worktree location
 
