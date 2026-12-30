@@ -44,6 +44,32 @@ suffix. The default is `ray-manaloto-mise-upgrade`. The guard checks the token's
 this input before publication and again before arming auto-merge. An empty slug or a mismatch
 stops the run. An existing upgrade PR must come from that App's bot in the same repository.
 
+Two more inputs decide the merge:
+
+- `auto_merge` (default `true`): with `false` the workflow opens or updates the PR, runs the same
+  checks and requests no merge. It still disables an auto-merge request before mise moves the branch.
+- `merge_method` (default `squash`): `squash`, `merge` or `rebase` for the auto-merge request. The
+  repository must allow that method.
+
+An empty or unknown value stops the run before publication. In a repository where a person merges:
+
+```yaml
+jobs:
+  upgrade:
+    permissions:
+      id-token: write
+      contents: read
+      actions: read
+      pull-requests: read
+      checks: read
+    uses: ray-manaloto/shipkit/.github/workflows/mise-upgrade.yml@<commit-on-main>
+    with:
+      provider: vcpkg-baseline
+      pins: '["vcpkg.json"]'
+      checks: '["ci"]'
+      auto_merge: false
+```
+
 ## Retrying unassigned hosted jobs
 
 The [CI listener](.github/workflows/retry-ci.yml) runs on the default branch when CI completes.
@@ -78,6 +104,10 @@ before dispatch and again before arming. To enable recovery, a reusable upgrade 
 set `retry_unassigned` to `true` for the covered groups and forward `recover_sha`.
 Pass the same `app-slug` to the retry listener and the upgrade workflow for these groups.
 Other upgrade callers still stop on a cancellation.
+
+Leave groups with `auto_merge: false` out of `upgrade_groups`. Their PRs always stay unarmed, so
+each green CI run would dispatch a recovery that fails because it has nothing to arm. The listener
+still restarts unassigned jobs on these PRs without that setting.
 
 ## Worktree location
 

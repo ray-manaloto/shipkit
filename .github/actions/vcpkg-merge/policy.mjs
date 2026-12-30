@@ -22,15 +22,27 @@ export function decide(
     CHECKS,
     RECOVER_SHA,
     RETRY_UNASSIGNED,
+    AUTO_MERGE,
+    MERGE_METHOD,
   },
   get,
   merge,
 ) {
   assert(phase === "disarm" || phase === "arm", "Unknown phase");
+  assert(AUTO_MERGE === "true" || AUTO_MERGE === "false", "auto_merge must be true or false");
+  assert(
+    ["squash", "merge", "rebase"].includes(MERGE_METHOD),
+    "merge_method must be squash, merge or rebase",
+  );
   const pins = names(PINS),
     checks = names(CHECKS);
   const retries = RETRY_UNASSIGNED === "true";
   assert(!RECOVER_SHA || (retries && phase === "arm"), "Recovery requires the retry listener");
+  // Recovery only arms. Fail, so that the listener's needless dispatches are noticed.
+  assert(
+    !RECOVER_SHA || AUTO_MERGE === "true",
+    "auto_merge is false: nothing to recover. Leave this group out of the listener's upgrade_groups",
+  );
   const login = upgradeLogin(EXPECTED_APP_SLUG);
   assert(APP_SLUG === EXPECTED_APP_SLUG, "Unexpected upgrade App");
   assert(/^vcpkg-[a-z0-9]+(-[a-z0-9]+)*$/.test(GROUP), "Unexpected group");
@@ -133,5 +145,9 @@ export function decide(
     assert.fail("Check did not pass: " + run.name);
   }
   if (RECOVER_SHA && !canRecover(pr, get)) return;
-  merge(number, "--auto", "--squash", "--match-head-commit", sha);
+  if (AUTO_MERGE === "false") {
+    console.log(`Checked #${number} at ${sha}. auto_merge is false: no merge requested.`);
+    return;
+  }
+  merge(number, "--auto", "--" + MERGE_METHOD, "--match-head-commit", sha);
 }
