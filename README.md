@@ -125,3 +125,24 @@ Run `mise run cpp:analyze` on Linux or macOS with Clang 23, clang-tidy and jq on
 `PATH`. It builds and tests `clang23-debug` for the host, then passes its
 compilation database to the pinned hk-config clang-tidy step. The analysis
 command fails on findings. The quick checks run independently of the build.
+
+### Build metrics
+
+With CMake 4.5 or newer, run `cmake --workflow --preset gcc16-metrics` or
+`cmake --workflow --preset clang23-metrics`. Each workflow inherits the matching
+debug configuration and uses its own build tree. The build asks sccache to
+recompile scheduled work so a cache hit cannot hide a compiler trace.
+Clang also records per-file timings with `-ftime-trace`.
+
+This query lists the ten longest GCC compile steps with duration in milliseconds,
+source and peak resident memory in KiB when available. Memory can refer to a
+compiler launcher. CMake can record separate scans and compiles for one source.
+
+```sh
+jq -r 'map(select(.cat == "compile")) | sort_by(-.dur) | .[:10][] |
+  [.dur / 1000, .args.source, .args.processMetrics.maxRSS] | @tsv' build/gcc16-metrics/.cmake/instrumentation/v1/data/trace/*.json
+```
+
+Compare runs with the same input, cache state and parallelism. An unchanged
+build has no compiles to rank. Save the trace before rerunning and keep raw
+files local because commands can contain private paths.
