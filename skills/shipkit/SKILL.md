@@ -65,6 +65,8 @@ output, other skips and neutral conclusions prevent READY. This flag takes prece
 
 `shipkit` detects the repository dynamically with `gh repo view` and derives the noreply
 merge author email from `gh api user` (unless overridden via `.shipkit.toml` or `--author-email`).
+A GitHub App installation token cannot read `gh api user`; there `shipkit` uses `git config user.email`
+when it is a GitHub noreply address, and otherwise refuses and names both overrides.
 
 When `repos/<owner>/<repo>/rules/branches/<base>` returns HTTP 403 (such as private repos on
 GitHub Free) or has no ruleset checks, `shipkit pr ship` falls back in order:
