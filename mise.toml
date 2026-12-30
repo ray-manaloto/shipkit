@@ -57,6 +57,30 @@ depends = ["test:clang23"]
 env.CLANG_TIDY_BUILD_DIR = "build/clang23-debug"
 run = "hk run cpp-analyze --all"
 
+[tasks."cpp:profile"]
+description = "Profile local read-only worktree classification with LLVM XRay"
+shell = "bash -euo pipefail -c"
+run = '''
+cmake --workflow --preset clang23-profile
+root=$PWD
+out=$(mktemp -d build/clang23-profile/xray.XXXXXXXX)
+echo "XRay report: $out/account.csv"
+cd "$out"
+GIT_OPTIONAL_LOCKS=0 XRAY_OPTIONS=patch_premain=true:xray_mode=xray-basic:xray_logfile_base=xray-log. \
+  XRAY_BASIC_OPTIONS=func_duration_threshold_us=0 ../shipkit worktree audit --repo "$root" --base HEAD >/dev/null
+shopt -s nullglob
+set -- xray-log.*
+if (( $# != 1 )) || [[ ! -s "$1" ]]; then
+  echo "Expected one new, nonempty XRay trace" >&2
+  exit 1
+fi
+# Account in timestamp order even when different threads flush out of order.
+llvm-xray convert --sort --output-format=raw --output=sorted.xray "$1"
+llvm-xray account --instr_map=../shipkit --format=csv --output=account.csv sorted.xray
+# A nested lambda also carries the outer function's name.
+grep -E ',"shipkit::run_worktree_audit\([^()]*\)"$' account.csv
+'''
+
 [tasks."test:appleclang"]
 description = "Configure, build, and test with AppleClang (macOS)"
 run = "cmake --workflow --preset appleclang-release"

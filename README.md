@@ -125,3 +125,10 @@ Run `mise run cpp:analyze` on Linux or macOS with Clang 23, clang-tidy and jq on
 `PATH`. It builds and tests `clang23-debug` for the host, then passes its
 compilation database to the pinned hk-config clang-tidy step. The analysis
 command fails on findings. The quick checks run independently of the build.
+
+On Linux, `mise run cpp:profile` uses Clang 23 and `llvm-xray` to measure a
+read-only `worktree audit` of the current repository against HEAD. The
+`clang23-profile` workflow builds and tests first. Each run writes a new
+trace and function timings in `build/clang23-profile/xray.*/account.csv`.
+The task checks for a symbolized worktree audit function. Branch count and
+Git subprocess time affect this workload. Keep raw traces local.

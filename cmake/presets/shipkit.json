@@ -98,6 +98,15 @@
       }
     },
     {
+      "name": "clang23-profile",
+      "displayName": "Linux Clang 23 XRay profile",
+      "inherits": ["sk-linux", "clang23-debug"],
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "SHIPKIT_XRAY": true
+      }
+    },
+    {
       "name": "clang23-release",
       "displayName": "macOS Clang 23 release",
       "inherits": ["sk-macos", "sk-release", "sk-base"],
@@ -177,6 +186,7 @@
     { "name": "gcc16-release", "configurePreset": "gcc16-release" },
     { "name": "gcc16-asan", "configurePreset": "gcc16-asan" },
     { "name": "clang23-debug", "configurePreset": "clang23-debug" },
+    { "name": "clang23-profile", "configurePreset": "clang23-profile" },
     { "name": "clang23-release", "configurePreset": "clang23-release" },
     { "name": "clang23-asan", "configurePreset": "clang23-asan" },
     { "name": "appleclang-debug", "configurePreset": "appleclang-debug" },
@@ -216,6 +226,11 @@
       "name": "clang23-debug",
       "configurePreset": "clang23-debug",
       "inherits": "checks"
+    },
+    {
+      "name": "clang23-profile",
+      "inherits": "checks",
+      "configurePreset": "clang23-profile"
     },
     {
       "name": "clang23-release",
@@ -286,6 +301,14 @@
         { "type": "configure", "name": "clang23-debug" },
         { "type": "build", "name": "clang23-debug" },
         { "type": "test", "name": "clang23-debug" }
+      ]
+    },
+    {
+      "name": "clang23-profile",
+      "steps": [
+        { "type": "configure", "name": "clang23-profile" },
+        { "type": "build", "name": "clang23-profile" },
+        { "type": "test", "name": "clang23-profile" }
       ]
     },
     {
