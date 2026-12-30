@@ -1,0 +1,14 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/jdx/arbitre/v3.2.0/schema/arbitre-config.json
+# Pinact and ghalint cannot restrict this exception to one caller.
+# Reject every other use, including a different ref in the same job.
+rules:
+  forbidden-uses:
+    deny:
+      - ray-manaloto/dotfiles-v2/.github/workflows/ai-pr-agent.yml
+ignores:
+  - rule: [forbidden-uses, secrets-outside-env]
+    file: .github/workflows/ai-pr.yml
+    job: review
+    uses: ray-manaloto/dotfiles-v2/.github/workflows/ai-pr-agent.yml@main
+    reason: "D343 requires @main on line 29. The called job reads the optional key on line 32 in its environment."
+    expires: "2027-12-31"
