@@ -98,7 +98,10 @@ public:
   [[nodiscard]] auto gh_once(std::vector<std::string> args) const -> Result<std::string>;
 
   [[nodiscard]] auto detect_repo() const -> Result<RepoInfo>;
-  [[nodiscard]] auto detect_noreply_email() const -> Result<std::string>;
+  // Noreply author email from `gh api user`. A GitHub App installation token can never read
+  // GET /user; on that 403 the email falls back to `git config user.email` when it is a GitHub
+  // noreply address, and otherwise the call refuses and names the explicit overrides.
+  [[nodiscard]] auto detect_noreply_email(GitClient const &git) const -> Result<std::string>;
   [[nodiscard]] auto find_open_pr(std::string_view repo, std::string_view branch) const
     -> Result<std::optional<int>>;
   [[nodiscard]] auto find_merged_pr(std::string_view repo, std::string_view branch) const

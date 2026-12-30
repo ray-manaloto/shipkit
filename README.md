@@ -39,6 +39,11 @@ GitHub checks the called job's permissions before it runs. Bind trust to the cal
 workflow. A failed update stays open on the task board. The agent handling that PR should inspect
 the failed checks and fix the cause on `main` so the next run can retry.
 
+If your repository uses its own App, pass its exact slug as `app-slug` without the `[bot]`
+suffix. The default is `ray-manaloto-mise-upgrade`. The guard checks the token's App against
+this input before publication and again before arming auto-merge. An empty slug or a mismatch
+stops the run. An existing upgrade PR must come from that App's bot in the same repository.
+
 ## Retrying unassigned hosted jobs
 
 The [CI listener](.github/workflows/retry-ci.yml) runs on the default branch when CI completes.
@@ -71,6 +76,7 @@ on `main` with that exact head. The guard verifies the PR again without publishi
 it. Recovery respects a maintainer disabling auto-merge. It checks the last auto-merge event
 before dispatch and again before arming. To enable recovery, a reusable upgrade caller must
 set `retry_unassigned` to `true` for the covered groups and forward `recover_sha`.
+Pass the same `app-slug` to the retry listener and the upgrade workflow for these groups.
 Other upgrade callers still stop on a cancellation.
 
 ## Worktree location
@@ -128,6 +134,12 @@ check or scan stops the handoff.
 
 Landing requires `shipkit-land-gh` on the caller and worker PATH. It accepts GitHub CLI arguments, authenticates each call for the current repository, and returns gh's output and exit status. A failed lookup leaves the caller and worktree in place.
 Only a first stderr line beginning with `shipkit-land-gh:` is shown when the helper fails.
+
+Landing processes inherit only an allowlist of environment variables, among them `MISE_DATA_DIR`,
+`MISE_CONFIG_DIR`, `MISE_CACHE_DIR` and `MISE_STATE_DIR`. `shipkit pr land --print-helper-env` prints the
+allowed names, one per line. With `SHIPKIT_LOG=debug`, each landing
+process logs its redacted arguments and the names of the variables it receives to stderr, never their
+values. A `NAME=value` argument is shown as `NAME=<hidden>` and a hook command as `sh -c <hidden>`.
 
 When the main checkout is on another branch, landing fast-forwards the local base ref directly.
 It leaves that checkout's files and index alone, skips `land:post` and saves the plan under

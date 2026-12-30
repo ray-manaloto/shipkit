@@ -183,7 +183,7 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
 
   std::string author_email = opts.author_email.value_or(cfg.author_email);
   if (author_email.empty()) {
-    auto email_res = gh.detect_noreply_email();
+    auto email_res = gh.detect_noreply_email(git);
     if (!email_res.has_value()) {
       return std::unexpected(email_res.error());
     }
@@ -479,7 +479,9 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
 
   std::string ready_cmd = "gh pr merge " + std::to_string(pr_number) + " -R "
                           + repo_res->name_with_owner + " --merge --match-head-commit " + head
-                          + " --author-email " + author_email;
+                          + " --author-email "
+                          // zsh takes the brackets of an App's `[bot]` address for a pattern.
+                          + (author_email.contains('[') ? "'" + author_email + "'" : author_email);
 
   PrShipReport report;
   report.repo = repo_res->name_with_owner;

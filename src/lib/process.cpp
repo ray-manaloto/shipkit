@@ -7,6 +7,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cerrno>
@@ -16,6 +17,7 @@
 #include <cstring>
 #include <ctime>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <string>
@@ -130,6 +132,11 @@ auto is_executable_file(std::filesystem::path const &p) -> bool {
   return ::access(p.c_str(), X_OK) == 0;
 }
 
+auto debug_logging_enabled() -> bool {
+  auto level = util::getenv_opt("SHIPKIT_LOG");
+  return level.has_value() && *level == "debug";
+}
+
 auto build_env(bool landing, std::vector<std::string> const &unset_env,
                std::vector<std::pair<std::string, std::string>> const &set_env)
   -> std::vector<std::string> {
@@ -137,34 +144,8 @@ auto build_env(bool landing, std::vector<std::string> const &unset_env,
   if (landing) {
     // A landing spans independent terminals. Each GitHub call obtains its own
     // scoped credentials. Local hooks and Herdr get only their runtime context.
-    for (auto key : {"MISE_ENV",
-                     "container",
-                     "HOME",
-                     "USER",
-                     "LOGNAME",
-                     "PATH",
-                     "TMPDIR",
-                     "LANG",
-                     "LC_ALL",
-                     "XDG_RUNTIME_DIR",
-                     "XDG_CONFIG_HOME",
-                     "XDG_STATE_HOME",
-                     "XDG_DATA_HOME",
-                     "HC_SESSION",
-                     "HC_SOCKET",
-                     "HC_TERMINAL_ID",
-                     "HERDR_TERMINAL",
-                     "SHIPKIT_LAND_PARENT",
-                     "SHIPKIT_LAND_WORKTREE",
-                     "PLAN_ID",
-                     "GH_HOST",
-                     "GIT_CONFIG_GLOBAL",
-                     "GIT_CONFIG_NOSYSTEM",
-                     "GIT_SSH",
-                     "SSH_AUTH_SOCK",
-                     "SSL_CERT_FILE",
-                     "NODE_EXTRA_CA_CERTS"}) {
-      if (auto value = util::getenv_opt(key)) {
+    for (auto key : landing_env_names()) {
+      if (auto value = util::getenv_opt(std::string(key).c_str())) {
         env_map.emplace(key, *value);
       }
     }
@@ -189,6 +170,16 @@ auto build_env(bool landing, std::vector<std::string> const &unset_env,
     out.push_back(key + "=" + val);
   }
   return out;
+}
+
+// `env NAME=value` arguments (the Herdr handoff) keep their name and hide their value.
+auto hide_assigned_value(std::string const &arg) -> std::string {
+  auto const name = std::string_view(arg).substr(0, arg.find('='));
+  bool const assigns = name.size() < arg.size() && !name.empty()
+                       && std::isdigit(static_cast<unsigned char>(name.front())) == 0
+                       && std::ranges::all_of(
+                         name, [](unsigned char ch) { return std::isalnum(ch) != 0 || ch == '_'; });
+  return assigns ? std::string(name) + "=<hidden>" : arg;
 }
 
 auto scan_handoff(ProcessRunner &runner, std::string input) -> bool {
@@ -224,6 +215,69 @@ auto scan_handoff(ProcessRunner &runner, std::string input) -> bool {
 }
 
 } // namespace
+
+auto mise_location_env_names() -> std::vector<std::string_view> const & {
+  static std::vector<std::string_view> const kNames{"MISE_DATA_DIR", "MISE_CONFIG_DIR",
+                                                    "MISE_CACHE_DIR", "MISE_STATE_DIR"};
+  return kNames;
+}
+
+auto landing_env_names() -> std::vector<std::string_view> const & {
+  static std::vector<std::string_view> const kNames = [] {
+    std::vector<std::string_view> names{"MISE_ENV",
+                                        "container",
+                                        "HOME",
+                                        "USER",
+                                        "LOGNAME",
+                                        "PATH",
+                                        "TMPDIR",
+                                        "LANG",
+                                        "LC_ALL",
+                                        "XDG_RUNTIME_DIR",
+                                        "XDG_CONFIG_HOME",
+                                        "XDG_STATE_HOME",
+                                        "XDG_DATA_HOME",
+                                        "HC_SESSION",
+                                        "HC_SOCKET",
+                                        "HC_TERMINAL_ID",
+                                        "HERDR_TERMINAL",
+                                        "SHIPKIT_LAND_PARENT",
+                                        "SHIPKIT_LAND_WORKTREE",
+                                        "SHIPKIT_LOG",
+                                        "PLAN_ID",
+                                        "GH_HOST",
+                                        "GIT_CONFIG_GLOBAL",
+                                        "GIT_CONFIG_NOSYSTEM",
+                                        "GIT_SSH",
+                                        "SSH_AUTH_SOCK",
+                                        "SSL_CERT_FILE",
+                                        "NODE_EXTRA_CA_CERTS"};
+    auto const &mise = mise_location_env_names();
+    names.insert(names.begin() + 1, mise.begin(), mise.end());
+    return names;
+  }();
+  return kNames;
+}
+
+auto landing_debug_lines(std::vector<std::string> const &argv, std::vector<std::string> const &env)
+  -> std::vector<std::string> {
+  std::vector<std::string> names;
+  names.reserve(env.size());
+  for (auto const &entry : env) {
+    names.push_back(entry.substr(0, entry.find('=')));
+  }
+  std::ranges::sort(names);
+  std::vector<std::string> shown;
+  shown.reserve(argv.size());
+  std::ranges::transform(argv, std::back_inserter(shown), hide_assigned_value);
+  if (shown.size() > 2 && shown[0] == "sh" && shown[1] == "-c") {
+    // A hook command is free text. No pattern finds every secret in it.
+    shown.resize(2);
+    shown.emplace_back("<hidden>");
+  }
+  return {"shipkit: debug: landing argv: " + util::redact_secrets(util::join(shown, " ")),
+          "shipkit: debug: landing env names: " + util::join(names, " ")};
+}
 
 auto SystemProcessRunner::find_in_path(std::string_view exe) const
   -> std::optional<std::filesystem::path> {
@@ -289,6 +343,11 @@ auto SystemProcessRunner::run(ProcessSpec const &spec) -> ProcessResult {
   }
 
   auto env_storage = build_env(landing_, spec.unset_env, spec.set_env);
+  if (landing_ && debug_logging_enabled()) {
+    for (auto const &line : landing_debug_lines(spec.argv, env_storage)) {
+      std::cerr << line << '\n';
+    }
+  }
   if (landing_ && spec.argv.size() > 1 && spec.argv[0] == "hc" && spec.argv[1] == "run") {
     if (!scan_handoff(*this, util::join(spec.argv, "\n") + "\n" + util::join(env_storage, "\n"))) {
       res.stderr_str = "refused unverified Herdr handoff arguments or environment";
