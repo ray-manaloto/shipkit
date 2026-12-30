@@ -16,6 +16,10 @@ on:
         description: JSON array of known skipped jobs that may accompany an unassigned job
         type: string
         default: '[]'
+      aggregates:
+        description: JSON array of exact job names that report a failed prerequisite
+        type: string
+        default: '[]'
       upgrade_groups:
         description: JSON array of vcpkg groups whose upgrade workflow accepts recover_sha
         type: string
@@ -59,6 +63,7 @@ jobs:
           WORKFLOW: ${{ inputs.workflow }}
           ALLOW_DISPATCH: ${{ inputs.allow_dispatch }}
           SKIPPED: ${{ inputs.skipped }}
+          AGGREGATES: ${{ inputs.aggregates }}
           UPGRADE_GROUPS: ${{ inputs.upgrade_groups }}
 
   report:
