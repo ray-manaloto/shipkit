@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iostream>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -569,6 +570,96 @@ suite shipkit_tests = [] {
       expect(result.error().message.find("codex (PID " + std::to_string(::getpid()) + ")")
              != std::string::npos);
     }
+  };
+
+  "landing env keeps the mise location variables and drops other MISE_* names"_test = [] {
+    auto contains = [](std::vector<std::string_view> const &names, std::string_view name) {
+      return std::ranges::find(names, name) != names.end();
+    };
+    for (auto const *names : {&shipkit::landing_env_names(), &shipkit::land_handoff_env_names()}) {
+      for (auto name : {"MISE_DATA_DIR", "MISE_CONFIG_DIR", "MISE_CACHE_DIR", "MISE_STATE_DIR",
+                        "MISE_ENV", "SHIPKIT_LOG"}) {
+        expect(contains(*names, name)) << name;
+      }
+      expect(!contains(*names, "MISE_GITHUB_TOKEN"));
+      expect(!contains(*names, "GH_TOKEN"));
+    }
+
+    ScopedEnv data("MISE_DATA_DIR", "/opt/mise");
+    ScopedEnv config("MISE_CONFIG_DIR", "/opt/mise-config");
+    ScopedEnv token("MISE_GITHUB_TOKEN", "not" + std::string("-a-real-one"));
+    shipkit::SystemProcessRunner landing(true);
+    shipkit::ProcessSpec spec;
+    spec.argv = {"sh", "-c",
+                 R"(printf '%s|%s|%s' "$MISE_DATA_DIR" "$MISE_CONFIG_DIR" )"
+                 R"("${MISE_GITHUB_TOKEN:-unset}")"};
+    auto res = landing.run(spec);
+    expect(res.exit_code == 0 && res.stdout_str == "/opt/mise|/opt/mise-config|unset")
+      << res.stdout_str << res.stderr_str;
+  };
+
+  "landing debug lines carry env names and redacted argv, never env values"_test = [] {
+    std::string const secret = "not" + std::string("-a-real-value");
+    auto lines = shipkit::landing_debug_lines(
+      {"shipkit-land-gh", "api", "repos/o/r"},
+      {"PATH=/usr/bin", "MISE_DATA_DIR=/opt/" + secret, "HOME=/home/" + secret});
+    expect(lines.size() == std::size_t{2});
+    auto joined = shipkit::util::join(lines, "\n");
+    expect(joined.find("landing argv: shipkit-land-gh api repos/o/r") != std::string::npos)
+      << joined;
+    expect(joined.find("landing env names: HOME MISE_DATA_DIR PATH") != std::string::npos)
+      << joined;
+    expect(joined.find(secret) == std::string::npos);
+    expect(joined.find("/usr/bin") == std::string::npos);
+
+    // The Herdr handoff passes variables as `env NAME=value` arguments.
+    auto handoff = shipkit::util::join(
+      shipkit::landing_debug_lines({"hc", "run", "--", "env", "SSH_AUTH_SOCK=/run/" + secret, "-c",
+                                    "user.email=x@example.com", "shipkit", "pr", "land"},
+                                   {}),
+      "\n");
+    expect(handoff.find("env SSH_AUTH_SOCK=<hidden> -c user.email=x@example.com shipkit")
+           != std::string::npos)
+      << handoff;
+    expect(handoff.find(secret) == std::string::npos);
+  };
+
+  "a landing run logs names and redacted arguments only at debug level"_test = [] {
+    // Assembled from pieces so that the secret scan of this file stays clean.
+    std::string const hidden = "not" + std::string("-a-real-one");
+    std::string const token = "ghs" + std::string("_") + "NotARealToken";
+    ScopedEnv plan("PLAN_ID", "plan-" + hidden);
+    ScopedEnv data("MISE_DATA_DIR", "/opt/" + hidden);
+    ScopedEnv dropped("MISE_GITHUB_TOKEN", hidden);
+    shipkit::ProcessSpec spec;
+    spec.argv = {"true",
+                 token,
+                 "--header=" + token,
+                 "https://user:" + hidden + "@example.com/repo",
+                 "SSH_AUTH_SOCK=/run/" + hidden,
+                 "http.extraHeader=Authorization: Basic " + hidden};
+    auto logged = [&](bool landing, std::optional<std::string> level) {
+      ScopedEnv log("SHIPKIT_LOG", std::move(level));
+      std::ostringstream captured;
+      auto *previous = std::cerr.rdbuf(captured.rdbuf());
+      auto const res = shipkit::SystemProcessRunner(landing).run(spec);
+      std::cerr.rdbuf(previous);
+      expect(res.exit_code == 0);
+      return captured.str();
+    };
+    auto const text = logged(true, "debug");
+    expect(text.contains("landing argv: true <redacted>")) << text;
+    expect(text.contains("SSH_AUTH_SOCK=<hidden>")) << text;
+    auto const shell = shipkit::util::join(
+      shipkit::landing_debug_lines({"sh", "-c", "KEY=" + hidden + " run --key " + hidden}, {}),
+      "\n");
+    expect(shell.contains("landing argv: sh -c <hidden>\n")) << shell;
+    expect(!shell.contains(hidden)) << shell;
+    expect(text.contains("MISE_DATA_DIR") && text.contains("PLAN_ID")) << text;
+    expect(!text.contains(hidden) && !text.contains(token));
+    expect(!text.contains("MISE_GITHUB_TOKEN")) << text;
+    expect(logged(true, std::nullopt).empty());
+    expect(logged(false, "debug").empty());
   };
 
   "nested agent processes belong to their terminal until it disappears"_test = [] {
@@ -1406,6 +1497,67 @@ jobs:
         expect(runner.recorded.size() == 3U);
       }
     }
+  };
+
+  "a landing hands MISE_DATA_DIR to gh in the pull and in land_post"_test = [] {
+    TempDir tmp("shipkit-land-mise");
+    ScopedEnv git_no_sys("GIT_CONFIG_NOSYSTEM", "1");
+    ScopedEnv git_no_glob("GIT_CONFIG_GLOBAL", "/dev/null");
+    ScopedEnv xdg("XDG_STATE_HOME", (tmp.path / "state").string());
+    shipkit::SystemProcessRunner real;
+    auto const upstream = tmp.path / "upstream";
+    auto const local = tmp.path / "local";
+    auto const topic = tmp.path / "topic";
+    (void)git_cmd(real, tmp.path, {"init", "-q", "-b", "main", upstream.string()});
+    commit_file(real, upstream, ".gitignore", "mise.local.toml\n");
+    (void)git_cmd(real, tmp.path, {"clone", "-q", upstream.string(), local.string()});
+    (void)git_cmd(real, local, {"worktree", "add", "-q", "-b", "wt/feat", topic.string()});
+    auto const head = git_cmd(real, topic, {"rev-parse", "HEAD"});
+    commit_file(real, upstream, "merged.txt");
+    auto const merged = git_cmd(real, upstream, {"rev-parse", "HEAD"});
+    write_file(topic / "mise.local.toml", "[env]\nPLAN_ID = \"plan-feat\"\n");
+    write_file(
+      shipkit::reviews_ledger_path(),
+      R"({"plan_id":"plan-feat","outcome":"no_new_proposals","timestamp_unix_ns":1900000000000000000})"
+      "\n");
+
+    // Like a mise wrapper, this gh works only when it can find the mise data directory. Git
+    // starts it during the pull, as it does a credential helper.
+    auto const calls = tmp.path / "calls";
+    write_script(tmp.path / "bin" / "gh",
+                 "test -n \"$MISE_DATA_DIR\" || { echo 'gh: no mise data' >&2; exit 1; }\n"
+                 "echo \"$1 $MISE_DATA_DIR\" >> '"
+                   + calls.string()
+                   + "'\n"
+                     "test \"$1\" = upload-pack || exit 0\n"
+                     "shift\nexec git upload-pack \"$@\"\n");
+    (void)git_cmd(real, local, {"config", "remote.origin.uploadpack", "gh upload-pack"});
+    write_file(local / ".shipkit.toml", "[hooks]\nland_post = \"gh land-post\"\n");
+    ScopedEnv path("PATH", (tmp.path / "bin").string() + ":" + std::getenv("PATH"));
+
+    shipkit::SystemProcessRunner landing(true);
+    MockRunner runner;
+    runner.handler = [&](shipkit::ProcessSpec const &spec) {
+      return merged_pr_response(landing, spec, head, merged);
+    };
+    shipkit::PrLandOptions opts;
+    opts.cwd = topic;
+    opts.no_herdr_tidy = true;
+    opts.no_audit_warn = true;
+    std::ostringstream out, errors;
+    {
+      ScopedEnv no_data("MISE_DATA_DIR", std::nullopt);
+      auto refused = shipkit::run_pr_land(runner, opts, out, errors);
+      expect(!refused && refused.error().message.contains("no mise data"));
+      expect(std::filesystem::exists(topic));
+    }
+    ScopedEnv data("MISE_DATA_DIR", "/opt/mise");
+    auto landed = shipkit::run_pr_land(runner, opts, out, errors);
+    expect(landed.has_value()) << (landed.has_value() ? "" : landed.error().message);
+    expect(landed.has_value() && landed->warnings.empty()) << errors.str();
+    std::ostringstream seen;
+    seen << std::ifstream(calls).rdbuf();
+    expect(seen.str() == "upload-pack /opt/mise\nland-post /opt/mise\n") << seen.str();
   };
 
   "pr land cleans up only the verified squash head"_test = [] {

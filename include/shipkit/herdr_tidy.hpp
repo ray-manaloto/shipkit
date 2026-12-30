@@ -50,6 +50,8 @@ void scan_agent_processes(ProcessRunner &runner, std::filesystem::path const &ro
                                           std::function<Result<void>()> const &preflight = {})
   -> Result<void>;
 
+// Variables the self-land handoff passes to the independent Herdr landing terminal with `env`.
+[[nodiscard]] auto land_handoff_env_names() -> std::vector<std::string_view> const &;
 [[nodiscard]] auto supervise_land(ProcessRunner &runner, std::filesystem::path const &root,
                                   std::vector<std::string> const &command)
   -> Result<std::optional<int>>;

@@ -73,6 +73,11 @@ def check(root, shipkit, hc, compiler):
             occupant.terminate()
             occupant.wait(timeout=5)
     assert run(shipkit, "pr", "land", "--print-self-tab", cwd=main) == ""
+    names = run(shipkit, "pr", "land", "--print-helper-env").splitlines()
+    assert {"PATH", "MISE_DATA_DIR", "MISE_CONFIG_DIR"} <= set(names), names
+    assert not any("=" in name or "TOKEN" in name for name in names), names
+    listed = json.loads(run(shipkit, "pr", "land", "--print-helper-env", "--json"))
+    assert listed["ok"] is True and listed["data"] == names, listed
     ledger = root / "state/agy-learn/reviews.jsonl"
     ledger.parent.mkdir(parents=True)
     ledger.write_text(
