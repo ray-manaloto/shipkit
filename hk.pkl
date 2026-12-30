@@ -28,6 +28,7 @@ local const picked =
   helpers.pick(new Listing {
     "agnix"
     "betterleaks"
+    "gersemi"
     "github-actions"
     "hk"
     "hygiene"
@@ -37,6 +38,7 @@ local const picked =
     "shell"
     "tombi"
     "typos"
+    "vcpkg-baseline"
   })
 
 local const betterleaksStep = picked["betterleaks"] as Step
@@ -76,17 +78,21 @@ local const fastSteps: Mapping<String, Step | Group> = (picked) {
       effect = "read"
     }
   }
-  ["gersemi"] = new Step {
-    glob = List("**/CMakeLists.txt", "**/*.cmake")
-    exclude = buildExcludes + List("ports/**", "triplets/**")
-    batch = true
-    check = new CommandSpec {
-      command = "uv run --locked gersemi --check {{files}}"
-      effect = "read"
+  ["vcpkg-baseline"] = (picked["vcpkg-baseline"] as Step) {
+    exclude = super.exclude + List(".venv/**")
+  }
+  ["gersemi"] = (picked["gersemi"] as Step) {
+    exclude = super.exclude + List(".venv/**", "triplets/**")
+    // Keep the pinned virtual environment for the shared check and fix.
+    check {
+      command {
+        argv = List("uv", "run", "--locked") + super.argv
+      }
     }
-    fix = new CommandSpec {
-      command = "uv run --locked gersemi --in-place {{files}}"
-      effect = "write"
+    fix {
+      command {
+        argv = List("uv", "run", "--locked") + super.argv
+      }
     }
   }
   ["betterleaks"] = (betterleaksStep) {
