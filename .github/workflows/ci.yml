@@ -52,6 +52,8 @@ jobs:
         run: |
           hk validate
           hk check --all
+      - name: Test the vcpkg merge policy
+        run: node --test .github/actions/vcpkg-merge/index.test.mjs
 
   build-linux-gcc16:
     name: Build & Test (Linux GCC 16)

@@ -17,6 +17,26 @@ mise use -g "github:ray-manaloto/shipkit@0.1.10"
 - `shipkit worktree audit` — classify local branches/worktrees (`--prune-merged`, `--doctor`).
 - `shipkit herdr tidy` — list or close finished Herdr agent tabs whose worktree is gone.
 
+## Daily vcpkg updates
+
+The [upgrade workflow](.github/workflows/mise-upgrade.yml) checks the registry baseline and UT
+separately. The upgrade App opens one PR per group so CI starts without approval. Each run disables
+auto-merge before mise can move the branch. It checks the new commit, App, paths and effective
+rules on `main` before asking GitHub to squash that exact head when the required checks pass.
+Agent PRs still stop at READY.
+
+Enable squash and auto-merge, require the four checks in [.shipkit.toml](.shipkit.toml) from GitHub
+Actions on `main`, and limit writes to `mise/upgrade-vcpkg-*` to the upgrade App. Give it no bypass
+on `main`. Set `MISE_UPGRADE_APP_CLIENT_ID` as a repository variable. Limit the App's OIDC trust to
+the workflow on `main`, environment `mise-upgrade`, for scheduled and manual runs. The job gives
+mise a short-lived installation token. Keep providers on trusted main and only inspect or hash
+downloads in this job. Build the proposed dependencies in unprivileged PR checks.
+
+Other public callers can pin this workflow by commit and pass one `provider` per matrix job,
+plus JSON arrays of allowed `pins` and required `checks`. Bind trust to the caller and pinned
+workflow. A failed update stays open on the task board. The agent handling that PR should inspect
+the failed checks and fix the cause on `main` so the next run can retry.
+
 ## Worktree location
 
 By default `shipkit worktree new <slug>` creates the sibling `<parent>/<repo>-<slug>`. Declare a
