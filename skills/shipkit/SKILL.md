@@ -32,10 +32,12 @@ All commands accept `--json` for structured output.
 | `shipkit worktree rm <slug>` | Remove the worktree git lists on `wt/<slug>` (any layout) and delete the branch | `--force`, `--force-live-tabs` |
 | `shipkit worktree audit` | Classify branches/worktrees (`--doctor` always exits 0) | `--repo <dir>`, `--base <ref>`, `--prune-merged`, `--doctor`, `--stale-days <d>` |
 | `shipkit pr ship` | Local gates, push, open/view PR, event wait, bot sweep, READY line | `--title <t>`, `--body-file <f>`, `--skip-local-gates`, `--wait-timeout <d>`, `--max-waits <n>`, `--required <csv>`, `--allow-skipped`, `--allow-docs-only-skips <name>` (repeatable), `--base <ref>` |
-| `shipkit pr land` | Verify merge + `post-task-learn`, fast-forward base, `land:post`, keep `.planning`, remove worktree, `herdr tidy` | `--pr <n>`, `--skip-learn-check`, `--base <ref>`, `--force-live-tabs`, `--print-self-tab` |
+| `shipkit pr land` | Verify merge + `post-task-learn`, fast-forward base, `land:post`, keep `.planning`, remove worktree, `herdr tidy` | `--pr <n>`, `--skip-learn-check`, `--base <ref>`, `--force-live-tabs`, `--print-self-tab`, `--print-helper-env` |
 | `shipkit herdr tidy` | List or close finished Herdr agent tabs whose worktree is gone | `--apply`, `--cwd <dir>`, `--keep <csv>` |
 
 Self-land requires `betterleaks` on PATH to verify the Herdr handoff. Install `shipkit-land-gh` on the landing PATH. This executable accepts GitHub CLI arguments and obtains repository-scoped credentials at each call. The handoff worker needs access to the same executable.
+
+Landing processes inherit only an allowlist of environment variables, including `MISE_DATA_DIR`, `MISE_CONFIG_DIR`, `MISE_CACHE_DIR` and `MISE_STATE_DIR`. `shipkit pr land --print-helper-env` prints the allowed names, one per line. With `SHIPKIT_LOG=debug`, each landing process logs its redacted arguments (`NAME=<hidden>` for an assignment, `sh -c <hidden>` for a hook command) and its variable names to stderr, never values.
 
 To stop other agents with `--force-live-tabs`, install the user-global `roll:session` mise task. Shipkit records the live session ID of every named tab before it interrupts the first one.
 
@@ -65,6 +67,8 @@ output, other skips and neutral conclusions prevent READY. This flag takes prece
 
 `shipkit` detects the repository dynamically with `gh repo view` and derives the noreply
 merge author email from `gh api user` (unless overridden via `.shipkit.toml` or `--author-email`).
+A GitHub App installation token cannot read `gh api user`; there `shipkit` uses `git config user.email`
+when it is a GitHub noreply address, and otherwise refuses and names both overrides.
 
 When `repos/<owner>/<repo>/rules/branches/<base>` returns HTTP 403 (such as private repos on
 GitHub Free) or has no ruleset checks, `shipkit pr ship` falls back in order:

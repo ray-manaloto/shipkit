@@ -740,15 +740,18 @@ auto run_worktree_new(ProcessRunner &runner, WorktreeNewOptions const &opts, std
             << '\n';
   }
 
-  // Never nest a worktree inside the main checkout or any other registered worktree.
-  if (auto trees = git.list_worktrees(); trees.has_value()) {
-    std::vector<std::filesystem::path> registered{main_root};
-    for (auto const &t : *trees) {
-      registered.push_back(t.path);
-    }
-    if (auto conflict = worktree_nesting_conflict(wt_dir, registered); conflict.has_value()) {
-      return err(ExitCode::check_failed, *conflict);
-    }
+  // Never nest a worktree inside the main checkout or any other registered worktree. Without the
+  // list that cannot be checked, so nothing is created.
+  auto trees = git.list_worktrees();
+  if (!trees.has_value()) {
+    return err(ExitCode::check_failed, "cannot list worktrees: " + trees.error().message);
+  }
+  std::vector<std::filesystem::path> registered{main_root};
+  for (auto const &t : *trees) {
+    registered.push_back(t.path);
+  }
+  if (auto conflict = worktree_nesting_conflict(wt_dir, registered); conflict.has_value()) {
+    return err(ExitCode::check_failed, *conflict);
   }
 
   std::error_code wt_ec;

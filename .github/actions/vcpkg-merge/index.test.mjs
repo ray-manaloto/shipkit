@@ -13,6 +13,7 @@ const settings = {
   GROUP: "vcpkg-ut",
   PINS: '["ports/ut/portfile.cmake","ports/ut/vcpkg.json"]',
   CHECKS: '["build","test"]',
+  EXPECTED_APP_SLUG: "ray-manaloto-mise-upgrade",
   APP_SLUG: "ray-manaloto-mise-upgrade",
 };
 
@@ -89,7 +90,7 @@ function fixture(sha = next) {
   };
 }
 
-test("disarm the previous PR before publication and decide again on the new head", () => {
+test("the default App can disarm before publication and arm the new head", () => {
   const f = fixture();
   f.pr.head.sha = old;
   f.pr.auto_merge = {};
@@ -101,6 +102,69 @@ test("disarm the previous PR before publication and decide again on the new head
     [42, "--disable-auto"],
     [42, "--auto", "--squash", "--match-head-commit", next],
   ]);
+});
+
+const callerApp = "tools-dependency-updater";
+const caller = { ...settings, EXPECTED_APP_SLUG: callerApp, APP_SLUG: callerApp };
+
+test("a caller can use its own App for both phases and recovery", () => {
+  const f = fixture();
+  f.pr.user.login = callerApp + "[bot]";
+  f.pr.auto_merge = {};
+  decide("disarm", caller, f.get, f.merge);
+  decide("arm", caller, f.get, f.merge);
+  f.pr.auto_merge = null;
+  decide("arm", { ...caller, RECOVER_SHA: next, RETRY_UNASSIGNED: "true" }, f.get, f.merge);
+  assert.deepEqual(f.writes, [
+    [42, "--disable-auto"],
+    [42, "--auto", "--squash", "--match-head-commit", next],
+    [42, "--auto", "--squash", "--match-head-commit", next],
+  ]);
+});
+
+test("reject empty, unknown and mismatched App identities even before a PR exists", () => {
+  for (const [expected, actual] of [
+    [callerApp, settings.APP_SLUG],
+    [settings.EXPECTED_APP_SLUG, callerApp],
+    ["unknown", settings.APP_SLUG],
+    [callerApp, callerApp.toUpperCase()],
+    ["", settings.APP_SLUG],
+    [undefined, settings.APP_SLUG],
+    [callerApp, ""],
+    [callerApp, undefined],
+    ["", ""],
+    [" ", " "],
+    [undefined, undefined],
+  ]) {
+    const env = { ...settings, EXPECTED_APP_SLUG: expected, APP_SLUG: actual };
+    for (const phase of ["disarm", "arm"]) {
+      const f = fixture();
+      f.pr.auto_merge = {};
+      assert.throws(() => decide(phase, env, () => [], f.merge), /App/);
+      assert.throws(() => decide(phase, env, f.get, f.merge), /App/);
+      assert.deepEqual(f.writes, []);
+    }
+  }
+});
+
+test("only the configured Bot on the caller's own upgrade PR can change auto-merge", () => {
+  for (const change of [
+    (pr) => (pr.user.login = settings.APP_SLUG + "[bot]"),
+    (pr) => (pr.user.login = callerApp + "-copy[bot]"),
+    (pr) => (pr.user.login = callerApp.toUpperCase() + "[bot]"),
+    (pr) => (pr.user.type = "User"),
+    (pr) => (pr.base.repo.full_name = "fork/tools"),
+    (pr) => (pr.head.repo.full_name = "fork/tools"),
+  ]) {
+    const f = fixture();
+    f.pr.user.login = callerApp + "[bot]";
+    f.pr.auto_merge = {};
+    change(f.pr);
+    for (const phase of ["disarm", "arm"]) {
+      assert.throws(() => decide(phase, caller, f.get, f.merge), /origin/);
+      assert.deepEqual(f.writes, []);
+    }
+  }
 });
 
 for (const [name, change] of Object.entries({

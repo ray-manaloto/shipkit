@@ -16,6 +16,10 @@ on:
         type: string
   workflow_call:
     inputs:
+      app-slug:
+        description: Exact GitHub App slug for the installation token and upgrade PR
+        type: string
+        default: ray-manaloto-mise-upgrade
       retry_unassigned:
         description: The caller has installed the shared retry listener for this group
         type: boolean
@@ -71,6 +75,8 @@ jobs:
             inputs.group == 'vcpkg-ut' && '["vcpkg-ut"]' || '[]') }}
     env:
       GROUP: ${{ matrix.group }}
+      # Direct runs have no workflow_call defaults. Keep an explicit empty caller input empty.
+      EXPECTED_APP_SLUG: ${{ !inputs.provider && 'ray-manaloto-mise-upgrade' || inputs.app-slug }}
       PINS: >-
         ${{ inputs.pins || (matrix.group == 'vcpkg-baseline' &&
           '["vcpkg.json"]' || '["ports/ut/portfile.cmake","ports/ut/vcpkg.json"]') }}
@@ -102,7 +108,7 @@ jobs:
         with:
           token: ${{ steps.app.outputs.token }}
           groups: ${{ matrix.group }}
-          version: 2026.12.21
+          version: 2026.12.22
       - name: Check the new tip and request GitHub auto-merge
         uses: $/.github/actions/vcpkg-merge
         env:
