@@ -90,11 +90,11 @@
     },
     {
       "name": "clang23-debug",
-      "displayName": "macOS Clang 23 debug",
-      "inherits": ["sk-macos", "sk-debug", "sk-base"],
+      "displayName": "Clang 23 debug (host triplet: macOS or Linux)",
+      "inherits": ["sk-debug", "sk-base"],
+      "toolchainFile": "${sourceDir}/cmake/toolchains/host-triplet.cmake",
       "cacheVariables": {
-        "SHIPKIT_COMPILER": "clang23",
-        "VCPKG_TARGET_TRIPLET": "arm64-osx-clang23"
+        "SHIPKIT_COMPILER": "clang23"
       }
     },
     {

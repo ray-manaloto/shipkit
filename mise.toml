@@ -26,8 +26,14 @@ description = "Configure, build, and test with GCC 16 (macOS)"
 run = "cmake --workflow --preset gcc16-debug"
 
 [tasks."test:clang23"]
-description = "Configure, build, and test with Clang 23 (macOS)"
+description = "Configure, build, and test with Clang 23 (macOS or Linux)"
 run = "cmake --workflow --preset clang23-debug"
+
+[tasks."cpp:analyze"]
+description = "Build and test with Clang 23, then run the shared clang-tidy profile"
+depends = ["test:clang23"]
+env.CLANG_TIDY_BUILD_DIR = "build/clang23-debug"
+run = "hk run cpp-analyze --all"
 
 [tasks."test:appleclang"]
 description = "Configure, build, and test with AppleClang (macOS)"
