@@ -28,6 +28,20 @@ if(PROJECT_IS_TOP_LEVEL)
     OFF
   )
 
+  option(SHIPKIT_XRAY "Trace worktree classification with LLVM XRay" OFF)
+  if(SHIPKIT_XRAY)
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT SHIPKIT_COMPILER STREQUAL "clang23")
+      message(FATAL_ERROR "Shipkit XRay profiling requires Clang 23 on Linux")
+    endif()
+    # A child traced between fork and exec can flush a copy of the parent's XRay buffer.
+    set_property(
+      SOURCE src/lib/worktree.cpp
+      APPEND
+      PROPERTY COMPILE_OPTIONS -fxray-instrument -fxray-instruction-threshold=1
+    )
+    add_link_options(-fxray-instrument)
+  endif()
+
   option(SHIPKIT_BUILD_METRICS "Measure compile, link and test commands" OFF)
   if(SHIPKIT_BUILD_METRICS)
     if(CMAKE_VERSION VERSION_LESS 4.5)

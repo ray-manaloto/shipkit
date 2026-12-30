@@ -162,6 +162,15 @@ invalid worktree slugs inside a nonblocking function. A separate process must
 report a forbidden mutex lock. This check covers slug validation only. Git,
 process execution and filesystem work stay outside that boundary.
 
+On Linux, `mise run cpp:profile` uses Clang 23 and `llvm-xray` to measure a
+read-only `worktree audit` of the current repository against HEAD. The
+`clang23-profile` workflow builds and tests first. It instruments only
+`src/lib/worktree.cpp`. Leaving the process launcher out keeps forked
+children from flushing the parent's trace buffer before `exec`. Each run
+writes a fresh trace and a `build/clang23-profile/xray.*/account.csv` report.
+The task checks for a symbolized worktree audit function. Branch count and
+Git subprocess time affect this workload. Keep raw traces local.
+
 ### Build metrics
 
 With CMake 4.5 or newer, run `cmake --workflow --preset gcc16-metrics` or
