@@ -76,8 +76,8 @@ void terminate_registered_children() noexcept;
 // The mise location variables the landing env and the Herdr handoff both keep. Only the
 // directory variables: other MISE_* names can carry tokens (MISE_GITHUB_TOKEN).
 [[nodiscard]] auto mise_location_env_names() -> std::vector<std::string_view> const &;
-// Debug lines (SHIPKIT_LOG=debug) for one landing process: redacted argv, each argument cut after
-// its first `NAME=`, and the names, never the values, of the `NAME=value` entries in `env`.
+// Debug lines (SHIPKIT_LOG=debug) for one landing process: redacted argv without the text of an
+// `sh -c` hook command, and the names, never the values, of the `NAME=value` entries in `env`.
 [[nodiscard]] auto landing_debug_lines(std::vector<std::string> const &argv,
                                        std::vector<std::string> const &env)
   -> std::vector<std::string>;

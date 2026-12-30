@@ -637,10 +637,7 @@ suite shipkit_tests = [] {
                  "--header=" + token,
                  "https://user:" + hidden + "@example.com/repo",
                  "SSH_AUTH_SOCK=/run/" + hidden,
-                 "http.extraHeader=Authorization: Basic " + hidden,
-                 "cd repo && API_KEY=\"" + hidden + " " + hidden + "\" run",
-                 "(X1+=" + hidden + ")",
-                 "--color=never"};
+                 "http.extraHeader=Authorization: Basic " + hidden};
     auto logged = [&](bool landing, std::optional<std::string> level) {
       ScopedEnv log("SHIPKIT_LOG", std::move(level));
       std::ostringstream captured;
@@ -654,8 +651,9 @@ suite shipkit_tests = [] {
     expect(text.contains("landing argv: true <redacted>")) << text;
     expect(text.contains("SSH_AUTH_SOCK=<hidden>")) << text;
     auto const shell = shipkit::util::join(
-      shipkit::landing_debug_lines({"sh", "-c", spec.argv[6], spec.argv[7], spec.argv[8]}, {}), "");
-    expect(shell.contains("sh -c cd repo && API_KEY=<hidden> (X1=<hidden> --color=never")) << shell;
+      shipkit::landing_debug_lines({"sh", "-c", "KEY=" + hidden + " run --key " + hidden}, {}),
+      "\n");
+    expect(shell.contains("landing argv: sh -c <hidden>\n")) << shell;
     expect(!shell.contains(hidden)) << shell;
     expect(text.contains("MISE_DATA_DIR") && text.contains("PLAN_ID")) << text;
     expect(!text.contains(hidden) && !text.contains(token));
