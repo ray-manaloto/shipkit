@@ -146,6 +146,10 @@ local const fastSteps: Mapping<String, Step | Group> = (picked) {
 steps = fastSteps
 
 hooks {
+  // Run only after Clang has produced the compilation database.
+  ["cpp-analyze"] {
+    steps = helpers.pick(new Listing { "clang-tidy" })
+  }
   ["pre-commit"] {
     fix = true
     stash = "git"

@@ -100,3 +100,8 @@ cmake --workflow --preset gcc16-debug
 cmake --workflow --preset clang23-debug
 hk check --all
 ```
+
+Run `mise run cpp:analyze` on Linux or macOS with Clang 23, clang-tidy and jq on
+`PATH`. It builds and tests `clang23-debug` for the host, then passes its
+compilation database to the pinned hk-config clang-tidy step. The analysis
+command fails on findings. The quick checks run independently of the build.

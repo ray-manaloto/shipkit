@@ -1,4 +1,4 @@
-# Toolchain wrapper for host-neutral presets (gcc16-debug): choose the vcpkg triplet of this host,
+# Toolchain wrapper for gcc16-debug and clang23-debug: choose the vcpkg triplet of this host,
 # <arch>-<os>-<SHIPKIT_COMPILER>, then load the vcpkg toolchain. Explicit per-platform presets
 # (linux-x64-gcc16-debug, ...) set VCPKG_TARGET_TRIPLET themselves and keep using vcpkg.cmake directly.
 
