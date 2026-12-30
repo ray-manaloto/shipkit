@@ -169,6 +169,227 @@ test("a dispatch on this commit counts towards the same head limit", () => {
   assert.deepEqual(f.check(), { exhausted: true, pr: 66 });
 });
 
+// Replay the acquisition failure against real caller job lists.
+function caller(missing, passed, aggregates = [], skipped = []) {
+  const f = fixture();
+  f.env.AGGREGATES = JSON.stringify(aggregates);
+  f.env.SKIPPED = JSON.stringify(skipped);
+  f.job.name = missing;
+  const jobs = [f.job];
+  for (const [conclusion, names] of Object.entries({
+    success: passed,
+    failure: aggregates,
+    skipped,
+  })) {
+    for (const name of names) {
+      jobs.push({
+        id: jobs.length,
+        run_id: f.run.id,
+        run_attempt: f.run.run_attempt,
+        head_sha: f.run.head_sha,
+        status: "completed",
+        name,
+        conclusion,
+        steps: conclusion === "skipped" ? [] : [{ name: "Set up job" }],
+      });
+    }
+  }
+  f.attempt.jobs = jobs;
+  f.attempt.total_count = jobs.length;
+  return f;
+}
+
+function cppCore() {
+  // cpp-core 52817666532
+  return caller(
+    "build and test (p2996-debug)",
+    ["audit (verify_audit.py, lock check)", "hk check --all", "build and test (gcc16-debug)"],
+    ["ci"],
+  );
+}
+
+test("cpp-core: retry an unassigned build alongside its failed ci collector", () => {
+  cppCore().check(true);
+});
+
+test("a failed collector never excuses a separate test failure or an unrelated attempt", () => {
+  const f = cppCore();
+  f.attempt.jobs[2].conclusion = "failure";
+  f.check();
+  f.attempt.jobs[2].conclusion = "success";
+  f.attempt.jobs.at(-1).run_attempt++;
+  f.check();
+});
+
+test("a collector failing on its own or alongside a started cancellation cannot retry", () => {
+  const f = cppCore();
+  f.job.conclusion = "success";
+  f.check();
+  f.job.conclusion = "cancelled";
+  f.job.steps.push({ name: "Set up job" });
+  f.check();
+});
+
+test("an unassigned collector still needs acquisition evidence, even if it is the only cancellation", () => {
+  const f = caller("ci", ["audit (verify_audit.py, lock check)"]);
+  f.env.AGGREGATES = '["ci"]';
+  f.annotations.length = 0;
+  f.check();
+  f.annotations.push(...recorded.annotations);
+  f.check(true);
+});
+
+test("unknown, ambiguous or malformed aggregate names stop the listener", () => {
+  for (const change of [
+    (f) => (f.env.AGGREGATES = '["ci","CI"]'),
+    (f) => (f.env.AGGREGATES = '"ci"'),
+    (f) => (f.attempt.jobs[1].name = "ci"),
+  ]) {
+    const f = cppCore();
+    change(f);
+    assert.throws(f.check, /aggregate|JSON array/);
+    assert.deepEqual(f.writes, []);
+  }
+});
+
+test("dotfiles-v2 52819452918: both collectors can fail behind one missing pytest shard", () => {
+  const f = caller(
+    "Pytest shard 3",
+    [
+      "Changes",
+      "Lint and gates",
+      "Bootstrap Convergence",
+      "Pytest shard 1",
+      "Compose Config",
+      "Pytest shard 2",
+      "Pytest shard 4",
+      "Image Build (linux/arm64)",
+      "Image Build (linux/amd64)",
+      "Image Build Health",
+    ],
+    ["Lint, Gates, and Tests", "Image Build"],
+    ["Image Build (${{ matrix.platform }})", "Image Cache Leak Scan (${{ matrix.scope }})"],
+  );
+  f.env.AGGREGATES = '["Image Build"]';
+  f.check();
+  f.env.AGGREGATES = '["Lint, Gates, and Tests","Image Build"]';
+  f.check(true);
+});
+
+test("CI Check collects hk-config 52804774824 and renovate-config 52763653376 only by opt-in", () => {
+  for (const name of ["Lint", "Validate"]) {
+    const f = caller(name, [], ["CI Check"]);
+    delete f.env.AGGREGATES;
+    f.check();
+    f.env.AGGREGATES = '["CI Check"]';
+    f.check(true);
+  }
+});
+
+test("single jobs in skills, runner-proof-scratch and dotfiles-v2 are not collectors", () => {
+  // Runs 52814079730, 52417047501 and 52819452842 respectively.
+  for (const name of ["CI Check", "scratch-proof", "Verify actions.lock"]) {
+    const f = caller(name, []);
+    f.job.conclusion = "failure";
+    f.check();
+    f.job.conclusion = "cancelled";
+    f.check(true);
+  }
+});
+
+function publication(attempt, smoke = false) {
+  // The build names come from toolchains 52806490953. Downstream jobs
+  // in publish.yml skip when the build cannot produce all archives.
+  const mac = "Build and test darwin-arm64";
+  const skipped = [
+    "Stage local draft",
+    "Verify archives",
+    "Test verified Mac archive",
+    "Sign archives",
+    "Publish release",
+  ];
+  const passed = ["Build and test linux-amd64", "Build and test linux-arm64"];
+  if (smoke) passed.push(mac, "Verify archives");
+  const f = caller(
+    smoke ? "Test verified Mac archive" : mac,
+    passed,
+    [],
+    smoke ? [skipped[0], ...skipped.slice(3)] : skipped,
+  );
+  Object.assign(f.env, {
+    WORKFLOW: "publish.yml",
+    ALLOW_DISPATCH: "true",
+    SKIPPED: JSON.stringify(skipped),
+  });
+  Object.assign(f.run, {
+    event: "workflow_dispatch",
+    path: ".github/workflows/publish.yml",
+    head_branch: "main",
+    run_attempt: attempt,
+  });
+  Object.assign(f.live, f.run);
+  for (const job of f.attempt.jobs) job.run_attempt = attempt;
+  f.history.length = 0;
+  for (let i = 0; i <= 6; i++) {
+    f.history.push({
+      id: f.run.id - i,
+      run_number: f.run.run_number - i,
+      run_attempt: i ? 1 : attempt,
+    });
+  }
+  return f;
+}
+
+test("toolchains: the seventh publication on one commit gets its own six attempts", () => {
+  publication(1).check(true);
+  publication(5).check(true);
+});
+
+test("a manual run stops at its own sixth attempt, even without head history", () => {
+  const f = publication(6);
+  f.history.length = 0;
+  assert.deepEqual(f.check(), { exhausted: true, pr: 0 });
+  assert.deepEqual(publication(6).check(), { exhausted: true, pr: 0 });
+});
+
+test("a dispatch must match the live run identity and original branch", () => {
+  for (const change of [
+    { id: 1 },
+    { event: "push" },
+    { head_branch: "other" },
+    { workflow_id: 1 },
+  ]) {
+    const f = publication(1);
+    f.history.length = 1;
+    Object.assign(f.live, change);
+    f.check();
+  }
+});
+
+test("another publication cannot supersede this dispatch but a newer attempt still can", () => {
+  const f = publication(1);
+  f.history.push(f.newer);
+  f.live.run_attempt++;
+  f.check();
+  f.live.run_attempt--;
+  f.check(true);
+});
+
+test("exhausted publications on the same commit have separate, deduplicated issues", () => {
+  const issues = [];
+  const get = () => [issues];
+  const create = (path, data) => {
+    assert.equal(path, "issues");
+    const issue = { ...data, user: { id: 41898282 }, number: issues.length + 1 };
+    issues.push(issue);
+    return issue;
+  };
+  const { run } = publication(6);
+  for (const id of [run.id, run.id + 1, run.id]) report({ ...run, id }, 0, get, create);
+  assert.equal(issues.length, 2);
+  assert.match(issues[1].body, new RegExp("/runs/" + (run.id + 1)));
+});
+
 test("malformed skip input cannot authorize a partial name match", () => {
   const f = fixture();
   Object.assign(f.attempt.jobs[0], { conclusion: "skipped", name: "Verify" });
@@ -222,37 +443,9 @@ test("trial dispatch must be enabled and still at the original branch tip", () =
 });
 
 test("publish can skip its draft and dependent jobs, never a real failure or arbitrary skip", () => {
-  const skips = [
-    "Stage local draft",
-    "Verify archives",
-    "Test verified Mac archive",
-    "Sign archives",
-    "Publish release",
-  ];
   for (const smoke of [true, false]) {
-    const f = toolchains();
-    Object.assign(f.run, {
-      event: "workflow_dispatch",
-      path: ".github/workflows/publish.yml",
-      head_branch: "main",
-    });
-    Object.assign(f.live, f.run);
-    const skipped = smoke ? [skips[0], ...skips.slice(3)] : skips;
-    Object.assign(f.env, {
-      WORKFLOW: "publish.yml",
-      ALLOW_DISPATCH: "true",
-      SKIPPED: JSON.stringify(skips),
-    });
-    if (smoke) f.job.name = skips[2];
-    f.attempt.jobs.push(
-      ...skipped.map((name, i) => ({
-        id: i + 1,
-        name,
-        status: "completed",
-        conclusion: "skipped",
-      })),
-    );
-    f.attempt.total_count = f.attempt.jobs.length;
+    const f = publication(1, smoke);
+    f.history.length = 1;
     const last = f.attempt.jobs.at(-1);
     last.name = "unexpected";
     f.check();

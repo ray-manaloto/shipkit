@@ -39,7 +39,9 @@ export function unassigned(job, get) {
   );
 }
 
-function canRetry(run, skipped, get) {
+function canRetry(run, env, get) {
+  const skipped = names(env.SKIPPED);
+  const aggregates = names(env.AGGREGATES);
   const { jobs, total_count } = get(
     `actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`,
   );
@@ -51,27 +53,39 @@ function canRetry(run, skipped, get) {
     "Incomplete job list. Refusing to retry.",
   );
 
-  // GitHub reruns ALL unsuccessful jobs and their dependents. Permit only
-  // explicitly named skips (e.g. the draft and downstream release jobs).
-  const pending = jobs.filter(
-    (job) =>
-      job.conclusion !== "success" && !(job.conclusion === "skipped" && skipped.includes(job.name)),
-  );
-  return (
-    pending.length &&
-    pending.every(
-      (job) =>
-        job.run_id === run.id &&
-        job.run_attempt === run.run_attempt &&
-        job.head_sha === run.head_sha &&
-        unassigned(job, get),
+  for (const name of aggregates) {
+    assert(
+      jobs.filter((job) => job.name === name).length === 1,
+      `Expected exactly one aggregate job named ${JSON.stringify(name)}`,
+    );
+  }
+
+  // GitHub reruns all failed jobs and their dependents. An always() gate
+  // can fail because a prerequisite got no runner. It cannot justify a retry.
+  let missingRunner = false;
+  for (const job of jobs) {
+    if (job.conclusion === "success") continue;
+    if (job.conclusion === "skipped" && skipped.includes(job.name)) continue;
+    if (
+      job.run_id !== run.id ||
+      job.run_attempt !== run.run_attempt ||
+      job.head_sha !== run.head_sha
     )
-  );
+      return false;
+    if (job.conclusion === "failure" && aggregates.includes(job.name)) continue;
+    if (!unassigned(job, get)) return false;
+    missingRunner = true;
+  }
+  return missingRunner;
 }
 
-// Reopening a PR can create a fresh run ID with run_attempt=1 on the same
-// commit. Count every attempt of this workflow on that head, even across IDs.
 function attempts(run, get) {
+  // Separate publications can use the same recipe commit with different
+  // dispatch inputs. Only a newer attempt of this run can supersede it.
+  if (run.event === "workflow_dispatch") return run.run_attempt;
+
+  // Reopening a PR can create a fresh run ID with run_attempt=1 on the same
+  // commit. Count every attempt of this workflow on that head, even across IDs.
   const { workflow_runs: runs, total_count } = get(
     `actions/workflows/${run.workflow_id}/runs?head_sha=${run.head_sha}&per_page=100`,
   );
@@ -163,7 +177,7 @@ export function retry(run, env, get, post) {
   const recover = isPr && run.conclusion === "success" && group;
   if (!recover) {
     if (!["failure", "cancelled"].includes(run.conclusion)) return;
-    if (!canRetry(run, names(env.SKIPPED), get)) return;
+    if (!canRetry(run, env, get)) return;
   }
 
   // Re-read the run and head after classification. Late deliveries, a
@@ -173,6 +187,10 @@ export function retry(run, env, get, post) {
   const root = `actions/runs/${run.id}`;
   const live = get(root);
   if (
+    live.id !== run.id ||
+    live.workflow_id !== run.workflow_id ||
+    live.event !== run.event ||
+    live.head_branch !== run.head_branch ||
     live.status !== "completed" ||
     live.run_attempt !== run.run_attempt ||
     live.conclusion !== run.conclusion ||
@@ -220,7 +238,11 @@ export function retry(run, env, get, post) {
 // The board imports open repository issues. A separate job holds only
 // issues:write, and a redelivered completion can repair a missing comment.
 export function report(run, pr, get, write) {
-  const title = `No hosted runner after ${MAX_ATTEMPTS} attempts (workflow ${run.workflow_id}, ${run.head_sha})`;
+  const scope =
+    run.event === "workflow_dispatch"
+      ? `run ${run.id}`
+      : `workflow ${run.workflow_id}, ${run.head_sha}`;
+  const title = `No hosted runner after ${MAX_ATTEMPTS} attempts (${scope})`;
   const url = `https://github.com/${run.head_repository.full_name}/actions/runs/${run.id}`;
   const byActions = (item) => item.user?.id === 41898282;
   const list = (route) => get(route, "--paginate", "--slurp").flat();

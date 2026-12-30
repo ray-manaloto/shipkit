@@ -46,15 +46,21 @@ It calls the [shared workflow](.github/workflows/retry-unassigned.yml) without c
 code or downloading artifacts. Only the retry job has `actions: write`. It checks the current
 attempt, the open PR or `main` tip and every unsuccessful job. It asks GitHub to rerun failed
 jobs only for cancellations with zero steps, no assigned runner and GitHub's hosted runner
-acquisition error. A test failure stops the retry. Six attempts of the workflow on the same
-commit, including new run IDs, exhaust the budget. A separate job opens one issue for the task
-board and links it on the PR. A later exhaustion after closure reopens that same issue.
+acquisition error. A test failure stops the retry. For PRs and pushes, the six-attempt limit
+counts every run of the workflow on that commit across triggers. Each manual dispatch has its own six
+attempts because different publications can use the same commit. A separate job opens one
+tracking issue per exhausted head or dispatch and links it on the PR when applicable.
+A later exhaustion after closure reopens that same issue.
 
 To adopt this policy, copy the listener and pin its `uses` to
 `ray-manaloto/shipkit/.github/workflows/retry-unassigned.yml@<commit-on-main>`. Match
 `workflows` to the CI name and `workflow` to its filename (default `ci.yml`). Set
 `allow_dispatch` for manual runs and `skipped` to a JSON list of intentional skips if needed.
-GitHub also reruns dependent jobs. Check the workflow's dependencies before enabling retries.
+For a final `if: always()` job that fails when a prerequisite was cancelled, pass its exact
+display name in `aggregates`, for example `aggregates: '["ci"]'`. Each listed name must
+match exactly one job. A failed collector is allowed only alongside a verified unassigned
+job. Never list a build or test job. GitHub reruns failed jobs and their dependents, so check
+that they can still use the outputs of successful jobs from the previous attempt.
 If CI cancels earlier runs by ref, [give reruns their own concurrency group](.github/workflows/ci.yml)
 so a late retry cannot cancel the checks for a newer commit.
 
