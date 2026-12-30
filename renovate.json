@@ -5,6 +5,20 @@
   "lockFileMaintenance": {
     "automerge": false
   },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "The github-actions manager reads the mise version of jdx/mise-action, but not of its upgrade action. The preset's mise group updates this one together with the others.",
+      "managerFilePatterns": ["/^\\.github/workflows/mise-upgrade\\.yml$/"],
+      "matchStrings": [
+        "uses: jdx/mise-action/upgrade@[^\\n]*\\n(?:(?: {8}[^\\n]*)?\\n)*? {10}version: (?<currentValue>[^\\s]+)"
+      ],
+      "depNameTemplate": "mise",
+      "packageNameTemplate": "jdx/mise",
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^v(?<version>.+)$"
+    }
+  ],
   "packageRules": [
     {
       "description": "shipkit's CI is a release gate, not a merge queue: every update waits for the local checks and a manual merge. The preset's :automergeMinor and :automergeDigest rules would override the top-level automerge:false, so this catch-all rule restates it.",
