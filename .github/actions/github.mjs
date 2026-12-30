@@ -13,11 +13,12 @@ export function gh(token, args, input) {
 }
 
 export function get(route, ...flags) {
-  return JSON.parse(gh(GH_TOKEN, ["api", `repos/${repo}/${route}`, ...flags]));
+  const endpoint = route === "graphql" ? route : `repos/${repo}/${route}`;
+  return JSON.parse(gh(GH_TOKEN, ["api", endpoint, ...flags]));
 }
 
-export function post(route, body) {
-  const args = ["api", "--method", "POST", `repos/${repo}/${route}`];
+export function write(route, body, method = "POST") {
+  const args = ["api", "--method", method, `repos/${repo}/${route}`];
   if (body) args.push("--input", "-");
   const result = gh(GH_TOKEN, args, JSON.stringify(body));
   if (result.trim()) return JSON.parse(result);

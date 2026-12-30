@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { unassigned } from "../retry-unassigned/policy.mjs";
+import { canRecover, unassigned } from "../retry-unassigned/policy.mjs";
 
 function names(value) {
   const list = JSON.parse(value);
@@ -13,13 +13,15 @@ function names(value) {
 // The App's push preserves auto-merge. Re-read the PR on each side of publication.
 export function decide(
   phase,
-  { GITHUB_REPOSITORY: repo, GROUP, APP_SLUG, PINS, CHECKS, RECOVER_SHA },
+  { GITHUB_REPOSITORY: repo, GROUP, APP_SLUG, PINS, CHECKS, RECOVER_SHA, RETRY_UNASSIGNED },
   get,
   merge,
 ) {
   assert(phase === "disarm" || phase === "arm", "Unknown phase");
   const pins = names(PINS),
     checks = names(CHECKS);
+  const retries = RETRY_UNASSIGNED === "true";
+  assert(!RECOVER_SHA || (retries && phase === "arm"), "Recovery requires the retry listener");
   assert(APP_SLUG === "ray-manaloto-mise-upgrade", "Unexpected upgrade App");
   assert(/^vcpkg-[a-z0-9]+(-[a-z0-9]+)*$/.test(GROUP), "Unexpected group");
   const branch = "mise/upgrade-" + GROUP;
@@ -103,7 +105,12 @@ export function decide(
     )
       continue;
     // The verified main rules still require the restarted check to pass.
-    if (run.conclusion === "cancelled" && run.head_sha === sha && Number.isSafeInteger(run.id)) {
+    if (
+      retries &&
+      run.conclusion === "cancelled" &&
+      run.head_sha === sha &&
+      Number.isSafeInteger(run.id)
+    ) {
       const job = get(`actions/jobs/${run.id}`);
       if (
         job.id === run.id &&
@@ -115,5 +122,6 @@ export function decide(
     }
     assert.fail("Check did not pass: " + run.name);
   }
+  if (RECOVER_SHA && !canRecover(pr, get)) return;
   merge(number, "--auto", "--squash", "--match-head-commit", sha);
 }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { appendFileSync, readFileSync } from "node:fs";
-import { get, post } from "../github.mjs";
+import { get, write } from "../github.mjs";
 import { report, retry } from "./policy.mjs";
 
 const env = process.env;
@@ -11,12 +11,12 @@ assert.equal(run.head_repository.full_name, env.GITHUB_REPOSITORY);
 if (env.REPORT_PR) {
   const pr = Number(env.REPORT_PR);
   assert(Number.isSafeInteger(pr) && pr >= 0);
-  report(run, pr, get, post);
+  report(run, pr, get, write);
   console.error("::error::Hosted runner attempt limit reached. See the tracking issue.");
   process.exitCode = 1;
 } else {
   const result = retry(run, env, get, (route, data) => {
-    post(route, data);
+    write(route, data);
     console.log(`Requested ${route} for run ${run.id}, attempt ${run.run_attempt}.`);
   });
   if (result?.exhausted) appendFileSync(env.GITHUB_OUTPUT, `exhausted=true\npr=${result.pr}\n`);

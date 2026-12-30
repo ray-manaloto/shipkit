@@ -101,6 +101,40 @@ function attempts(run, get) {
   return same.reduce((sum, r) => sum + r.run_attempt, 0);
 }
 
+// A null auto_merge also describes a deliberate hold. Check this before
+// dispatch and again just before arming, using pull-requests: read.
+export function canRecover(pr, get) {
+  const query = `query($id: ID!) {
+    node(id: $id) {
+      ... on PullRequest {
+        headRefOid state isDraft autoMergeRequest { enabledAt }
+        timelineItems(last: 1, itemTypes: [AUTO_MERGE_ENABLED_EVENT, AUTO_MERGE_DISABLED_EVENT]) {
+          nodes { __typename ... on AutoMergeDisabledEvent { actor { ... on Bot { id } } } }
+        }
+      }
+    }
+  }`;
+  const { node } = get("graphql", "-f", `query=${query}`, "-f", `id=${pr.node_id}`).data;
+  if (
+    node.headRefOid !== pr.head.sha ||
+    node.state !== "OPEN" ||
+    node.isDraft !== false ||
+    node.autoMergeRequest !== null
+  )
+    return false;
+  const { nodes } = node.timelineItems;
+  if (!Array.isArray(nodes)) return false;
+  // An upgrade can disarm its own previous tip before publishing a new one.
+  // REST and GraphQL spell bot logins differently but share the node ID.
+  return (
+    nodes.length === 0 ||
+    (nodes.length === 1 &&
+      nodes[0]?.__typename === "AutoMergeDisabledEvent" &&
+      typeof pr.user.node_id === "string" &&
+      nodes[0].actor?.id === pr.user.node_id)
+  );
+}
+
 export function retry(run, env, get, post) {
   const repo = env.GITHUB_REPOSITORY;
   if (
@@ -169,7 +203,8 @@ export function retry(run, env, get, post) {
       pr.user.type !== "Bot" ||
       pr.user.login !== "ray-manaloto-mise-upgrade[bot]" ||
       pr.base.repo.full_name !== repo ||
-      pr.base.ref !== "main"
+      pr.base.ref !== "main" ||
+      !canRecover(pr, get)
     )
       return;
     post("actions/workflows/mise-upgrade.yml/dispatches", {
@@ -184,7 +219,7 @@ export function retry(run, env, get, post) {
 
 // The board imports open repository issues. A separate job holds only
 // issues:write, and a redelivered completion can repair a missing comment.
-export function report(run, pr, get, post) {
+export function report(run, pr, get, write) {
   const title = `No hosted runner after ${MAX_ATTEMPTS} attempts (workflow ${run.workflow_id}, ${run.head_sha})`;
   const url = `https://github.com/${run.head_repository.full_name}/actions/runs/${run.id}`;
   const byActions = (item) => item.user?.id === 41898282;
@@ -194,14 +229,18 @@ export function report(run, pr, get, post) {
   );
   const issue =
     existing ??
-    post("issues", {
+    write("issues", {
       title,
       body: `[CI run](${url})${pr ? " on #" + pr : ""} could not acquire a hosted runner. Check capacity and the current head before retrying the unassigned jobs manually.`,
     });
+  // A manual retry may exhaust the same head again after the issue was
+  // closed. Redelivering an older completion must respect that closure.
+  if (issue.state === "closed" && Date.parse(run.updated_at) > Date.parse(issue.closed_at))
+    write(`issues/${issue.number}`, { state: "open" }, "PATCH");
   if (pr) {
     const body = `Automatic restarts stopped at the ${MAX_ATTEMPTS}-attempt limit for ${run.head_sha}. See #${issue.number} for the run and next steps.`;
     const route = `issues/${pr}/comments`;
     if (!list(route + "?per_page=100").some((c) => byActions(c) && c.body === body))
-      post(route, { body });
+      write(route, { body });
   }
 }

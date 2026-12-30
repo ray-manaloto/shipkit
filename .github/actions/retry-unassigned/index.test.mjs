@@ -16,6 +16,7 @@ function fixture() {
   const job = attempt.jobs.find((j) => j.id === recorded.check.id);
   const live = { ...run };
   const branch = { commit: { sha: run.head_sha } };
+  const timeline = { nodes: [] };
   const writes = [];
   const post = (...args) => writes.push(args);
   function get(path) {
@@ -29,6 +30,18 @@ function fixture() {
       };
     if (path === root) return live;
     if (path === `pulls/${pull.number}`) return pull;
+    if (path === "graphql")
+      return {
+        data: {
+          node: {
+            headRefOid: pull.head.sha,
+            state: "OPEN",
+            isDraft: false,
+            autoMergeRequest: null,
+            timelineItems: timeline,
+          },
+        },
+      };
     if (path === "branches/main" || path === "branches/wt%2Fdarwin-stage1-trial") return branch;
     assert.fail("Unexpected GET " + path);
   }
@@ -48,6 +61,7 @@ function fixture() {
     job,
     live,
     branch,
+    timeline,
     get,
     post,
     writes,
@@ -258,8 +272,9 @@ function upgrade() {
   f.run.head_branch = f.live.head_branch = f.pull.head.ref = "mise/upgrade-vcpkg-ut";
   f.run.conclusion = f.live.conclusion = "success";
   f.pull.auto_merge = null;
+  f.pull.node_id = "test-pr";
   f.pull.base = { ref: "main", repo: f.pull.head.repo };
-  f.pull.user = { type: "Bot", login: "ray-manaloto-mise-upgrade[bot]" };
+  f.pull.user = { type: "Bot", login: "ray-manaloto-mise-upgrade[bot]", node_id: "upgrade-bot" };
   return f;
 }
 
@@ -283,6 +298,13 @@ test("only a live, unarmed upgrade App PR gets a recovery dispatch", () => {
     (f) => (f.pull.user.login = "other[bot]"),
     (f) => (f.pull.base.ref = "other"),
     (f) => (f.pull.auto_merge = {}),
+    (f) =>
+      f.timeline.nodes.push({
+        __typename: "AutoMergeDisabledEvent",
+        actor: {},
+      }),
+    (f) => f.timeline.nodes.push({ __typename: "AutoMergeDisabledEvent", actor: null }),
+    (f) => f.timeline.nodes.push({ __typename: "AutoMergeEnabledEvent" }),
     (f) => (f.pull.head.sha = "d".repeat(40)),
     (f) => (f.pull.state = "closed"),
     (f) => f.live.run_attempt++,
@@ -291,6 +313,35 @@ test("only a live, unarmed upgrade App PR gets a recovery dispatch", () => {
     const f = upgrade();
     change(f);
     f.check();
+  }
+});
+
+test("the upgrade App can recover after its own disarm", () => {
+  const f = upgrade();
+  f.timeline.nodes.push({
+    __typename: "AutoMergeDisabledEvent",
+    actor: { id: f.pull.user.node_id },
+  });
+  retry(f.run, f.env, f.get, f.post);
+  assert.equal(f.writes.length, 1);
+});
+
+test("recovery refuses an incomplete timeline or a changed PR on the final read", () => {
+  for (const change of [
+    { headRefOid: "0".repeat(40) },
+    { state: "CLOSED" },
+    { isDraft: true },
+    { autoMergeRequest: {} },
+    { timelineItems: { nodes: "" } },
+  ]) {
+    const f = upgrade();
+    const get = (path, ...args) => {
+      const response = f.get(path, ...args);
+      if (path === "graphql") Object.assign(response.data.node, change);
+      return response;
+    };
+    retry(f.run, f.env, get, f.post);
+    assert.deepEqual(f.writes, []);
   }
 });
 
@@ -303,7 +354,12 @@ test("the limit opens one issue for the board and links it on the PR, even on re
     if (route.startsWith("issues/66/comments?")) return [[{ user: null }], comments];
     assert.fail(route);
   };
-  const post = (route, data) => {
+  const post = (route, data, method) => {
+    if (route === "issues/81") {
+      assert.equal(method, "PATCH");
+      assert.equal(issues[0].state, "closed");
+      return Object.assign(issues[0], data);
+    }
     const item = { ...data, user: { id: 41898282 }, number: 81 };
     if (route === "issues") issues.push(item);
     else if (route === "issues/66/comments") comments.push(item);
@@ -317,6 +373,15 @@ test("the limit opens one issue for the board and links it on the PR, even on re
   assert.match(issues[0].body, /52777683116/);
   assert.match(comments[0].body, /#81/);
   report({ ...recorded.run, id: 52780661764 }, 66, get, post);
+  assert.equal(issues.length, 1);
+  assert.equal(comments.length, 1);
+  Object.assign(issues[0], { state: "closed", closed_at: "2026-12-30T15:30:00Z" });
+  report({ ...recorded.run, updated_at: "2026-12-30T15:25:51Z" }, 66, get, post);
+  assert.equal(issues[0].state, "closed");
+  const later = { ...recorded.run, run_attempt: 2, updated_at: "2026-12-30T16:00:00Z" };
+  report(later, 66, get, post);
+  report(later, 66, get, post);
+  assert.equal(issues[0].state, "open");
   assert.equal(issues.length, 1);
   assert.equal(comments.length, 1);
   report({ ...recorded.run, event: "push", head_sha: "c".repeat(40) }, 0, get, post);

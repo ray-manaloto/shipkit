@@ -16,6 +16,10 @@ on:
         type: string
   workflow_call:
     inputs:
+      retry_unassigned:
+        description: The caller has installed the shared retry listener for this group
+        type: boolean
+        default: false
       recover_sha:
         description: Forward the caller's recovery dispatch for this exact head
         type: string
@@ -40,7 +44,7 @@ jobs:
     # Serialize every writer of the same branch, including reusable calls.
     concurrency:
       group: mise-upgrade-${{ matrix.group }}
-      cancel-in-progress: false
+      queue: max
     if: >-
       ${{ github.repository_owner == 'ray-manaloto' && !github.event.repository.fork &&
         github.ref == 'refs/heads/main' &&
@@ -103,6 +107,7 @@ jobs:
         uses: $/.github/actions/vcpkg-merge
         env:
           PHASE: arm
+          RETRY_UNASSIGNED: ${{ !inputs.provider || inputs.retry_unassigned }}
           RECOVER_SHA: ${{ inputs.recover_sha }}
           APP_SLUG: ${{ steps.app.outputs.app-slug }}
           APP_TOKEN: ${{ steps.app.outputs.token }}

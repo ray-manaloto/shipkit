@@ -46,7 +46,7 @@ attempt, the open PR or `main` tip and every unsuccessful job. It asks GitHub to
 jobs only for cancellations with zero steps, no assigned runner and GitHub's hosted runner
 acquisition error. A test failure stops the retry. Six attempts of the workflow on the same
 commit, including new run IDs, exhaust the budget. A separate job opens one issue for the task
-board and links it on the PR.
+board and links it on the PR. A later exhaustion after closure reopens that same issue.
 
 To adopt this policy, copy the listener and pin its `uses` to
 `ray-manaloto/shipkit/.github/workflows/retry-unassigned.yml@<commit-on-main>`. Match
@@ -58,8 +58,10 @@ Omit `upgrade_groups` unless the upgrade workflow supports `recover_sha`. For th
 an unassigned required check can wait with auto-merge armed. GitHub still requires the restarted
 check to pass. If CI passes with an unarmed App PR, the listener dispatches `mise-upgrade.yml`
 on `main` with that exact head. The guard verifies the PR again without publishing or disarming
-it. A reusable upgrade caller must forward `recover_sha` and grant `actions: read` to inspect
-cancelled jobs.
+it. Recovery respects a maintainer disabling auto-merge. It checks the last auto-merge event
+before dispatch and again before arming. A reusable upgrade caller must set `retry_unassigned`
+to `true` for the covered groups, forward `recover_sha` and grant `actions: read` to inspect
+cancelled jobs. Other upgrade callers still stop on a cancellation.
 
 ## Worktree location
 

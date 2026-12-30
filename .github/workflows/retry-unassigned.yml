@@ -25,7 +25,8 @@ permissions: {}
 
 concurrency:
   group: hosted-retry-${{ github.event.workflow_run.workflow_id }}-${{ github.event.workflow_run.head_sha }}
-  cancel-in-progress: false
+  # Serialize the budget without evicting pending completions from other triggers.
+  queue: max
 
 jobs:
   retry:

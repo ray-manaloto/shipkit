@@ -19,12 +19,13 @@ const settings = {
 function fixture(sha = next) {
   const pr = {
     number: 42,
+    node_id: "test-pr",
     state: "open",
     draft: false,
     auto_merge: null,
     commits: 1,
     changed_files: 2,
-    user: { type: "Bot", login: settings.APP_SLUG + "[bot]" },
+    user: { type: "Bot", login: settings.APP_SLUG + "[bot]", node_id: "upgrade-bot" },
     head: { repo: { full_name: repo }, ref: branch, sha },
     base: { repo: { full_name: repo }, ref: "main" },
   };
@@ -49,7 +50,20 @@ function fixture(sha = next) {
     conclusion: "success",
   }));
   const writes = [];
+  const timeline = { nodes: [] };
   function get(route) {
+    if (route === "graphql")
+      return {
+        data: {
+          node: {
+            headRefOid: pr.head.sha,
+            state: "OPEN",
+            isDraft: pr.draft,
+            autoMergeRequest: pr.auto_merge,
+            timelineItems: timeline,
+          },
+        },
+      };
     if (route.startsWith("pulls?")) return [pr];
     if (route === "pulls/42") return structuredClone(pr);
     if (route.startsWith("rules/branches/main")) return rules;
@@ -68,6 +82,7 @@ function fixture(sha = next) {
     required,
     checks,
     writes,
+    timeline,
     get,
     merge,
     run: (phase) => decide(phase, settings, get, merge),
@@ -181,13 +196,17 @@ test("GitHub waits for pending checks only under the verified main rules", () =>
 
 // Replay the check, job and annotations of shipkit #66 on an otherwise
 // eligible upgrade PR. The real PR was an agent PR and must never be armed.
-function cancellation() {
+function cancellation(enabled = "true") {
   const { check, attempt, annotations } = structuredClone(recorded);
   const job = attempt.jobs.find((j) => j.id === check.id);
   const f = fixture(check.head_sha);
   f.required[1].context = check.name;
   f.checks[1] = check;
-  const env = { ...settings, CHECKS: JSON.stringify(["build", check.name]) };
+  const env = {
+    ...settings,
+    CHECKS: JSON.stringify(["build", check.name]),
+    RETRY_UNASSIGNED: enabled,
+  };
   const get = (route, ...flags) => {
     if (route === `actions/jobs/${recorded.check.id}`) return job;
     if (route === `check-runs/${recorded.check.id}/annotations`) return annotations;
@@ -204,9 +223,23 @@ test("GitHub can wait for unassigned job 163358268923 on run 52777683116", () =>
   ]);
 });
 
+test("an upgrade caller without a retry listener must still reject a cancellation", () => {
+  const f = cancellation("false");
+  assert.throws(f.arm, /Check did not pass/);
+  assert.deepEqual(f.writes, []);
+});
+
+test("recovery respects a maintainer disabling auto-merge after dispatch", () => {
+  const f = fixture();
+  f.timeline.nodes.push({ __typename: "AutoMergeDisabledEvent", actor: {} });
+  decide("arm", { ...settings, RECOVER_SHA: next, RETRY_UNASSIGNED: "true" }, f.get, f.merge);
+  assert.deepEqual(f.writes, []);
+});
+
 test("recovery rechecks the App and the tip, leaving newer or already armed PRs alone", () => {
   const f = fixture();
-  const recover = (sha) => decide("arm", { ...settings, RECOVER_SHA: sha }, f.get, f.merge);
+  const recover = (sha) =>
+    decide("arm", { ...settings, RECOVER_SHA: sha, RETRY_UNASSIGNED: "true" }, f.get, f.merge);
   recover(old);
   assert.deepEqual(f.writes, []);
   f.pr.user.login = "other[bot]";
