@@ -50,6 +50,14 @@ local const tombiGroup = picked["tombi"] as Group
 local const typosStep = picked["typos"] as Step
 
 local const fastSteps: Mapping<String, Step | Group> = (picked) {
+  ["ai-pr-caller"] = new Step {
+    // Bind the lint exceptions to the caller that checks both PR author and sender.
+    check =
+      #"""
+      echo 'D343 allows @main and one optional secret in ai-pr.yml at lines 29 and 32 through 2027-12-31.'
+      test "$(git hash-object --no-filters .github/workflows/ai-pr.yml)" = cfe2b2ff3e4e6bbf65beab3a7a74f0620bcba605
+      """#
+  }
   ["clang-format"] = (Builtins.clang_format) {
     glob = cxxGlob
     exclude = buildExcludes
