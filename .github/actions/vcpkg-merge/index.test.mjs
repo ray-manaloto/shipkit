@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { decide } from "./policy.mjs";
+import recorded from "../retry-unassigned/shipkit.json" with { type: "json" };
 
 const old = "a".repeat(40),
   next = "b".repeat(40),
@@ -15,7 +16,7 @@ const settings = {
   APP_SLUG: "ray-manaloto-mise-upgrade",
 };
 
-function fixture() {
+function fixture(sha = next) {
   const pr = {
     number: 42,
     state: "open",
@@ -24,11 +25,11 @@ function fixture() {
     commits: 1,
     changed_files: 2,
     user: { type: "Bot", login: settings.APP_SLUG + "[bot]" },
-    head: { repo: { full_name: repo }, ref: branch, sha: next },
+    head: { repo: { full_name: repo }, ref: branch, sha },
     base: { repo: { full_name: repo }, ref: "main" },
   };
   const tip = {
-    sha: next,
+    sha,
     parents: [{ sha: old }],
     commit: {
       tree: { sha: tree },
@@ -52,8 +53,8 @@ function fixture() {
     if (route.startsWith("pulls?")) return [pr];
     if (route === "pulls/42") return structuredClone(pr);
     if (route.startsWith("rules/branches/main")) return rules;
-    if (route === `commits/${next}`) return tip;
-    if (route.startsWith(`commits/${next}/check-runs`))
+    if (route === `commits/${sha}`) return tip;
+    if (route.startsWith(`commits/${sha}/check-runs`))
       return [{ total_count: 2, check_runs: checks }];
     assert.fail("Unexpected GET " + route);
   }
@@ -177,6 +178,66 @@ test("GitHub waits for pending checks only under the verified main rules", () =>
   f.run("arm");
   assert.deepEqual(f.writes, [[42, "--auto", "--squash", "--match-head-commit", next]]);
 });
+
+// Replay the check, job and annotations of shipkit #66 on an otherwise
+// eligible upgrade PR. The real PR was an agent PR and must never be armed.
+function cancellation() {
+  const { check, attempt, annotations } = structuredClone(recorded);
+  const job = attempt.jobs.find((j) => j.id === check.id);
+  const f = fixture(check.head_sha);
+  f.required[1].context = check.name;
+  f.checks[1] = check;
+  const env = { ...settings, CHECKS: JSON.stringify(["build", check.name]) };
+  const get = (route, ...flags) => {
+    if (route === `actions/jobs/${recorded.check.id}`) return job;
+    if (route === `check-runs/${recorded.check.id}/annotations`) return annotations;
+    return f.get(route, ...flags);
+  };
+  return { ...f, check, job, annotations, arm: () => decide("arm", env, get, f.merge) };
+}
+
+test("GitHub can wait for unassigned job 163358268923 on run 52777683116", () => {
+  const f = cancellation();
+  f.arm();
+  assert.deepEqual(f.writes, [
+    [42, "--auto", "--squash", "--match-head-commit", recorded.run.head_sha],
+  ]);
+});
+
+test("recovery rechecks the App and the tip, leaving newer or already armed PRs alone", () => {
+  const f = fixture();
+  const recover = (sha) => decide("arm", { ...settings, RECOVER_SHA: sha }, f.get, f.merge);
+  recover(old);
+  assert.deepEqual(f.writes, []);
+  f.pr.user.login = "other[bot]";
+  assert.throws(() => recover(next), /origin/);
+  f.pr.user.login = settings.APP_SLUG + "[bot]";
+  f.checks[0].conclusion = "failure";
+  assert.throws(() => recover(next), /Check did not pass/);
+  f.checks[0].conclusion = "success";
+  recover(next);
+  recover(next);
+  assert.deepEqual(f.writes, [[42, "--auto", "--squash", "--match-head-commit", next]]);
+});
+
+for (const [name, change] of Object.entries({
+  "step ran": (f) => f.job.steps.push({ name: "Set up job" }),
+  "runner assigned": (f) => (f.job.runner_id = 1),
+  "job failed": (f) => (f.job.conclusion = "failure"),
+  "capacity notice alone": (f) => f.annotations.shift(),
+  "unrelated job": (f) => f.job.id++,
+  "another head": (f) => (f.job.head_sha = old),
+  "another check": (f) => (f.job.name = "other"),
+  "failed sibling": (f) => (f.checks[0].conclusion = "failure"),
+  "missing rule": (f) => f.required.pop(),
+})) {
+  test("cancelled check still blocks auto-merge: " + name, () => {
+    const f = cancellation();
+    change(f);
+    assert.throws(f.arm);
+    assert.deepEqual(f.writes, []);
+  });
+}
 
 test("read beyond 100 checks and refuse a red required check on page two", () => {
   const f = fixture();

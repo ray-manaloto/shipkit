@@ -37,6 +37,30 @@ plus JSON arrays of allowed `pins` and required `checks`. Bind trust to the call
 workflow. A failed update stays open on the task board. The agent handling that PR should inspect
 the failed checks and fix the cause on `main` so the next run can retry.
 
+## Retrying unassigned hosted jobs
+
+The [CI listener](.github/workflows/retry-ci.yml) runs on the default branch when CI completes.
+It calls the [shared workflow](.github/workflows/retry-unassigned.yml) without checking out PR
+code or downloading artifacts. Only the retry job has `actions: write`. It checks the current
+attempt, the open PR or `main` tip and every unsuccessful job. It asks GitHub to rerun failed
+jobs only for cancellations with zero steps, no assigned runner and GitHub's hosted runner
+acquisition error. A test failure stops the retry. Six attempts of the workflow on the same
+commit, including new run IDs, exhaust the budget. A separate job opens one issue for the task
+board and links it on the PR.
+
+To adopt this policy, copy the listener and pin its `uses` to
+`ray-manaloto/shipkit/.github/workflows/retry-unassigned.yml@<commit-on-main>`. Match
+`workflows` to the CI name and `workflow` to its filename (default `ci.yml`). Set
+`allow_dispatch` for manual runs and `skipped` to a JSON list of intentional skips if needed.
+GitHub also reruns dependent jobs. Check the workflow's dependencies before enabling retries.
+
+Omit `upgrade_groups` unless the upgrade workflow supports `recover_sha`. For those groups,
+an unassigned required check can wait with auto-merge armed. GitHub still requires the restarted
+check to pass. If CI passes with an unarmed App PR, the listener dispatches `mise-upgrade.yml`
+on `main` with that exact head. The guard verifies the PR again without publishing or disarming
+it. A reusable upgrade caller must forward `recover_sha` and grant `actions: read` to inspect
+cancelled jobs.
+
 ## Worktree location
 
 By default `shipkit worktree new <slug>` creates the sibling `<parent>/<repo>-<slug>`. Declare a
