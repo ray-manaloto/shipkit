@@ -28,13 +28,13 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: mise-upgrade-${{ inputs.provider || 'shipkit' }}
-  cancel-in-progress: false
-
 jobs:
   upgrade:
     name: Check ${{ matrix.group }}
+    # Serialize every writer of the same branch, including reusable calls.
+    concurrency:
+      group: mise-upgrade-${{ matrix.group }}
+      cancel-in-progress: false
     if: >-
       ${{ github.repository_owner == 'ray-manaloto' && !github.event.repository.fork &&
         github.ref == 'refs/heads/main' &&
