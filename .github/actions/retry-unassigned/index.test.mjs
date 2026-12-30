@@ -462,6 +462,7 @@ test("publish can skip its draft and dependent jobs, never a real failure or arb
 function upgrade() {
   const f = fixture();
   f.env.UPGRADE_GROUPS = '["vcpkg-ut"]';
+  f.env.EXPECTED_APP_SLUG = "ray-manaloto-mise-upgrade";
   f.run.head_branch = f.live.head_branch = f.pull.head.ref = "mise/upgrade-vcpkg-ut";
   f.run.conclusion = f.live.conclusion = "success";
   f.pull.auto_merge = null;
@@ -485,9 +486,24 @@ test("green CI asks the upgrade workflow to arm the exact unarmed head, without 
   ]);
 });
 
+test("recovery requires the exact App configured by the caller", () => {
+  const f = upgrade();
+  f.pull.user.login = "tools-dependency-updater[bot]";
+  f.check();
+  f.env.EXPECTED_APP_SLUG = "";
+  assert.throws(() => retry(f.run, f.env, f.get, f.post), /App/);
+  assert.deepEqual(f.writes, []);
+  f.env.EXPECTED_APP_SLUG = "tools-dependency-updater";
+  retry(f.run, f.env, f.get, f.post);
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.writes[0][0], "actions/workflows/mise-upgrade.yml/dispatches");
+});
+
 test("only a live, unarmed upgrade App PR gets a recovery dispatch", () => {
   for (const change of [
     (f) => (f.env.UPGRADE_GROUPS = "[]"),
+    (f) => (f.env.EXPECTED_APP_SLUG = "tools-dependency-updater"),
+    (f) => (f.pull.user.type = "User"),
     (f) => (f.pull.user.login = "other[bot]"),
     (f) => (f.pull.base.ref = "other"),
     (f) => (f.pull.auto_merge = {}),

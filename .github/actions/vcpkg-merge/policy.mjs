@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { canRecover, unassigned } from "../retry-unassigned/policy.mjs";
+import { canRecover, unassigned, upgradeLogin } from "../retry-unassigned/policy.mjs";
 
 function names(value) {
   const list = JSON.parse(value);
@@ -13,7 +13,16 @@ function names(value) {
 // The App's push preserves auto-merge. Re-read the PR on each side of publication.
 export function decide(
   phase,
-  { GITHUB_REPOSITORY: repo, GROUP, APP_SLUG, PINS, CHECKS, RECOVER_SHA, RETRY_UNASSIGNED },
+  {
+    GITHUB_REPOSITORY: repo,
+    GROUP,
+    EXPECTED_APP_SLUG,
+    APP_SLUG,
+    PINS,
+    CHECKS,
+    RECOVER_SHA,
+    RETRY_UNASSIGNED,
+  },
   get,
   merge,
 ) {
@@ -22,7 +31,8 @@ export function decide(
     checks = names(CHECKS);
   const retries = RETRY_UNASSIGNED === "true";
   assert(!RECOVER_SHA || (retries && phase === "arm"), "Recovery requires the retry listener");
-  assert(APP_SLUG === "ray-manaloto-mise-upgrade", "Unexpected upgrade App");
+  const login = upgradeLogin(EXPECTED_APP_SLUG);
+  assert(APP_SLUG === EXPECTED_APP_SLUG, "Unexpected upgrade App");
   assert(/^vcpkg-[a-z0-9]+(-[a-z0-9]+)*$/.test(GROUP), "Unexpected group");
   const branch = "mise/upgrade-" + GROUP;
   const pulls = get(`pulls?state=open&head=${repo.split("/")[0]}:${branch}&per_page=2`);
@@ -39,7 +49,7 @@ export function decide(
       pr.head.repo.full_name === repo &&
       pr.head.ref === branch &&
       pr.user.type === "Bot" &&
-      pr.user.login === APP_SLUG + "[bot]",
+      pr.user.login === login,
     "Unexpected PR origin",
   );
 
