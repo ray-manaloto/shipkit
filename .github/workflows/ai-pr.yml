@@ -1,0 +1,32 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+# AI review of pull requests on the Claude credit. Advice only: it never blocks a merge.
+# The work happens in dotfiles-v2; how it works and how to add it: docs/ai-pr-review.md there.
+name: AI PR Review
+
+on:
+  pull_request_target: # zizmor: ignore[dangerous-triggers] The called workflow never checks out or runs PR code.
+    types: [opened, ready_for_review, synchronize]
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  review:
+    name: AI PR Review
+    if: >- # Skip only the upgrade bot's own pushes to its update PRs.
+      ${{ !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository &&
+      !(github.event.action == 'synchronize' && startsWith(github.event.pull_request.head.ref, 'mise/upgrade-') &&
+        github.event.pull_request.user.login == 'ray-manaloto-mise-upgrade[bot]' &&
+        github.event.sender.login == github.event.pull_request.user.login) }}
+    concurrency: # a new push replaces the review of the old one
+      group: ai-pr-review-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    permissions: # what any job of the called workflow asks for; each job there takes only its own part
+      contents: read
+      actions: read # only the fixer reads a log, but GitHub compares the lists before it starts anything
+      pull-requests: write # the one review comment
+      id-token: write # Anthropic sign-in requires the reusable workflow at @main.
+    uses: ray-manaloto/dotfiles-v2/.github/workflows/ai-pr-agent.yml@main # zizmor: ignore[unpinned-uses]
+    with: {mode: review}
+    # Empty until the project has an OpenAI key; then risky files get a second review.
+    secrets: {OPENAI_REVIEW_API_KEY: '${{ secrets.OPENAI_REVIEW_API_KEY }}'}
