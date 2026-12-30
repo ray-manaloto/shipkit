@@ -71,6 +71,14 @@
       }
     },
     {
+      "name": "gcc16-metrics",
+      "displayName": "GCC 16 debug with build metrics",
+      "inherits": "gcc16-debug",
+      "cacheVariables": {
+        "SHIPKIT_BUILD_METRICS": true
+      }
+    },
+    {
       "name": "gcc16-release",
       "displayName": "macOS GCC 16 release",
       "inherits": ["sk-macos", "sk-release", "sk-base"],
@@ -90,11 +98,36 @@
     },
     {
       "name": "clang23-debug",
-      "displayName": "macOS Clang 23 debug",
-      "inherits": ["sk-macos", "sk-debug", "sk-base"],
+      "displayName": "Clang 23 debug (host triplet: macOS or Linux)",
+      "inherits": ["sk-debug", "sk-base"],
+      "toolchainFile": "${sourceDir}/cmake/toolchains/host-triplet.cmake",
       "cacheVariables": {
-        "SHIPKIT_COMPILER": "clang23",
-        "VCPKG_TARGET_TRIPLET": "arm64-osx-clang23"
+        "SHIPKIT_COMPILER": "clang23"
+      }
+    },
+    {
+      "name": "clang23-rtsan",
+      "displayName": "Clang 23 RealtimeSanitizer",
+      "inherits": "clang23-debug",
+      "cacheVariables": {
+        "SHIPKIT_SANITIZER": "rtsan"
+      }
+    },
+    {
+      "name": "clang23-profile",
+      "displayName": "Linux Clang 23 XRay profile",
+      "inherits": ["sk-linux", "clang23-debug"],
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "SHIPKIT_XRAY": true
+      }
+    },
+    {
+      "name": "clang23-metrics",
+      "displayName": "Clang 23 debug with build metrics",
+      "inherits": "clang23-debug",
+      "cacheVariables": {
+        "SHIPKIT_BUILD_METRICS": true
       }
     },
     {
@@ -174,9 +207,25 @@
   ],
   "buildPresets": [
     { "name": "gcc16-debug", "configurePreset": "gcc16-debug" },
+    {
+      "name": "gcc16-metrics",
+      "configurePreset": "gcc16-metrics",
+      "environment": {
+        "SCCACHE_RECACHE": "1"
+      }
+    },
     { "name": "gcc16-release", "configurePreset": "gcc16-release" },
     { "name": "gcc16-asan", "configurePreset": "gcc16-asan" },
     { "name": "clang23-debug", "configurePreset": "clang23-debug" },
+    { "name": "clang23-rtsan", "configurePreset": "clang23-rtsan" },
+    { "name": "clang23-profile", "configurePreset": "clang23-profile" },
+    {
+      "name": "clang23-metrics",
+      "configurePreset": "clang23-metrics",
+      "environment": {
+        "SCCACHE_RECACHE": "1"
+      }
+    },
     { "name": "clang23-release", "configurePreset": "clang23-release" },
     { "name": "clang23-asan", "configurePreset": "clang23-asan" },
     { "name": "appleclang-debug", "configurePreset": "appleclang-debug" },
@@ -188,22 +237,30 @@
   ],
   "testPresets": [
     {
-      "name": "gcc16-debug",
-      "configurePreset": "gcc16-debug",
+      "name": "checks",
+      "hidden": true,
       "output": { "outputOnFailure": true },
       "execution": { "noTestsAction": "error" }
+    },
+    {
+      "name": "gcc16-debug",
+      "configurePreset": "gcc16-debug",
+      "inherits": "checks"
+    },
+    {
+      "name": "gcc16-metrics",
+      "configurePreset": "gcc16-metrics",
+      "inherits": "checks"
     },
     {
       "name": "gcc16-release",
       "configurePreset": "gcc16-release",
-      "output": { "outputOnFailure": true },
-      "execution": { "noTestsAction": "error" }
+      "inherits": "checks"
     },
     {
       "name": "gcc16-asan",
       "configurePreset": "gcc16-asan",
-      "output": { "outputOnFailure": true },
-      "execution": { "noTestsAction": "error" },
+      "inherits": "checks",
       "environment": {
         "ASAN_OPTIONS": "detect_leaks=0:abort_on_error=1",
         "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"
@@ -212,20 +269,35 @@
     {
       "name": "clang23-debug",
       "configurePreset": "clang23-debug",
-      "output": { "outputOnFailure": true },
-      "execution": { "noTestsAction": "error" }
+      "inherits": "checks"
+    },
+    {
+      "name": "clang23-rtsan",
+      "inherits": "checks",
+      "configurePreset": "clang23-rtsan",
+      "environment": {
+        "RTSAN_OPTIONS": "halt_on_error=1:abort_on_error=0:color=never"
+      }
+    },
+    {
+      "name": "clang23-profile",
+      "inherits": "checks",
+      "configurePreset": "clang23-profile"
+    },
+    {
+      "name": "clang23-metrics",
+      "configurePreset": "clang23-metrics",
+      "inherits": "checks"
     },
     {
       "name": "clang23-release",
       "configurePreset": "clang23-release",
-      "output": { "outputOnFailure": true },
-      "execution": { "noTestsAction": "error" }
+      "inherits": "checks"
     },
     {
       "name": "clang23-asan",
       "configurePreset": "clang23-asan",
-      "output": { "outputOnFailure": true },
-      "execution": { "noTestsAction": "error" },
+      "inherits": "checks",
       "environment": {
         "ASAN_OPTIONS": "detect_leaks=1:abort_on_error=1",
         "LSAN_OPTIONS": "suppressions=${sourceDir}/cmake/lsan.supp",
@@ -235,38 +307,32 @@
     {
       "name": "appleclang-debug",
       "configurePreset": "appleclang-debug",
-      "output": { "outputOnFailure": true },
-      "execution": { "noTestsAction": "error" }
+      "inherits": "checks"
     },
     {
       "name": "appleclang-release",
       "configurePreset": "appleclang-release",
-      "output": { "outputOnFailure": true },
-      "execution": { "noTestsAction": "error" }
+      "inherits": "checks"
     },
     {
       "name": "linux-x64-gcc14-release",
       "configurePreset": "linux-x64-gcc14-release",
-      "output": { "outputOnFailure": true },
-      "execution": { "noTestsAction": "error" }
+      "inherits": "checks"
     },
     {
       "name": "linux-arm64-gcc14-release",
       "configurePreset": "linux-arm64-gcc14-release",
-      "output": { "outputOnFailure": true },
-      "execution": { "noTestsAction": "error" }
+      "inherits": "checks"
     },
     {
       "name": "linux-x64-gcc16-debug",
       "configurePreset": "linux-x64-gcc16-debug",
-      "output": { "outputOnFailure": true },
-      "execution": { "noTestsAction": "error" }
+      "inherits": "checks"
     },
     {
       "name": "linux-arm64-gcc16-debug",
       "configurePreset": "linux-arm64-gcc16-debug",
-      "output": { "outputOnFailure": true },
-      "execution": { "noTestsAction": "error" }
+      "inherits": "checks"
     }
   ],
   "workflowPresets": [
@@ -276,6 +342,14 @@
         { "type": "configure", "name": "gcc16-debug" },
         { "type": "build", "name": "gcc16-debug" },
         { "type": "test", "name": "gcc16-debug" }
+      ]
+    },
+    {
+      "name": "gcc16-metrics",
+      "steps": [
+        { "type": "configure", "name": "gcc16-metrics" },
+        { "type": "build", "name": "gcc16-metrics" },
+        { "type": "test", "name": "gcc16-metrics" }
       ]
     },
     {
@@ -292,6 +366,30 @@
         { "type": "configure", "name": "clang23-debug" },
         { "type": "build", "name": "clang23-debug" },
         { "type": "test", "name": "clang23-debug" }
+      ]
+    },
+    {
+      "name": "clang23-rtsan",
+      "steps": [
+        { "type": "configure", "name": "clang23-rtsan" },
+        { "type": "build", "name": "clang23-rtsan" },
+        { "type": "test", "name": "clang23-rtsan" }
+      ]
+    },
+    {
+      "name": "clang23-profile",
+      "steps": [
+        { "type": "configure", "name": "clang23-profile" },
+        { "type": "build", "name": "clang23-profile" },
+        { "type": "test", "name": "clang23-profile" }
+      ]
+    },
+    {
+      "name": "clang23-metrics",
+      "steps": [
+        { "type": "configure", "name": "clang23-metrics" },
+        { "type": "build", "name": "clang23-metrics" },
+        { "type": "test", "name": "clang23-metrics" }
       ]
     },
     {

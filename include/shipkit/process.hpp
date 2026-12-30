@@ -45,6 +45,10 @@ public:
   [[nodiscard]] virtual auto run(ProcessSpec const &spec) -> ProcessResult = 0;
   [[nodiscard]] virtual auto find_in_path(std::string_view exe) const
     -> std::optional<std::filesystem::path> = 0;
+  // The clock and the pause of polling loops, virtual so a test can simulate time.
+  // SHIPKIT_NO_SLEEP=1 skips the pause.
+  [[nodiscard]] virtual auto now() const -> std::chrono::steady_clock::time_point;
+  virtual void pause_until(std::chrono::steady_clock::time_point until);
 };
 
 class SystemProcessRunner final : public ProcessRunner {

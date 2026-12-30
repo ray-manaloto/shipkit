@@ -11,7 +11,8 @@ on:
 permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # A retry can arrive after a newer push. Only first attempts compete by ref.
+  group: ${{ github.workflow }}-${{ github.run_attempt == '1' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 defaults:
@@ -22,7 +23,7 @@ jobs:
   hk:
     name: hk check
     runs-on: ubuntu-26.04
-    container: ubuntu:26.10@sha256:29ac5e68db830ab61b7d77c1ffdb78c73f0631de88a5d77bf4399868f64f38dd
+    container: ubuntu:stonking-20261117.1@sha256:29ac5e68db830ab61b7d77c1ffdb78c73f0631de88a5d77bf4399868f64f38dd
     timeout-minutes: 20
     permissions:
       contents: read
@@ -40,20 +41,25 @@ jobs:
           git config --global --add safe.directory "${WORKSPACE}"
           echo "MISE_TRUSTED_CONFIG_PATHS=${WORKSPACE}" >> "${GITHUB_ENV}"
       - name: Set up mise tools
-        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        uses: $/.github/actions/setup-tools
         with:
-          version: 2026.11.14
-          install_args: --locked
-          cache_save: ${{ github.ref == 'refs/heads/main' }}
+          tools: >-
+            arbitre aube betterleaks ghalint github:agent-sh/agnix hk jq node oxfmt
+            pinact pkl ripgrep rumdl shellcheck shfmt tombi typos uv zizmor
       - name: Validate and run hk checks
+        env:
+          # pinact resolves action tags through the GitHub API.
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           hk validate
           hk check --all
+      - name: Test the hosted retry and vcpkg merge policies
+        run: node --test .github/actions/*/index.test.mjs
 
   build-linux-gcc16:
     name: Build & Test (Linux GCC 16)
     runs-on: ubuntu-26.04
-    container: ubuntu:26.10@sha256:29ac5e68db830ab61b7d77c1ffdb78c73f0631de88a5d77bf4399868f64f38dd
+    container: ubuntu:stonking-20261117.1@sha256:29ac5e68db830ab61b7d77c1ffdb78c73f0631de88a5d77bf4399868f64f38dd
     timeout-minutes: 30
     permissions:
       contents: read
@@ -71,11 +77,7 @@ jobs:
           git config --global --add safe.directory "${WORKSPACE}"
           echo "MISE_TRUSTED_CONFIG_PATHS=${WORKSPACE}" >> "${GITHUB_ENV}"
       - name: Set up mise tools
-        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
-        with:
-          version: 2026.11.14
-          install_args: --locked
-          cache_save: ${{ github.ref == 'refs/heads/main' }}
+        uses: $/.github/actions/setup-tools
       - name: Build and test with GCC 16
         run: |
           VCPKG_ROOT="$(mise exec -- printenv VCPKG_ROOT)"
@@ -85,7 +87,7 @@ jobs:
 
   build-linux-gcc14-release:
     name: Build & Test (Linux GCC 14 Release)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     permissions:
       contents: read
@@ -99,11 +101,7 @@ jobs:
           WORKSPACE: ${{ github.workspace }}
         run: echo "MISE_TRUSTED_CONFIG_PATHS=${WORKSPACE}" >> "${GITHUB_ENV}"
       - name: Set up mise tools
-        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
-        with:
-          version: 2026.11.14
-          install_args: --locked
-          cache_save: ${{ github.ref == 'refs/heads/main' }}
+        uses: $/.github/actions/setup-tools
       - name: Ensure Linux build dependencies
         run: |
           if ! command -v g++-14 >/dev/null 2>&1; then
@@ -116,8 +114,9 @@ jobs:
           export VCPKG_ROOT
           test -n "${VCPKG_ROOT}"
           cmake --workflow --preset linux-x64-gcc14-release
-          ldd build/linux-x64-gcc14-release/shipkit
-          if ldd build/linux-x64-gcc14-release/shipkit | grep -qE 'libstdc\+\+|libgcc_s'; then
+          linked="$(ldd build/linux-x64-gcc14-release/shipkit)"
+          echo "${linked}"
+          if grep -qE 'libstdc\+\+|libgcc_s' <<< "${linked}"; then
             echo "ERROR: shipkit dynamically links libstdc++ or libgcc_s" >&2
             exit 1
           fi
@@ -139,19 +138,16 @@ jobs:
           WORKSPACE: ${{ github.workspace }}
         run: echo "MISE_TRUSTED_CONFIG_PATHS=${WORKSPACE}" >> "${GITHUB_ENV}"
       - name: Set up mise tools
-        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
-        with:
-          version: 2026.11.14
-          install_args: --locked
-          cache_save: ${{ github.ref == 'refs/heads/main' }}
+        uses: $/.github/actions/setup-tools
       - name: Build, test, and verify AppleClang linking
         run: |
           VCPKG_ROOT="$(mise exec -- printenv VCPKG_ROOT)"
           export VCPKG_ROOT
           test -n "${VCPKG_ROOT}"
           cmake --workflow --preset appleclang-release
-          otool -L build/appleclang-release/shipkit
-          if otool -L build/appleclang-release/shipkit | grep -qE '/opt/homebrew|/usr/local'; then
+          linked="$(otool -L build/appleclang-release/shipkit)"
+          echo "${linked}"
+          if grep -qE '/opt/homebrew|/usr/local' <<< "${linked}"; then
             echo "ERROR: shipkit links Homebrew or /usr/local libraries" >&2
             exit 1
           fi

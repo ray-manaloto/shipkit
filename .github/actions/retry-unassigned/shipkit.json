@@ -1,0 +1,102 @@
+{
+  "run": {
+    "id": 52777683116,
+    "workflow_id": 434074469,
+    "run_number": 178,
+    "run_attempt": 1,
+    "event": "pull_request",
+    "path": ".github/workflows/ci.yml",
+    "status": "completed",
+    "conclusion": "failure",
+    "head_branch": "wt/shipkit-shared-build-checks",
+    "head_sha": "c3077a5b429cfa78dc152012dce1c8522eaa1af1",
+    "head_repository": {
+      "full_name": "ray-manaloto/shipkit"
+    },
+    "pull_requests": []
+  },
+  "history": [
+    {
+      "id": 52780661764,
+      "run_number": 179,
+      "run_attempt": 2
+    },
+    {
+      "id": 52777683116,
+      "run_number": 178,
+      "run_attempt": 1
+    },
+    {
+      "id": 52773961963,
+      "run_number": 177,
+      "run_attempt": 1
+    }
+  ],
+  "pull": {
+    "number": 66,
+    "state": "closed",
+    "head": {
+      "sha": "c3077a5b429cfa78dc152012dce1c8522eaa1af1",
+      "ref": "wt/shipkit-shared-build-checks",
+      "repo": {
+        "full_name": "ray-manaloto/shipkit"
+      }
+    }
+  },
+  "attempt": {
+    "total_count": 4,
+    "jobs": [
+      {
+        "id": 163358268848,
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": 163358268923,
+        "run_id": 52777683116,
+        "run_attempt": 1,
+        "name": "Build & Test (macOS AppleClang)",
+        "status": "completed",
+        "conclusion": "cancelled",
+        "head_sha": "c3077a5b429cfa78dc152012dce1c8522eaa1af1",
+        "started_at": "2026-12-30T15:10:48Z",
+        "runner_id": 0,
+        "runner_name": "",
+        "labels": ["macos-26"],
+        "steps": []
+      },
+      {
+        "id": 163358269112,
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": 163358269293,
+        "status": "completed",
+        "conclusion": "success"
+      }
+    ]
+  },
+  "check": {
+    "id": 163358268923,
+    "head_sha": "c3077a5b429cfa78dc152012dce1c8522eaa1af1",
+    "name": "Build & Test (macOS AppleClang)",
+    "status": "completed",
+    "conclusion": "cancelled",
+    "app": {
+      "id": 15368
+    }
+  },
+  "annotations": [
+    {
+      "message": "The job was not acquired by Runner of type hosted even after multiple attempts",
+      "annotation_level": "failure",
+      "path": ".github"
+    },
+    {
+      "message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.",
+      "annotation_level": "notice",
+      "path": ".github"
+    }
+  ]
+}

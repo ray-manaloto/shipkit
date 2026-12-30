@@ -1,0 +1,10 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/suzuki-shunsuke/pinact/v5.0.2/json-schema/pinact.json
+# The sign-in rule requires @main at .github/workflows/ai-pr.yml:29 (D343).
+# Arbitre restricts this exception to the review job in that file.
+version: 3
+rules:
+  - ignore: true
+    conditions:
+      - expr: >-
+          ActionName == "ray-manaloto/dotfiles-v2/.github/workflows/ai-pr-agent.yml" &&
+          ActionVersion == "main"

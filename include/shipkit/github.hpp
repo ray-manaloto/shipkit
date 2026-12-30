@@ -15,12 +15,26 @@
 
 namespace shipkit {
 
-// One event triple shared by the CI wait and the post-push head wait so that
-// `gh event subscription create` reuses a single subscription per PR.
+// What the CI wait listens for.
 inline constexpr std::string_view kPrEventTypes =
   "com.github.pull_request.check_suite.status.changed.v1,"
   "com.github.pull_request.head.changed.v1,"
   "com.github.pull_request.state.changed.v1";
+
+// Every PR event the service accepts where it refuses the check event (HTTP 422). The CI wait
+// and the post-push head wait always ask for the same list, so gh reuses one subscription per PR.
+inline constexpr std::string_view kPrNoCheckEventTypes =
+  "com.github.pull_request.review.submitted.v1,"
+  "com.github.pull_request.head.changed.v1,"
+  "com.github.pull_request.state.changed.v1,"
+  "com.github.pull_request.merge_conflict.v1";
+
+// The least time between two CI re-reads: a listener that returns at once must not spend the
+// API rate limit, which every agent on the token shares.
+inline constexpr std::chrono::seconds kMinRereadInterval{10};
+
+// The longest one wait lasts when no event can report that CI finished.
+inline constexpr std::chrono::seconds kRefusedCheckWait{60};
 
 struct RepoInfo {
   std::string name_with_owner;
@@ -118,8 +132,13 @@ public:
   [[nodiscard]] auto docs_only_verdict(std::string_view repo, std::string_view head_sha,
                                        CheckRun const &check) const -> DocsOnlyVerdict;
 
-  [[nodiscard]] auto listen_pr_events(std::string_view pr_url, std::string_view timeout) const
-    -> int;
+  // Waits for a PR event and returns gh's exit code. Once the check event is refused, listens
+  // without it for at most kRefusedCheckWait, so the caller re-reads the checks each time.
+  [[nodiscard]] auto listen_pr_events(std::string_view pr_url, std::string_view timeout,
+                                      std::ostream *log = nullptr) const -> int;
+  // Records a refused check event from gh's result, saying so (with gh's stderr) once.
+  auto note_check_refusal(ProcessResult const &res, std::ostream *log) const -> bool;
+  [[nodiscard]] auto check_events_refused() const noexcept -> bool { return check_events_refused_; }
 
   [[nodiscard]] auto fetch_bot_comments(std::string_view repo, int pr_number) const
     -> Result<std::vector<BotComment>>;
@@ -128,6 +147,7 @@ private:
   ProcessRunner &runner_;
   std::filesystem::path cwd_;
   std::string executable_;
+  mutable bool check_events_refused_ = false;
 };
 
 [[nodiscard]] auto extract_workflow_job_names(std::string_view yaml_text)

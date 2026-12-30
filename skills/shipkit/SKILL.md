@@ -3,17 +3,17 @@ name: shipkit
 description: >
   Manages the shared wt/* worktree, PR shipping, post-learn landing, branch audit,
   and Herdr tab cleanup workflow via the shipkit CLI. Use when creating or removing
-  sibling worktrees, shipping or landing pull requests, auditing stale branches,
+  wt/* worktrees, shipping or landing pull requests, auditing stale branches,
   or tidying finished Herdr agent tabs.
 license: MIT
 metadata:
   author: ray-manaloto
-  version: "0.1.6"
+  version: "0.1.10"
 ---
 
 # shipkit
 
-`shipkit` provides one shared C++26 workflow for sibling `wt/*` git worktrees,
+`shipkit` provides one shared C++26 workflow for `wt/*` git worktrees,
 re-runnable PR shipping, post-learn PR landing, branch auditing, and Herdr tab cleanup.
 
 ## Setup
@@ -28,11 +28,11 @@ All commands accept `--json` for structured output.
 
 | Command | Purpose | Key Flags |
 |---|---|---|
-| `shipkit worktree new <slug>` | Create sibling `<repo>-<slug>` on `wt/<slug>` with `PLAN_ID` | `--base <ref>`, `--issue <n>` |
-| `shipkit worktree rm <slug>` | Remove `<repo>-<slug>` and delete `wt/<slug>` | `--force`, `--force-live-tabs` |
+| `shipkit worktree new <slug>` | Create `<root>/<repo>/<slug>` (root from `--root`, `$SHIPKIT_WORKTREE_ROOT` or `.shipkit.toml` `[worktree] root`; else sibling `<repo>-<slug>`) on `wt/<slug>` with `PLAN_ID` | `--base <ref>`, `--issue <n>`, `--root <dir>` |
+| `shipkit worktree rm <slug>` | Remove the worktree git lists on `wt/<slug>` (any layout) and delete the branch | `--force`, `--force-live-tabs` |
 | `shipkit worktree audit` | Classify branches/worktrees (`--doctor` always exits 0) | `--repo <dir>`, `--base <ref>`, `--prune-merged`, `--doctor`, `--stale-days <d>` |
 | `shipkit pr ship` | Local gates, push, open/view PR, event wait, bot sweep, READY line | `--title <t>`, `--body-file <f>`, `--skip-local-gates`, `--wait-timeout <d>`, `--max-waits <n>`, `--required <csv>`, `--allow-skipped`, `--allow-docs-only-skips <name>` (repeatable), `--base <ref>` |
-| `shipkit pr land` | Verify merge + `post-task-learn`, ff-pull base, `land:post`, keep `.planning`, remove worktree, `herdr tidy` | `--pr <n>`, `--skip-learn-check`, `--base <ref>`, `--force-live-tabs`, `--print-self-tab` |
+| `shipkit pr land` | Verify merge + `post-task-learn`, fast-forward base, `land:post`, keep `.planning`, remove worktree, `herdr tidy` | `--pr <n>`, `--skip-learn-check`, `--base <ref>`, `--force-live-tabs`, `--print-self-tab` |
 | `shipkit herdr tidy` | List or close finished Herdr agent tabs whose worktree is gone | `--apply`, `--cwd <dir>`, `--keep <csv>` |
 
 Self-land requires `betterleaks` on PATH to verify the Herdr handoff. Install `shipkit-land-gh` on the landing PATH. This executable accepts GitHub CLI arguments and obtains repository-scoped credentials at each call. The handoff worker needs access to the same executable.
@@ -58,7 +58,7 @@ output, other skips and neutral conclusions prevent READY. This flag takes prece
 | `0` | Ready to merge (`pr ship`) or landed cleanly (`pr land`) |
 | `1` | Required check failed (`RED`) or local gate failed |
 | `2` | Wait timed out (re-run `shipkit pr ship` to resume) |
-| `3` | Preflight refused (dirty tree, non-`wt/*` branch, auto-merge on, disabled workflow blocker, head moved, missing learn review) |
+| `3` | Preflight refused (dirty tree, non-`wt/*` branch, auto-merge requested on the PR, disabled workflow blocker, head moved, missing learn review) |
 | `4` | GitHub API unavailable after retries |
 
 ## Repo Detection and Private Repos (HTTP 403 Fallback)
@@ -89,18 +89,27 @@ allow_skipped_checks = false
 ship_gates = "mise run -q pr:ship:gates"
 land_post = "mise run -q pr:land:post"
 worktree_post = "mise run -q worktree:new:post"
+
+[worktree]
+root = "~/dev/worktrees" # optional; `--root` and `$SHIPKIT_WORKTREE_ROOT` take precedence
 ```
 
 - `ship:gates` receives `SHIPKIT_REPO`, `SHIPKIT_BRANCH`, `SHIPKIT_BASE`, `SHIPKIT_HEAD`,
   and (when provided) `SHIPKIT_PR_TITLE` and `SHIPKIT_PR_BODY_FILE`.
+- `[worktree] root` places new worktrees at `<root>/<repo>/<slug>` (see the README, "Worktree location"). Unset keeps the sibling `<repo>-<slug>` path; older sibling and `<repo>.worktrees/<slug>` worktrees stay recognised.
 - `land:post` runs in the fast-forwarded main checkout with `VIRTUAL_ENV`, `DOTFILES_DOCTOR_SCOPE`,
   `MISE_PROJECT_ROOT`, and `MISE_CONFIG_ROOT` unset (warn-only).
+  If the main checkout is on another branch, landing updates the local base ref directly,
+  skips this hook and keeps the plan under `<git-common-dir>/.planning/<PLAN_ID>`.
+  Local-only base commits still block landing.
 
 ## Shipping Protocol
 
 1. Create a worktree with `shipkit worktree new <slug>`.
 2. Run repository review gates, then `shipkit pr ship --title "<title>" --body-file <file>`.
-3. `shipkit pr ship` never merges automatically. Once `READY`, re-run `hk` on the exact head
+3. `shipkit pr ship` never merges automatically. Repository-level `allow_auto_merge` alone
+   only warns; an actual auto-merge request on the PR refuses (disable it with
+   `gh pr merge --disable-auto`). Once `READY`, re-run `hk` on the exact head
    and run the exact printed `gh pr merge <n> -R <repo> --merge --match-head-commit <sha> --author-email <noreply>` command.
 4. Record the `post-task-learn` review for `PLAN_ID`.
 5. Run `shipkit pr land` from the merged worktree (`--skip-learn-check` requires explicit owner approval).

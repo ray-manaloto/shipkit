@@ -165,13 +165,23 @@ auto main(int argc, char **argv) -> int {
                     "Skip stale branch doctor warnings");
 
   // worktree group
-  auto *wt_cmd = app.add_subcommand("worktree", "Sibling git worktree lifecycle and audit");
+  auto *wt_cmd = app.add_subcommand("worktree", "Git worktree lifecycle and audit");
+  wt_cmd->footer(
+    "Worktree location: <root>/<repo>/<slug> when a root is set (--root, then "
+    "$SHIPKIT_WORKTREE_ROOT, then `[worktree] root` in .shipkit.toml); otherwise the sibling "
+    "<parent>/<repo>-<slug>. Worktrees at the sibling path or <parent>/<repo>.worktrees/<slug> "
+    "stay recognised when a root is set.");
   wt_cmd->require_subcommand(1);
 
   shipkit::WorktreeNewOptions wt_new_opts;
   int wt_new_issue = 0;
+  std::string wt_new_root;
   auto *wt_new = wt_cmd->add_subcommand(
-    "new", "Create a sibling git worktree with isolated planning-with-files PLAN_ID");
+    "new", "Create a git worktree with isolated planning-with-files PLAN_ID");
+  auto *opt_wt_root = wt_new->add_option(
+    "--root", wt_new_root,
+    "Directory holding all worktrees: <root>/<repo>/<slug> (absolute or ~/..., outside the repo; "
+    "overrides $SHIPKIT_WORKTREE_ROOT and .shipkit.toml [worktree] root)");
   wt_new->add_option("slug", wt_new_opts.slug, "Worktree and plan slug")->required();
   wt_new->add_option("--base", wt_new_opts.base, "Git ref to branch from")->default_val("HEAD");
   auto *opt_wt_issue =
@@ -179,7 +189,7 @@ auto main(int argc, char **argv) -> int {
 
   shipkit::WorktreeRmOptions wt_rm_opts;
   auto *wt_rm =
-    wt_cmd->add_subcommand("rm", "Remove a sibling git worktree and its wt/<slug> branch");
+    wt_cmd->add_subcommand("rm", "Remove the git worktree on wt/<slug> and delete that branch");
   wt_rm->add_option("slug", wt_rm_opts.slug, "Worktree slug to remove")->required();
   wt_rm->add_flag("--force-live-tabs", wt_rm_opts.force_live_tabs,
                   "Record resume IDs and stop occupied Herdr tabs before removal");
@@ -366,6 +376,9 @@ auto main(int argc, char **argv) -> int {
   }
 
   if (wt_new->parsed()) {
+    if (opt_wt_root->count() > 0) {
+      wt_new_opts.root = wt_new_root;
+    }
     if (opt_wt_issue->count() > 0) {
       wt_new_opts.issue = wt_new_issue;
     }
