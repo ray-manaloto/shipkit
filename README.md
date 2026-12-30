@@ -132,8 +132,8 @@ Only a first stderr line beginning with `shipkit-land-gh:` is shown when the hel
 Landing processes inherit only an allowlist of environment variables, among them `MISE_DATA_DIR`,
 `MISE_CONFIG_DIR`, `MISE_CACHE_DIR` and `MISE_STATE_DIR`. `shipkit pr land --print-helper-env` prints the
 allowed names, one per line. With `SHIPKIT_LOG=debug`, each landing
-process logs its redacted arguments and the names of the variables it receives to stderr. A
-`NAME=value` argument is shown as `NAME=<hidden>`. Values are never printed.
+process logs its redacted arguments and the names of the variables it receives to stderr, never their
+values. An argument that assigns a variable, such as a hook command, is shown up to `NAME=<hidden>`.
 
 When the main checkout is on another branch, landing fast-forwards the local base ref directly.
 It leaves that checkout's files and index alone, skips `land:post` and saves the plan under

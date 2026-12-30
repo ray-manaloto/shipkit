@@ -17,6 +17,7 @@
 #include <cstring>
 #include <ctime>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <string>
@@ -171,6 +172,26 @@ auto build_env(bool landing, std::vector<std::string> const &unset_env,
   return out;
 }
 
+// Cut an argument after its first `NAME=`, whether the argument is an `env` assignment or a
+// shell command that contains one. A quoted value may hold any character, so nothing after it
+// is shown. `--option=value` and `section.key=value` are not assignments.
+auto hide_assigned_values(std::string const &arg) -> std::string {
+  bool in_name = false;
+  bool at_word_start = true;
+  for (std::size_t i = 0; i < arg.size(); ++i) {
+    auto const ch = static_cast<unsigned char>(arg[i]);
+    bool const appends = ch == '+' && i + 1 < arg.size() && arg[i + 1] == '=';
+    if (in_name && (ch == '=' || appends)) {
+      return arg.substr(0, i) + "=<hidden>";
+    }
+    bool const name_start = std::isalpha(ch) != 0 || ch == '_';
+    in_name = name_start ? in_name || at_word_start : in_name && std::isdigit(ch) != 0;
+    at_word_start =
+      std::isspace(ch) != 0 || std::string_view(";&|(){}`'\"").contains(static_cast<char>(ch));
+  }
+  return arg;
+}
+
 auto scan_handoff(ProcessRunner &runner, std::string input) -> bool {
   // Some proxy passwords do not resemble tokens. Reject URL userinfo independently.
   for (auto pos = input.find("://"); pos != std::string::npos; pos = input.find("://", pos + 3)) {
@@ -256,19 +277,9 @@ auto landing_debug_lines(std::vector<std::string> const &argv, std::vector<std::
     names.push_back(entry.substr(0, entry.find('=')));
   }
   std::ranges::sort(names);
-  // `env NAME=value` arguments (the Herdr handoff) keep their name and hide their value.
   std::vector<std::string> shown;
   shown.reserve(argv.size());
-  for (auto const &arg : argv) {
-    auto eq = arg.find('=');
-    bool const env_assignment =
-      eq != std::string::npos && eq > 0
-      && (std::isalpha(static_cast<unsigned char>(arg[0])) != 0 || arg[0] == '_')
-      && std::ranges::all_of(std::string_view(arg).substr(0, eq), [](char ch) {
-           return std::isalnum(static_cast<unsigned char>(ch)) != 0 || ch == '_';
-         });
-    shown.push_back(env_assignment ? arg.substr(0, eq) + "=<hidden>" : arg);
-  }
+  std::ranges::transform(argv, std::back_inserter(shown), hide_assigned_values);
   return {"shipkit: debug: landing argv: " + util::redact_secrets(util::join(shown, " ")),
           "shipkit: debug: landing env names: " + util::join(names, " ")};
 }

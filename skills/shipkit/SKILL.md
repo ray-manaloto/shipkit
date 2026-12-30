@@ -37,7 +37,7 @@ All commands accept `--json` for structured output.
 
 Self-land requires `betterleaks` on PATH to verify the Herdr handoff. Install `shipkit-land-gh` on the landing PATH. This executable accepts GitHub CLI arguments and obtains repository-scoped credentials at each call. The handoff worker needs access to the same executable.
 
-Landing processes inherit only an allowlist of environment variables, including `MISE_DATA_DIR`, `MISE_CONFIG_DIR`, `MISE_CACHE_DIR` and `MISE_STATE_DIR`. `shipkit pr land --print-helper-env` prints the allowed names, one per line. With `SHIPKIT_LOG=debug`, each landing process logs its redacted arguments (`NAME=value` becomes `NAME=<hidden>`) and its variable names to stderr, never values.
+Landing processes inherit only an allowlist of environment variables, including `MISE_DATA_DIR`, `MISE_CONFIG_DIR`, `MISE_CACHE_DIR` and `MISE_STATE_DIR`. `shipkit pr land --print-helper-env` prints the allowed names, one per line. With `SHIPKIT_LOG=debug`, each landing process logs its redacted arguments (cut at `NAME=<hidden>` when one assigns a variable) and its variable names to stderr, never values.
 
 To stop other agents with `--force-live-tabs`, install the user-global `roll:session` mise task. Shipkit records the live session ID of every named tab before it interrupts the first one.
 
