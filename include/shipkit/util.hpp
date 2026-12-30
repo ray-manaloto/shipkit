@@ -244,38 +244,6 @@ namespace shipkit::util {
 
 namespace detail {
 
-// Where `path` leads with all links followed. No value when it leads nowhere: nothing can be lost
-// there. Any other failure is an error, because the target may exist.
-[[nodiscard]] inline auto resolve_target(std::filesystem::path const &path)
-  -> std::expected<std::optional<std::filesystem::path>, std::string> {
-  std::error_code ec;
-  auto target = std::filesystem::canonical(path, ec);
-  if (!ec) {
-    return target;
-  }
-  if (ec == std::errc::no_such_file_or_directory || ec == std::errc::not_a_directory
-      || ec == std::errc::too_many_symbolic_link_levels) {
-    return std::nullopt;
-  }
-  return std::unexpected(path.string() + ": cannot resolve: " + ec.message());
-}
-
-// Whether `path`, read from the folder `from` below some root, never climbs above that root.
-[[nodiscard]] inline auto stays_below_root(std::filesystem::path const &from,
-                                           std::filesystem::path const &path) -> bool {
-  int depth = 0;
-  for (auto const &part : from / path) {
-    if (part == "..") {
-      if (--depth < 0) {
-        return false;
-      }
-    } else if (!part.empty() && part != ".") {
-      ++depth;
-    }
-  }
-  return true;
-}
-
 [[nodiscard]] inline auto copy_entry_merge(std::filesystem::path const &src,
                                            std::filesystem::path const &dst)
   -> std::expected<void, std::string> {
@@ -378,8 +346,8 @@ namespace detail {
 // overwritten, and an entry whose type differs from the source is replaced. Files
 // that exist only in `dst` are kept (unless a directory there is replaced by a non-directory).
 // Symlink targets are copied verbatim. The error names the offending path.
-// Refused before anything is changed, because replacing entries could delete the only copy: the same
-// folder reached by two paths, and a link in `src` that leads into `dst`.
+// The same folder reached by two paths is refused, because replacing entries would delete it. Call
+// check_plan_links first when `src` is removed afterwards.
 [[nodiscard]] inline auto copy_plan_tree(std::filesystem::path const &src,
                                          std::filesystem::path const &dst)
   -> std::expected<void, std::string> {
@@ -390,10 +358,6 @@ namespace detail {
   }
   auto const dst_st = std::filesystem::symlink_status(dst, ec);
   if (std::filesystem::is_directory(dst_st)) {
-    auto const real_dst = std::filesystem::canonical(dst, ec);
-    if (ec) {
-      return std::unexpected(dst.string() + ": cannot resolve: " + ec.message());
-    }
     bool const same = std::filesystem::equivalent(src, dst, ec);
     if (ec) {
       return std::unexpected(dst.string() + ": cannot compare with the source: " + ec.message());
@@ -401,58 +365,24 @@ namespace detail {
     if (same) {
       return std::unexpected(dst.string() + ": is the source folder itself");
     }
-    for (std::filesystem::recursive_directory_iterator it(src, ec), end; !ec && it != end;
-         it.increment(ec)) {
-      if (!std::filesystem::is_symlink(it->symlink_status(ec))) {
-        if (ec) {
-          break;
-        }
-        continue;
-      }
-      auto const target = detail::resolve_target(it->path());
-      if (!target.has_value()) {
-        return std::unexpected(target.error());
-      }
-      if (target->has_value() && is_inside(**target, real_dst)) {
-        return std::unexpected(it->path().string() + ": links into " + dst.string()
-                               + ", where the plan is saved");
-      }
-    }
-    if (ec) {
-      return std::unexpected(src.string() + ": cannot list: " + ec.message());
-    }
   }
   return detail::copy_entry_merge(src, dst);
 }
 
-// Call this before copy_plan_tree when `worktree` is removed afterwards. Links are saved as links, so
-// a link into or through the worktree itself would break. It is safe only if the target is saved too,
-// or stays, and the link still finds it: a relative link that stays inside `saved`. `saved` is
-// `plan`, or its parent when every plan folder in there is saved. Loose files in there never are.
-[[nodiscard]] inline auto check_plan_links(std::filesystem::path const &plan,
-                                           std::filesystem::path const &worktree,
-                                           std::filesystem::path const &saved)
+// Links are saved as links, so a plan can be saved only if every link in it works from inside its own
+// folder alone: it is relative, never climbs above that folder and leads nowhere else, also not on
+// the way through another link. A link that leads nowhere may stay.
+[[nodiscard]] inline auto check_plan_links(std::filesystem::path const &plan)
   -> std::expected<void, std::string> {
   namespace fs = std::filesystem;
   std::error_code ec;
-  auto const real_worktree = fs::canonical(worktree, ec);
-  if (ec) {
-    return std::unexpected(worktree.string() + ": cannot resolve: " + ec.message());
+  if (!fs::is_directory(fs::symlink_status(plan, ec))) {
+    return std::unexpected(plan.string() + ": not a plain directory");
   }
-  auto const real_saved = fs::canonical(saved, ec);
+  auto const real_plan = fs::canonical(plan, ec);
   if (ec) {
-    return std::unexpected(saved.string() + ": cannot resolve: " + ec.message());
+    return std::unexpected(plan.string() + ": cannot resolve: " + ec.message());
   }
-  auto is_saved = [&](fs::path const &target) {
-    if (!is_inside(target, real_saved)) {
-      return false;
-    }
-    std::error_code dir_ec;
-    return saved == plan
-           || (target != real_saved
-               && fs::is_directory(real_saved / *target.lexically_relative(real_saved).begin(),
-                                   dir_ec));
-  };
   for (fs::recursive_directory_iterator it(plan, ec), end; !ec && it != end; it.increment(ec)) {
     std::error_code link_ec;
     bool const is_link = it->is_symlink(link_ec);
@@ -462,32 +392,45 @@ namespace detail {
     if (!is_link) {
       continue;
     }
-    auto const target = detail::resolve_target(it->path());
-    if (!target.has_value()) {
-      return std::unexpected(target.error());
-    }
-    if (!target->has_value()) {
-      continue; // Nothing to lose.
-    }
     auto const link = fs::read_symlink(it->path(), link_ec);
     if (link_ec) {
       return std::unexpected(it->path().string() + ": cannot read symlink: " + link_ec.message());
     }
-    // An absolute `link` replaces the folder in front of it.
-    auto const next = fs::canonical((it->path().parent_path() / link).parent_path(), link_ec);
-    if (link_ec) {
-      return std::unexpected(it->path().string() + ": cannot resolve: " + link_ec.message());
+    auto refuse = [&](fs::path const &where) {
+      return std::unexpected(it->path().string() + ": links to " + where.string()
+                             + ", outside its plan folder");
+    };
+    if (!link.is_relative()) {
+      return refuse(link);
     }
-    bool const target_stays = !is_inside(**target, real_worktree);
-    if (target_stays && !is_inside(next, real_worktree)) {
-      continue;
+    int depth = it.depth(); // Folders between the plan and the link.
+    auto at = it->path().parent_path();
+    bool exists = true;
+    for (auto const &part : link) {
+      if (part.empty() || part == ".") {
+        continue;
+      }
+      depth += part == ".." ? -1 : 1;
+      if (depth < 0) {
+        return refuse(link);
+      }
+      if (!exists) {
+        continue;
+      }
+      at /= part;
+      auto const real = fs::canonical(at, link_ec);
+      if (!link_ec) {
+        if (!is_inside(real, real_plan)) {
+          return refuse(real);
+        }
+      } else if (link_ec == std::errc::no_such_file_or_directory
+                 || link_ec == std::errc::not_a_directory
+                 || link_ec == std::errc::too_many_symbolic_link_levels) {
+        exists = false;
+      } else {
+        return std::unexpected(it->path().string() + ": cannot resolve: " + link_ec.message());
+      }
     }
-    if ((target_stays || is_saved(**target)) && link.is_relative()
-        && detail::stays_below_root(it->path().parent_path().lexically_relative(saved), link)) {
-      continue;
-    }
-    return std::unexpected(it->path().string() + ": the link to " + link.string()
-                           + " would break when the worktree is removed");
   }
   if (ec) {
     return std::unexpected(plan.string() + ": cannot list: " + ec.message());

@@ -1248,6 +1248,11 @@ auto prune_merged_worktrees(ProcessRunner &runner, std::filesystem::path const &
         continue;
       }
       bool preserve_failed = false;
+      std::vector<std::filesystem::path> plans;
+      auto cannot_preserve = [&](std::filesystem::path const &plan, std::string const &why) {
+        report.failed.push_back(label + ": cannot preserve " + plan.string() + ": " + why);
+        preserve_failed = true;
+      };
       if (has_planning) {
         std::filesystem::directory_iterator it(planning, ec);
         if (ec) {
@@ -1262,26 +1267,28 @@ auto prune_merged_worktrees(ProcessRunner &runner, std::filesystem::path const &
               break;
             }
             if (is_dir) {
-              auto dst = main_root / ".planning" / p.path().filename();
-              std::filesystem::create_directories(dst.parent_path(), ec);
-              if (ec) {
-                report.failed.push_back(label + ": cannot create " + dst.parent_path().string()
-                                        + ": " + ec.message());
-                preserve_failed = true;
+              if (auto safe = util::check_plan_links(p.path()); !safe.has_value()) {
+                cannot_preserve(p.path(), safe.error());
                 break;
               }
-              auto const copied =
-                util::check_plan_links(p.path(), *entry.worktree, planning).and_then([&] {
-                  return util::copy_plan_tree(p.path(), dst);
-                });
-              if (!copied.has_value()) {
-                report.failed.push_back(label + ": cannot preserve " + p.path().string() + ": "
-                                        + copied.error());
-                preserve_failed = true;
-                break;
-              }
+              plans.push_back(p.path());
             }
           }
+        }
+      }
+      // Copy only when every plan can be saved, so that a refusal leaves the main checkout alone.
+      for (auto const &plan : plans) {
+        if (preserve_failed) {
+          break;
+        }
+        auto const dst = main_root / ".planning" / plan.filename();
+        std::filesystem::create_directories(dst.parent_path(), ec);
+        if (ec) {
+          report.failed.push_back(label + ": cannot create " + dst.parent_path().string() + ": "
+                                  + ec.message());
+          preserve_failed = true;
+        } else if (auto copied = util::copy_plan_tree(plan, dst); !copied.has_value()) {
+          cannot_preserve(plan, copied.error());
         }
       }
       if (preserve_failed) {

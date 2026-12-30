@@ -1831,8 +1831,7 @@ jobs:
         } else if (mode == "off base ahead" || mode == "off base occupied") {
           expect(!landed && landed.error().message.contains("could not fast-forward")) << mode;
         } else if (mode.starts_with("link to")) {
-          expect(!landed && landed.error().message.contains("when the worktree is removed"))
-            << mode;
+          expect(!landed && landed.error().message.contains("outside its plan folder")) << mode;
           expect(std::filesystem::is_regular_file(topic / linked)) << mode;
           expect(!std::filesystem::exists(local / ".planning")) << mode;
         } else if (mode == "dirty base") {
@@ -2951,26 +2950,6 @@ jobs:
       expect(fs::is_regular_file(plan / "task_plan.md"));
     }
     {
-      // A link into the folder that the plan is saved to is refused, and that folder stays.
-      TempDir back("plan-copy-back");
-      auto const kept = back.path / "main" / "plan";
-      write_file(kept / "notes" / "sub" / "a.md", "only copy");
-      auto const plan = back.path / "wt" / "plan";
-      fs::create_directories(plan);
-      for (auto const &target : {kept / "notes", kept / "notes" / "sub"}) {
-        fs::remove(plan / "notes");
-        fs::create_symlink(target, plan / "notes");
-        expect(!shipkit::util::copy_plan_tree(plan, kept).has_value());
-        std::error_code ec; // A link to itself would make the plain call throw.
-        expect(fs::is_regular_file(kept / "notes" / "sub" / "a.md", ec));
-      }
-      // The same when it is another entry that replaces the target.
-      fs::rename(plan / "notes", plan / "link");
-      write_file(plan / "notes", "file now");
-      expect(!shipkit::util::copy_plan_tree(plan, kept).has_value());
-      expect(fs::is_regular_file(kept / "notes" / "sub" / "a.md"));
-    }
-    {
       // An entry that cannot be copied leaves the older copy alone, and no temporary file behind.
       TempDir part("plan-copy-part");
       auto const plan = part.path / "wt";
@@ -3016,58 +2995,63 @@ jobs:
     }
   };
 
-  "check_plan_links refuses what goes away with the worktree"_test = [] {
+  "check_plan_links accepts only links that stay inside their own plan"_test = [] {
     namespace fs = std::filesystem;
     TempDir tmp("plan-links");
-    auto const worktree = tmp.path / "wt";
-    auto const planning = worktree / ".planning";
+    auto const planning = tmp.path / "wt" / ".planning";
     auto const plan = planning / "plan";
     write_file(plan / "task_plan.md", "plan");
     write_file(planning / "other" / "notes.md", "other");
-    write_file(planning / "loose.md", "loose");
-    write_file(worktree / "scratch" / "data.md", "ignored");
-    write_file(tmp.path / "outside.md", "stays");
-    fs::create_symlink(tmp.path / "outside.md", worktree / "scratch" / "hop");
-    fs::create_symlink(tmp.path / "outside.md", plan / "hop");
+    write_file(tmp.path / "outside.md", "outside");
     fs::create_directories(plan / "sub");
+    fs::create_directories(plan / "a" / "b");
+    fs::create_symlink("task_plan.md", plan / "inner.md");
+    fs::create_symlink("a/b", plan / "down");
+    fs::create_symlink("../..", plan / "a" / "b" / "up"); // The plan folder itself.
     auto const link = plan / "sub" / "link";
 
     struct Case {
       fs::path target;
-      bool prune; // Every plan folder is saved.
-      bool land; // Only this one is.
+      bool safe;
     };
     for (auto const &row : std::vector<Case>{
-           {"../task_plan.md", true, true},
-           {"../../plan/task_plan.md", true, false},
-           {"../../other/notes.md", true, false},
-           {"../../loose.md", false, false},
-           {"../../../scratch/data.md", false, false},
-           {"../../../../wt/.planning/plan/task_plan.md", false, false},
-           {plan / "task_plan.md", false, false},
-           {planning / "other" / "notes.md", false, false},
-           {worktree / "scratch" / "data.md", false, false},
-           {tmp.path / "outside.md", true, true},
-           {"../hop", true, true},
-           {"../../../scratch/hop", false, false},
-           {plan / "hop", false, false},
-           {"missing.md", true, true},
-           {"link", true, true},
+           {"../task_plan.md", true},
+           {"../inner.md", true},
+           {"../a/b/up/task_plan.md", true},
+           {"../missing.md", true},
+           {"link", true},
+           {"../../other/notes.md", false},
+           {"../../../../outside.md", false},
+           {"../../missing.md", false},
+           {"missing/../../../missing.md", false},
+           // Out of the plan and back in: the saved link would depend on the place.
+           {"../../plan/task_plan.md", false},
+           {plan / "task_plan.md", false},
+           {tmp.path / "outside.md", false},
+           {tmp.path / "missing.md", false},
+           // Read as text this climbs out, although the link in it leads down.
+           {"../down/../../task_plan.md", false},
+           // Read as text these stay inside, but the link in them leads up.
+           {"../a/b/up/../other/notes.md", false},
+           {"../a/b/up/../missing.md", false},
+           {"../a/b/up/../plan/task_plan.md", false},
          }) {
       fs::create_symlink(row.target, link);
-      expect(shipkit::util::check_plan_links(plan, worktree, planning).has_value() == row.prune)
-        << row.target.string();
-      expect(shipkit::util::check_plan_links(plan, worktree, plan).has_value() == row.land)
+      auto const res = shipkit::util::check_plan_links(plan);
+      expect(res.has_value() == row.safe) << row.target.string();
+      expect(res.has_value() || res.error().contains(link.string() + ": links to "))
         << row.target.string();
       fs::remove(link);
     }
+    // A plan folder that is itself a link.
+    fs::create_directory_symlink("plan", planning / "linked");
+    expect(!shipkit::util::check_plan_links(planning / "linked").has_value());
     if (::geteuid() != 0) {
-      // The target may exist, so it counts as lost.
-      fs::create_symlink(worktree / "scratch" / "data.md", link);
-      fs::permissions(worktree / "scratch", fs::perms::none);
-      auto const unknown = shipkit::util::check_plan_links(plan, worktree, planning);
-      fs::permissions(worktree / "scratch", fs::perms::owner_all);
-      expect(!unknown.has_value() && unknown.error().contains("cannot resolve"));
+      // What cannot be inspected may lead anywhere.
+      fs::permissions(plan / "a", fs::perms::none);
+      auto const unknown = shipkit::util::check_plan_links(plan);
+      fs::permissions(plan / "a", fs::perms::owner_all);
+      expect(!unknown.has_value());
     }
   };
 
@@ -3223,14 +3207,14 @@ jobs:
     expect(!shipkit::load_repo_config(repo).has_value());
   };
 
-  "prune keeps symlinks in plan folders and never follows them"_test = [] {
+  "prune saves a plan only if its links stay inside its own folder"_test = [] {
     namespace fs = std::filesystem;
     TempDir tmp("shipkit-prune-links");
     ScopedEnv git_no_sys("GIT_CONFIG_NOSYSTEM", "1");
     ScopedEnv git_no_glob("GIT_CONFIG_GLOBAL", "/dev/null");
     ScopedEnv xdg("XDG_STATE_HOME", (tmp.path / "state").string());
     ScopedEnv home("HOME", tmp.path.string());
-    ScopedEnv no_root("SHIPKIT_WORKTREE_ROOT", std::nullopt);
+    ScopedEnv root("SHIPKIT_WORKTREE_ROOT", (tmp.path / "work").string());
     MockRunner runner;
     runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
       if (spec.argv.front() == "hc") {
@@ -3263,7 +3247,8 @@ jobs:
 
     std::string reviews;
     auto add_merged = [&](std::string const &slug) {
-      auto const where = tmp.path / ("repo-" + slug);
+      auto const where = tmp.path / "work" / "repo" / slug;
+      fs::create_directories(where.parent_path());
       (void)git_cmd(runner, main_repo,
                     {"worktree", "add", "-q", "-b", "wt/" + slug, where.string()});
       commit_file(runner, where, slug + ".txt");
@@ -3278,11 +3263,32 @@ jobs:
     auto const outside = tmp.path / "outside";
     write_file(outside / "private.md", "private");
 
-    // Links to a file and to a folder outside the tree.
-    auto const links = add_merged("links");
-    write_file(links / ".planning" / "plan-links" / "task_plan.md", "# plan\n");
-    fs::create_symlink(outside / "private.md", links / ".planning" / "plan-links" / "file.md");
-    fs::create_symlink(outside, links / ".planning" / "plan-links" / "folder");
+    // Links that stay inside the plan, one of them leading nowhere.
+    auto const inner = add_merged("inner");
+    write_file(inner / ".planning" / "plan-inner" / "sub" / "notes.md", "notes");
+    fs::create_symlink("sub/notes.md", inner / ".planning" / "plan-inner" / "file.md");
+    fs::create_symlink("sub", inner / ".planning" / "plan-inner" / "folder");
+    fs::create_symlink("../gone.md", inner / ".planning" / "plan-inner" / "sub" / "gone.md");
+    // Every link below leads out of its plan: refused, and the worktree stays.
+    auto add_link = [&](std::string const &slug, fs::path const &target) {
+      auto const where = add_merged(slug);
+      auto const plan = where / ".planning" / ("plan-" + slug);
+      write_file(plan / "task_plan.md", "# plan\n");
+      fs::create_symlink(target, plan / "link.md");
+      return where;
+    };
+    // The saved link would lead to another place, because the worktree is not beside the checkout.
+    write_file(tmp.path / "work" / "repo" / "notes.md", "outside");
+    auto const relative = add_link("relative", "../../../notes.md");
+    auto const absolute = add_link("absolute", outside / "private.md");
+    // The worktree's own plan-b would replace the only copy.
+    write_file(plans / "plan-b" / "notes.md", "only copy");
+    auto const replaced = add_link("replaced", plans / "plan-b" / "notes.md");
+    write_file(replaced / ".planning" / "plan-b" / "notes.md", "new");
+    auto const sibling = add_link("sibling", "../plan-other/notes.md");
+    write_file(sibling / ".planning" / "plan-other" / "notes.md", "other");
+    auto const scratch = add_link("scratch", "../../scratch/data.md");
+    write_file(scratch / "scratch" / "data.md", "only copy");
     // A file where the main checkout has a folder, and the reverse.
     auto const types = add_merged("types");
     write_file(types / ".planning" / "plan-types" / "was_folder", "file now");
@@ -3293,23 +3299,6 @@ jobs:
     auto const linked = add_merged("linked");
     fs::create_directories(linked / ".planning");
     fs::create_directory_symlink(outside, linked / ".planning" / "plan-linked");
-    // A link back to the main checkout's own copy: refused, and that copy stays.
-    auto const back = add_merged("back");
-    write_file(plans / "plan-back" / "notes.md", "only copy");
-    fs::create_directories(back / ".planning" / "plan-back");
-    fs::create_symlink(plans / "plan-back" / "notes.md",
-                       back / ".planning" / "plan-back" / "notes.md");
-    // A link to an ignored file that goes away with the worktree: refused.
-    auto const scratch = add_merged("scratch");
-    write_file(scratch / "scratch" / "data.md", "only copy");
-    fs::create_directories(scratch / ".planning" / "plan-scratch");
-    fs::create_symlink("../../scratch/data.md", scratch / ".planning" / "plan-scratch" / "data.md");
-    // A link to another saved plan of the same worktree is fine.
-    auto const sibling = add_merged("sibling");
-    write_file(sibling / ".planning" / "plan-other" / "notes.md", "other");
-    fs::create_directories(sibling / ".planning" / "plan-sibling");
-    fs::create_symlink("../plan-other/notes.md",
-                       sibling / ".planning" / "plan-sibling" / "notes.md");
     (void)git_cmd(runner, main_repo, {"push", "-q", "origin", "main"});
     write_file(tmp.path / "state" / "agy-learn" / "reviews.jsonl", reviews);
 
@@ -3329,10 +3318,11 @@ jobs:
       return false;
     };
 
-    expect(!fs::exists(links) && !failed("wt/links"));
-    expect(read(plans / "plan-links" / "task_plan.md") == "# plan\n");
-    expect(fs::is_symlink(plans / "plan-links" / "file.md"));
-    expect(fs::is_symlink(plans / "plan-links" / "folder"));
+    expect(!fs::exists(inner) && !failed("wt/inner"));
+    expect(fs::is_symlink(plans / "plan-inner" / "file.md"));
+    expect(read(plans / "plan-inner" / "file.md") == "notes");
+    expect(read(plans / "plan-inner" / "folder" / "notes.md") == "notes");
+    expect(fs::is_symlink(plans / "plan-inner" / "sub" / "gone.md"));
 
     expect(!fs::exists(types) && !failed("wt/types"));
     expect(read(plans / "plan-types" / "was_folder") == "file now");
@@ -3341,16 +3331,15 @@ jobs:
     expect(fs::exists(linked) && failed("wt/linked"));
     expect(!fs::exists(plans / "plan-linked"));
 
-    expect(fs::exists(back) && failed("wt/back"));
-    expect(read(plans / "plan-back" / "notes.md") == "only copy");
-
-    expect(fs::exists(scratch) && failed("wt/scratch"));
+    for (auto const &where : {relative, absolute, replaced, sibling, scratch}) {
+      auto const slug = where.filename().string();
+      expect(fs::exists(where) && failed("wt/" + slug)) << slug;
+      expect(!fs::exists(plans / ("plan-" + slug))) << slug;
+    }
+    // Nothing of a refused worktree is copied, whichever plan is read first.
+    expect(read(plans / "plan-b" / "notes.md") == "only copy");
+    expect(!fs::exists(plans / "plan-other"));
     expect(read(scratch / "scratch" / "data.md") == "only copy");
-
-    expect(!fs::exists(sibling) && !failed("wt/sibling"));
-    expect(fs::is_symlink(plans / "plan-sibling" / "notes.md"));
-    expect(read(plans / "plan-sibling" / "notes.md") == "other");
-
     expect(read(outside / "private.md") == "private");
 
     // A worktree that shares the main checkout's plans: refused, and no plan entry is lost.
