@@ -24,6 +24,10 @@ on:
         description: JSON array of vcpkg groups whose upgrade workflow accepts recover_sha
         type: string
         default: '[]'
+      app-slug:
+        description: Exact GitHub App slug for upgrade recovery
+        type: string
+        default: ray-manaloto-mise-upgrade
 
 permissions: {}
 
@@ -65,6 +69,7 @@ jobs:
           SKIPPED: ${{ inputs.skipped }}
           AGGREGATES: ${{ inputs.aggregates }}
           UPGRADE_GROUPS: ${{ inputs.upgrade_groups }}
+          EXPECTED_APP_SLUG: ${{ inputs.app-slug }}
 
   report:
     name: Track an exhausted head

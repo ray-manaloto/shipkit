@@ -39,6 +39,11 @@ GitHub checks the called job's permissions before it runs. Bind trust to the cal
 workflow. A failed update stays open on the task board. The agent handling that PR should inspect
 the failed checks and fix the cause on `main` so the next run can retry.
 
+If your repository uses its own App, pass its exact slug as `app-slug` without the `[bot]`
+suffix. The default is `ray-manaloto-mise-upgrade`. The guard checks the token's App against
+this input before publication and again before arming auto-merge. An empty slug or a mismatch
+stops the run. An existing upgrade PR must come from that App's bot in the same repository.
+
 ## Retrying unassigned hosted jobs
 
 The [CI listener](.github/workflows/retry-ci.yml) runs on the default branch when CI completes.
@@ -71,6 +76,7 @@ on `main` with that exact head. The guard verifies the PR again without publishi
 it. Recovery respects a maintainer disabling auto-merge. It checks the last auto-merge event
 before dispatch and again before arming. To enable recovery, a reusable upgrade caller must
 set `retry_unassigned` to `true` for the covered groups and forward `recover_sha`.
+Pass the same `app-slug` to the retry listener and the upgrade workflow for these groups.
 Other upgrade callers still stop on a cancellation.
 
 ## Worktree location
