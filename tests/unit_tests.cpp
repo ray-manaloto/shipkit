@@ -639,6 +639,31 @@ suite shipkit_tests = [] {
       }
     }
 
+    // A process that rewrote its title has its arguments in argv[0]. They are never shown.
+    for (bool native : {false, true}) {
+      runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+        if (spec.argv.front() == "ps") {
+          return {0, "1 0 S init\n", "", false};
+        }
+        if (spec.argv[1] == "ls") {
+          return {0, R"([{"address":"t7","agent":"","state":"live","where":"s / t7"}])", "", false};
+        }
+        std::string const title = R"(["/srv/bin/tool run --key=hidden/value"])";
+        return {0,
+                R"({"address":"t7","state":"live","pid":)" + me + R"(,"argv":)" + title
+                  + R"(,"foreground":{"argv":)" + title + R"(,"cwd":")"
+                  + (native ? std::string("/srv/elsewhere") : here.string()) + R"(","pid":7}})",
+                "", false};
+      };
+      auto titled = shipkit::scan_live_agents(runner, here, false);
+      expect(titled.problems.size() == std::size_t{1});
+      if (!titled.problems.empty()) {
+        expect(titled.problems.front().contains("(tool pid " + (native ? me : "7") + ", live "))
+          << titled.problems.front();
+        expect(!titled.problems.front().contains("value")) << titled.problems.front();
+      }
+    }
+
     // A foreground match with no pid or argv says so instead of printing pid 0.
     runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
       if (spec.argv.front() == "ps") {
