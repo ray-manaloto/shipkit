@@ -1,0 +1,92 @@
+import assert from "node:assert/strict";
+
+function names(value) {
+  const list = JSON.parse(value);
+  assert(
+    Array.isArray(list) && list.length && list.every((s) => typeof s === "string" && s.trim()),
+    "Missing pins or checks",
+  );
+  return list;
+}
+
+// The App's push preserves auto-merge. Re-read the PR on each side of publication.
+export function decide(
+  phase,
+  { GITHUB_REPOSITORY: repo, GROUP, APP_SLUG, PINS, CHECKS },
+  get,
+  merge,
+) {
+  assert(phase === "disarm" || phase === "arm", "Unknown phase");
+  const pins = names(PINS),
+    checks = names(CHECKS);
+  assert(APP_SLUG === "ray-manaloto-mise-upgrade", "Unexpected upgrade App");
+  assert(/^vcpkg-[a-z0-9]+(-[a-z0-9]+)*$/.test(GROUP), "Unexpected group");
+  const branch = "mise/upgrade-" + GROUP;
+  const pulls = get(`pulls?state=open&head=${repo.split("/")[0]}:${branch}&per_page=2`);
+  assert(Array.isArray(pulls) && pulls.length <= 1, "Ambiguous upgrade PR");
+  if (pulls.length === 0) return;
+  const { number } = pulls[0];
+  assert(Number.isSafeInteger(number) && number > 0, "Missing PR number");
+  const pr = get(`pulls/${number}`);
+  assert(
+    pr.state === "open" &&
+      pr.number === number &&
+      pr.base.repo.full_name === repo &&
+      pr.base.ref === "main" &&
+      pr.head.repo.full_name === repo &&
+      pr.head.ref === branch &&
+      pr.user.type === "Bot" &&
+      pr.user.login === APP_SLUG + "[bot]",
+    "Unexpected PR origin",
+  );
+
+  // A request appearing during publication was never authorized for this tip.
+  assert(Object.hasOwn(pr, "auto_merge"), "Missing auto-merge state");
+  if (pr.auto_merge !== null) {
+    merge(number, "--disable-auto");
+    assert(get(`pulls/${number}`).auto_merge === null, "PR still armed");
+    assert(phase === "disarm", "PR unexpectedly armed during publication");
+  }
+  if (phase === "disarm") return;
+
+  assert(pr.draft === false && pr.commits === 1, "Ineligible PR");
+  const { sha } = pr.head;
+  assert(/^[a-f0-9]{40}$/.test(sha), "Missing PR head");
+  const tip = get(`commits/${sha}`);
+  const trailers = tip.commit.message.trimEnd().split("\n");
+  assert(
+    tip.sha === sha &&
+      tip.parents.length === 1 &&
+      trailers.at(-3) === "Mise-Upgrade-Group: " + GROUP &&
+      trailers.at(-2) === "Mise-Upgrade-Branch: " + branch &&
+      trailers.at(-1) === "Mise-Upgrade-Tree: " + tip.commit.tree.sha,
+    "Expected mise's own commit",
+  );
+  assert(
+    tip.files.length > 0 &&
+      tip.files.length === pr.changed_files &&
+      tip.files.every((file) => file.status === "modified" && pins.includes(file.filename)),
+    "Unexpected change",
+  );
+
+  // gh --auto may merge immediately if main is unprotected. Require every
+  // named check from GitHub Actions, even when no run has been created yet.
+  const rules = get("rules/branches/main");
+  const required = rules
+    .filter((rule) => rule.type === "required_status_checks")
+    .flatMap((rule) => rule.parameters.required_status_checks);
+  const actions = 15368;
+  assert(
+    checks.every((name) =>
+      required.some((r) => r.context === name && r.integration_id === actions),
+    ),
+    "Missing required GitHub Actions checks",
+  );
+  const runs = get(`commits/${sha}/check-runs?per_page=100`);
+  assert(runs.total_count === runs.check_runs.length, "Incomplete checks");
+  for (const run of runs.check_runs) {
+    if (checks.includes(run.name) && run.app.id === actions && run.status === "completed")
+      assert(run.conclusion === "success", "Check did not pass: " + run.name);
+  }
+  merge(number, "--auto", "--squash", "--match-head-commit", sha);
+}

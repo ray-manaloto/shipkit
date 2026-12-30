@@ -11,34 +11,89 @@ on:
         type: choice
         default: all
         options: [all, vcpkg-baseline, vcpkg-ut]
+  workflow_call:
+    inputs:
+      provider:
+        description: One vcpkg group from the caller's matrix
+        required: true
+        type: string
+      pins:
+        description: JSON array of paths this group can change
+        required: true
+        type: string
+      checks:
+        description: JSON array of required GitHub Actions check names on main
+        required: true
+        type: string
 
 permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}
+  group: mise-upgrade-${{ inputs.provider || 'shipkit' }}
   cancel-in-progress: false
 
 jobs:
   upgrade:
     name: Check ${{ matrix.group }}
-    if: ${{ github.repository == 'ray-manaloto/shipkit' && github.ref == 'refs/heads/main' }}
+    if: >-
+      ${{ github.repository_owner == 'ray-manaloto' && !github.event.repository.fork &&
+        github.ref == 'refs/heads/main' &&
+        (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+        ((github.repository == 'ray-manaloto/shipkit' && !inputs.provider) ||
+          (inputs.provider && inputs.pins && inputs.checks)) }}
     runs-on: ubuntu-26.04
     timeout-minutes: 20
+    environment: mise-upgrade
     permissions:
-      contents: write # Push the group's upgrade branch.
-      pull-requests: write # Open or update its PR.
+      id-token: write # Exchange this job's OIDC token for the App installation token.
+      contents: read # Read the exact commit and its path list.
+      pull-requests: read # Check the PR's origin, base, head and auto-merge state.
+      checks: read # Refuse completed red checks on the selected head.
     strategy:
       fail-fast: false
       matrix:
-        # An unknown dispatch value has no matrix and fails before checkout.
         group: >-
           ${{ fromJSON(
+            inputs.provider && format('[{0}]', toJSON(inputs.provider)) ||
             (!inputs.group || inputs.group == 'all') && '["vcpkg-baseline", "vcpkg-ut"]' ||
             inputs.group == 'vcpkg-baseline' && '["vcpkg-baseline"]' ||
             inputs.group == 'vcpkg-ut' && '["vcpkg-ut"]' || '[]') }}
+    env:
+      GROUP: ${{ matrix.group }}
+      PINS: >-
+        ${{ inputs.pins || (matrix.group == 'vcpkg-baseline' &&
+          '["vcpkg.json"]' || '["ports/ut/portfile.cmake","ports/ut/vcpkg.json"]') }}
+      CHECKS: >-
+        ${{ inputs.checks || '["hk check","Build & Test (Linux GCC 16)","Build & Test (Linux GCC 14 Release)","Build & Test (macOS AppleClang)"]' }}
     steps:
-      # The action owns checkout and mise upgrade --pr. Ubuntu supplies CMake.
+      - name: Obtain the repository's installation token via OIDC
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.MISE_UPGRADE_APP_CLIENT_ID }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Disable auto-merge before mise can move the branch
+        uses: $/.github/actions/vcpkg-merge
+        env:
+          PHASE: disarm
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+          GH_TOKEN: ${{ github.token }}
       - name: Open or update the pull request
         uses: jdx/mise-action/upgrade@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+        env:
+          MISE_NO_HOOKS: "1"
+          ACTIONS_ID_TOKEN_REQUEST_URL: ""
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ""
         with:
+          token: ${{ steps.app.outputs.token }}
           groups: ${{ matrix.group }}
+          version: 2026.12.21
+      - name: Check the new tip and request GitHub auto-merge
+        uses: $/.github/actions/vcpkg-merge
+        env:
+          PHASE: arm
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+          GH_TOKEN: ${{ github.token }}
