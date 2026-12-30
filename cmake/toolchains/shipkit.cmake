@@ -1,7 +1,7 @@
 # Toolchain for shipkit presets (cmake/presets/shipkit.json) and vcpkg triplets.
 #
 #   SHIPKIT_COMPILER       gcc16 | gcc14 | clang23 | appleclang | linux-gcc | linux-clang
-#   SHIPKIT_SANITIZER      none | asan | tsan
+#   SHIPKIT_SANITIZER      none | asan | tsan | rtsan
 #   SHIPKIT_HARDENING      none | fast | extensive | debug
 #   SHIPKIT_STATIC_STDLIB  OFF | ON (Linux static libstdc++/libgcc for portable release binaries)
 
@@ -13,7 +13,7 @@ set(
   CACHE STRING
   "Compiler: gcc16, gcc14, clang23, appleclang, linux-gcc, or linux-clang"
 )
-set(SHIPKIT_SANITIZER "none" CACHE STRING "Sanitizer: none, asan, or tsan")
+set(SHIPKIT_SANITIZER "none" CACHE STRING "Sanitizer: none, asan, tsan, or rtsan")
 set(
   SHIPKIT_HARDENING
   "none"
@@ -152,6 +152,12 @@ elseif(SHIPKIT_SANITIZER STREQUAL "tsan")
   endif()
   list(APPEND _shipkit_flags -fsanitize=thread -fno-omit-frame-pointer)
   list(APPEND _shipkit_link -fsanitize=thread)
+elseif(SHIPKIT_SANITIZER STREQUAL "rtsan")
+  if(NOT SHIPKIT_COMPILER STREQUAL "clang23")
+    message(FATAL_ERROR "Shipkit RealtimeSanitizer requires Clang 23")
+  endif()
+  list(APPEND _shipkit_flags -fsanitize=realtime -fno-omit-frame-pointer)
+  list(APPEND _shipkit_link -fsanitize=realtime)
 elseif(NOT SHIPKIT_SANITIZER STREQUAL "none")
   message(FATAL_ERROR "Unsupported SHIPKIT_SANITIZER '${SHIPKIT_SANITIZER}'")
 endif()
