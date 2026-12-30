@@ -244,6 +244,38 @@ namespace shipkit::util {
 
 namespace detail {
 
+// Where `path` leads with all links followed. No value when it leads nowhere: nothing can be lost
+// there. Any other failure is an error, because the target may exist.
+[[nodiscard]] inline auto resolve_target(std::filesystem::path const &path)
+  -> std::expected<std::optional<std::filesystem::path>, std::string> {
+  std::error_code ec;
+  auto target = std::filesystem::canonical(path, ec);
+  if (!ec) {
+    return target;
+  }
+  if (ec == std::errc::no_such_file_or_directory || ec == std::errc::not_a_directory
+      || ec == std::errc::too_many_symbolic_link_levels) {
+    return std::nullopt;
+  }
+  return std::unexpected(path.string() + ": cannot resolve: " + ec.message());
+}
+
+// Whether `path`, read from the folder `from` below some root, never climbs above that root.
+[[nodiscard]] inline auto stays_below_root(std::filesystem::path const &from,
+                                           std::filesystem::path const &path) -> bool {
+  int depth = 0;
+  for (auto const &part : from / path) {
+    if (part == "..") {
+      if (--depth < 0) {
+        return false;
+      }
+    } else if (!part.empty() && part != ".") {
+      ++depth;
+    }
+  }
+  return true;
+}
+
 [[nodiscard]] inline auto copy_entry_merge(std::filesystem::path const &src,
                                            std::filesystem::path const &dst)
   -> std::expected<void, std::string> {
@@ -287,60 +319,54 @@ namespace detail {
     return {};
   }
 
-  // A link to what it would replace: the link would remain and its content would be gone.
-  if (fs::is_symlink(src_st) && dst_exists && !fs::is_symlink(dst_st)) {
-    // A link that does not resolve has no content to lose.
-    if (auto const target = fs::canonical(src, ec); !ec) {
-      auto const replaced = fs::canonical(dst, ec);
-      if (ec) {
-        return fail(dst, "cannot resolve", ec);
-      }
-      if (is_inside(target, replaced)) {
-        return std::unexpected(src.string() + ": links to the entry it would replace");
-      }
-    }
-    ec.clear();
-  }
-
   // Anything that is not a directory replaces whatever the destination holds. It is written beside
   // the destination first, so that a failed copy leaves the older entry alone.
-  auto const tmp = dst.parent_path() / ("." + dst.filename().string() + ".shipkit-tmp");
-  auto give_up = [&](fs::path const &where, std::string_view what, std::error_code const &why) {
-    std::error_code ignored;
-    fs::remove(tmp, ignored);
-    return fail(where, what, why);
-  };
-  fs::remove(tmp, ec);
-  if (ec) {
-    return fail(tmp, "cannot remove old temporary file", ec);
+  if (!fs::is_symlink(src_st) && !fs::is_regular_file(src_st)) {
+    return std::unexpected(src.string() + ": unsupported file type");
   }
+  fs::path link_target;
   if (fs::is_symlink(src_st)) {
-    auto const target = fs::read_symlink(src, ec);
+    link_target = fs::read_symlink(src, ec);
     if (ec) {
       return fail(src, "cannot read symlink", ec);
     }
-    fs::create_symlink(target, tmp, ec);
-    if (ec) {
-      return give_up(dst, "cannot create symlink", ec);
-    }
-  } else if (fs::is_regular_file(src_st)) {
-    fs::copy_file(src, tmp, ec);
-    if (ec) {
-      return give_up(dst, "cannot copy file", ec);
-    }
+  }
+  // A name that is taken belongs to someone else, so look for a free one.
+  fs::path tmp;
+  auto tmp_type = fs::file_type::unknown;
+  for (int n = 0; n < 100 && tmp_type != fs::file_type::not_found; ++n) {
+    tmp = dst.parent_path() / ("." + dst.filename().string() + ".shipkit-tmp-" + std::to_string(n));
+    tmp_type = fs::symlink_status(tmp, ec).type();
+  }
+  if (tmp_type != fs::file_type::not_found) {
+    return std::unexpected(tmp.string() + ": no free temporary name");
+  }
+  auto give_up = [&](std::string_view what, std::error_code const &why) {
+    std::error_code ignored;
+    fs::remove(tmp, ignored);
+    return fail(dst, what, why);
+  };
+  if (fs::is_symlink(src_st)) {
+    fs::create_symlink(link_target, tmp, ec);
   } else {
-    return std::unexpected(src.string() + ": unsupported file type");
+    fs::copy_file(src, tmp, ec);
+  }
+  if (ec == std::errc::file_exists) {
+    return fail(tmp, "temporary name was taken meanwhile", ec);
+  }
+  if (ec) {
+    return give_up("cannot copy entry", ec);
   }
   if (fs::is_directory(dst_st)) {
     fs::remove_all(dst, ec);
     if (ec) {
-      return give_up(dst, "cannot replace existing entry", ec);
+      return give_up("cannot replace existing entry", ec);
     }
   }
   // rename() replaces a symlink itself, never its target.
   fs::rename(tmp, dst, ec);
   if (ec) {
-    return give_up(dst, "cannot replace existing entry", ec);
+    return give_up("cannot replace existing entry", ec);
   }
   return {};
 }
@@ -352,8 +378,8 @@ namespace detail {
 // overwritten, and an entry whose type differs from the source is replaced. Files
 // that exist only in `dst` are kept (unless a directory there is replaced by a non-directory).
 // Symlink targets are copied verbatim. The error names the offending path.
-// The same folder reached by two paths is refused, and so is a link to the entry it would
-// replace: both would delete the files.
+// Refused before anything is changed, because replacing entries could delete the only copy: the same
+// folder reached by two paths, and a link in `src` that leads into `dst`.
 [[nodiscard]] inline auto copy_plan_tree(std::filesystem::path const &src,
                                          std::filesystem::path const &dst)
   -> std::expected<void, std::string> {
@@ -364,14 +390,109 @@ namespace detail {
   }
   auto const dst_st = std::filesystem::symlink_status(dst, ec);
   if (std::filesystem::is_directory(dst_st)) {
+    auto const real_dst = std::filesystem::canonical(dst, ec);
+    if (ec) {
+      return std::unexpected(dst.string() + ": cannot resolve: " + ec.message());
+    }
     bool const same = std::filesystem::equivalent(src, dst, ec);
-    if (ec || same) {
-      return std::unexpected(dst.string() + ": "
-                             + (ec ? "cannot compare with the source: " + ec.message()
-                                   : std::string("is the source folder itself")));
+    if (ec) {
+      return std::unexpected(dst.string() + ": cannot compare with the source: " + ec.message());
+    }
+    if (same) {
+      return std::unexpected(dst.string() + ": is the source folder itself");
+    }
+    for (std::filesystem::recursive_directory_iterator it(src, ec), end; !ec && it != end;
+         it.increment(ec)) {
+      if (!std::filesystem::is_symlink(it->symlink_status(ec))) {
+        if (ec) {
+          break;
+        }
+        continue;
+      }
+      auto const target = detail::resolve_target(it->path());
+      if (!target.has_value()) {
+        return std::unexpected(target.error());
+      }
+      if (target->has_value() && is_inside(**target, real_dst)) {
+        return std::unexpected(it->path().string() + ": links into " + dst.string()
+                               + ", where the plan is saved");
+      }
+    }
+    if (ec) {
+      return std::unexpected(src.string() + ": cannot list: " + ec.message());
     }
   }
   return detail::copy_entry_merge(src, dst);
+}
+
+// Call this before copy_plan_tree when `worktree` is removed afterwards. Links are saved as links, so
+// a link into or through the worktree itself would break. It is safe only if the target is saved too,
+// or stays, and the link still finds it: a relative link that stays inside `saved`. `saved` is
+// `plan`, or its parent when every plan folder in there is saved. Loose files in there never are.
+[[nodiscard]] inline auto check_plan_links(std::filesystem::path const &plan,
+                                           std::filesystem::path const &worktree,
+                                           std::filesystem::path const &saved)
+  -> std::expected<void, std::string> {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  auto const real_worktree = fs::canonical(worktree, ec);
+  if (ec) {
+    return std::unexpected(worktree.string() + ": cannot resolve: " + ec.message());
+  }
+  auto const real_saved = fs::canonical(saved, ec);
+  if (ec) {
+    return std::unexpected(saved.string() + ": cannot resolve: " + ec.message());
+  }
+  auto is_saved = [&](fs::path const &target) {
+    if (!is_inside(target, real_saved)) {
+      return false;
+    }
+    std::error_code dir_ec;
+    return saved == plan
+           || (target != real_saved
+               && fs::is_directory(real_saved / *target.lexically_relative(real_saved).begin(),
+                                   dir_ec));
+  };
+  for (fs::recursive_directory_iterator it(plan, ec), end; !ec && it != end; it.increment(ec)) {
+    std::error_code link_ec;
+    bool const is_link = it->is_symlink(link_ec);
+    if (link_ec) {
+      return std::unexpected(it->path().string() + ": cannot inspect: " + link_ec.message());
+    }
+    if (!is_link) {
+      continue;
+    }
+    auto const target = detail::resolve_target(it->path());
+    if (!target.has_value()) {
+      return std::unexpected(target.error());
+    }
+    if (!target->has_value()) {
+      continue; // Nothing to lose.
+    }
+    auto const link = fs::read_symlink(it->path(), link_ec);
+    if (link_ec) {
+      return std::unexpected(it->path().string() + ": cannot read symlink: " + link_ec.message());
+    }
+    // An absolute `link` replaces the folder in front of it.
+    auto const next = fs::canonical((it->path().parent_path() / link).parent_path(), link_ec);
+    if (link_ec) {
+      return std::unexpected(it->path().string() + ": cannot resolve: " + link_ec.message());
+    }
+    bool const target_stays = !is_inside(**target, real_worktree);
+    if (target_stays && !is_inside(next, real_worktree)) {
+      continue;
+    }
+    if ((target_stays || is_saved(**target)) && link.is_relative()
+        && detail::stays_below_root(it->path().parent_path().lexically_relative(saved), link)) {
+      continue;
+    }
+    return std::unexpected(it->path().string() + ": the link to " + link.string()
+                           + " would break when the worktree is removed");
+  }
+  if (ec) {
+    return std::unexpected(plan.string() + ": cannot list: " + ec.message());
+  }
+  return {};
 }
 
 } // namespace shipkit::util

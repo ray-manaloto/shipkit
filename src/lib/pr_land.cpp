@@ -399,6 +399,11 @@ auto run_pr_land(ProcessRunner &runner, PrLandOptions const &opts, std::ostream 
     if (!plan_id.empty() && std::filesystem::is_directory(plan_src, ec) && !ec) {
       auto const archive = (on_base ? main_root : *common_dir) / ".planning";
       auto const dst_dir = archive / plan_id;
+      // Only this plan folder is saved, so a link to another one is not safe either.
+      if (auto safe = util::check_plan_links(plan_src, wt_path, plan_src); !safe.has_value()) {
+        return err(ExitCode::refused, "cannot save .planning/" + plan_id + " (" + safe.error()
+                                        + "); worktree left in place");
+      }
       std::filesystem::create_directories(archive, ec);
       if (ec) {
         return err(ExitCode::refused,

@@ -4,7 +4,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
-#include <expected>
 #include <format>
 #include <fstream>
 #include <map>
@@ -467,46 +466,6 @@ auto allowlist_blocker(std::filesystem::path const &main_root,
     accepted += (accepted.empty() ? "" : ", ") + candidate.string();
   }
   return std::string(kNeedsOwner) + "; worktree is not at any shipkit location (" + accepted + ")";
-}
-
-// A plan is saved with its links as links. The target of a link into the worktree itself goes away
-// with the worktree, unless it lies in one of the plan folders, which are all saved.
-auto check_plan_links(std::filesystem::path const &plan, std::filesystem::path const &worktree)
-  -> std::expected<void, std::string> {
-  namespace fs = std::filesystem;
-  std::error_code ec;
-  auto const real_worktree = fs::canonical(worktree, ec);
-  if (ec) {
-    return std::unexpected(worktree.string() + ": cannot resolve: " + ec.message());
-  }
-  auto const real_planning = fs::canonical(plan.parent_path(), ec);
-  if (ec) {
-    return std::unexpected(plan.parent_path().string() + ": cannot resolve: " + ec.message());
-  }
-  for (fs::recursive_directory_iterator it(plan, ec), end; !ec && it != end; it.increment(ec)) {
-    std::error_code link_ec;
-    if (!it->is_symlink(link_ec)) {
-      if (link_ec) {
-        return std::unexpected(it->path().string() + ": cannot inspect: " + link_ec.message());
-      }
-      continue;
-    }
-    auto const target = fs::canonical(it->path(), link_ec);
-    if (link_ec || !util::is_inside(target, real_worktree)) {
-      continue; // No content to lose, or content that stays.
-    }
-    if (target != real_planning && util::is_inside(target, real_planning)
-        && fs::is_directory(real_planning / *target.lexically_relative(real_planning).begin(),
-                            link_ec)) {
-      continue;
-    }
-    return std::unexpected(it->path().string() + ": links to " + target.string()
-                           + ", which is removed with the worktree");
-  }
-  if (ec) {
-    return std::unexpected(plan.string() + ": cannot list: " + ec.message());
-  }
-  return {};
 }
 
 auto prune_blocker(ProcessRunner &runner, GitClient const &main_git,
@@ -1308,9 +1267,10 @@ auto prune_merged_worktrees(ProcessRunner &runner, std::filesystem::path const &
                 preserve_failed = true;
                 break;
               }
-              auto const copied = check_plan_links(p.path(), *entry.worktree).and_then([&] {
-                return util::copy_plan_tree(p.path(), dst);
-              });
+              auto const copied =
+                util::check_plan_links(p.path(), *entry.worktree, planning).and_then([&] {
+                  return util::copy_plan_tree(p.path(), dst);
+                });
               if (!copied.has_value()) {
                 report.failed.push_back(label + ": cannot preserve " + p.path().string() + ": "
                                         + copied.error());

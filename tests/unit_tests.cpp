@@ -1418,7 +1418,7 @@ jobs:
     auto const upstream = tmp.path / "upstream";
     auto const source = tmp.path / "source";
     (void)git_cmd(real, tmp.path, {"init", "-q", "-b", "main", upstream.string()});
-    commit_file(real, upstream, ".gitignore", ".planning/\nmise.local.toml\n");
+    commit_file(real, upstream, ".gitignore", ".planning/\nmise.local.toml\nscratch/\n");
     auto const base = git_cmd(real, upstream, {"rev-parse", "HEAD"});
     (void)git_cmd(real, upstream, {"worktree", "add", "-q", "-b", "source", source.string()});
     commit_file(real, source, "squashed.txt");
@@ -1452,6 +1452,8 @@ jobs:
                                    "checkout at delete",
                                    "recreated",
                                    "restore collision",
+                                   "link to scratch",
+                                   "link to other plan",
                                    "dirty base",
                                    "base ahead",
                                    "off base",
@@ -1475,6 +1477,14 @@ jobs:
       (void)git_cmd(real, topic, {"config", "branch.wt/feat.description", "land me"});
       write_file(topic / "mise.local.toml", "[env]\nPLAN_ID = \"plan-feat\"\n");
       write_file(topic / plan, "# squash plan\n");
+      // Ignored files that a plan links to. Landing saves only its own plan folder.
+      std::string const linked =
+        mode == "link to scratch" ? "scratch/data.md" : ".planning/plan-other/data.md";
+      if (mode.starts_with("link to")) {
+        write_file(topic / linked, "only copy");
+        std::filesystem::create_symlink("../../" + linked,
+                                        (topic / plan).parent_path() / "data.md");
+      }
       if (mode == "dirty base") {
         write_file(local / "squashed.txt", "keep me\n");
       } else if (mode == "base ahead") {
@@ -1637,6 +1647,11 @@ jobs:
             << mode;
         } else if (mode == "off base ahead" || mode == "off base occupied") {
           expect(!landed && landed.error().message.contains("could not fast-forward")) << mode;
+        } else if (mode.starts_with("link to")) {
+          expect(!landed && landed.error().message.contains("when the worktree is removed"))
+            << mode;
+          expect(std::filesystem::is_regular_file(topic / linked)) << mode;
+          expect(!std::filesystem::exists(local / ".planning")) << mode;
         } else if (mode == "dirty base") {
           expect(!landed && landed.error().message.contains("uncommitted tracked changes")) << mode;
         } else if (mode == "base ahead") {
@@ -2688,7 +2703,7 @@ jobs:
       expect(fs::is_regular_file(plan / "task_plan.md"));
     }
     {
-      // A link to the entry that it would replace, or into it, is refused and that entry stays.
+      // A link into the folder that the plan is saved to is refused, and that folder stays.
       TempDir back("plan-copy-back");
       auto const kept = back.path / "main" / "plan";
       write_file(kept / "notes" / "sub" / "a.md", "only copy");
@@ -2701,6 +2716,11 @@ jobs:
         std::error_code ec; // A link to itself would make the plain call throw.
         expect(fs::is_regular_file(kept / "notes" / "sub" / "a.md", ec));
       }
+      // The same when it is another entry that replaces the target.
+      fs::rename(plan / "notes", plan / "link");
+      write_file(plan / "notes", "file now");
+      expect(!shipkit::util::copy_plan_tree(plan, kept).has_value());
+      expect(fs::is_regular_file(kept / "notes" / "sub" / "a.md"));
     }
     {
       // An entry that cannot be copied leaves the older copy alone, and no temporary file behind.
@@ -2720,6 +2740,16 @@ jobs:
         expect(fs::is_regular_file(kept / "notes.md"));
       }
       expect(std::distance(fs::directory_iterator(kept), fs::directory_iterator()) == 1);
+      // Names that look like temporary files belong to someone else, also when the copy fails.
+      for (auto const *name : {".notes.md.shipkit-tmp", ".notes.md.shipkit-tmp-0"}) {
+        write_file(kept / name, "not ours");
+      }
+      expect(::geteuid() == 0 || !shipkit::util::copy_plan_tree(plan, kept).has_value());
+      expect(std::distance(fs::directory_iterator(kept), fs::directory_iterator()) == 3);
+      fs::remove(plan / "notes.md");
+      write_file(plan / "notes.md", "new");
+      expect(shipkit::util::copy_plan_tree(plan, kept).has_value());
+      expect(std::distance(fs::directory_iterator(kept), fs::directory_iterator()) == 3);
     }
     {
       // A genuine error names the conflicting path.
@@ -2735,6 +2765,61 @@ jobs:
         expect(!res.has_value());
         expect(!res.has_value() && res.error().find("task_plan.md") != std::string::npos);
       }
+    }
+  };
+
+  "check_plan_links refuses what goes away with the worktree"_test = [] {
+    namespace fs = std::filesystem;
+    TempDir tmp("plan-links");
+    auto const worktree = tmp.path / "wt";
+    auto const planning = worktree / ".planning";
+    auto const plan = planning / "plan";
+    write_file(plan / "task_plan.md", "plan");
+    write_file(planning / "other" / "notes.md", "other");
+    write_file(planning / "loose.md", "loose");
+    write_file(worktree / "scratch" / "data.md", "ignored");
+    write_file(tmp.path / "outside.md", "stays");
+    fs::create_symlink(tmp.path / "outside.md", worktree / "scratch" / "hop");
+    fs::create_symlink(tmp.path / "outside.md", plan / "hop");
+    fs::create_directories(plan / "sub");
+    auto const link = plan / "sub" / "link";
+
+    struct Case {
+      fs::path target;
+      bool prune; // Every plan folder is saved.
+      bool land; // Only this one is.
+    };
+    for (auto const &row : std::vector<Case>{
+           {"../task_plan.md", true, true},
+           {"../../plan/task_plan.md", true, false},
+           {"../../other/notes.md", true, false},
+           {"../../loose.md", false, false},
+           {"../../../scratch/data.md", false, false},
+           {"../../../../wt/.planning/plan/task_plan.md", false, false},
+           {plan / "task_plan.md", false, false},
+           {planning / "other" / "notes.md", false, false},
+           {worktree / "scratch" / "data.md", false, false},
+           {tmp.path / "outside.md", true, true},
+           {"../hop", true, true},
+           {"../../../scratch/hop", false, false},
+           {plan / "hop", false, false},
+           {"missing.md", true, true},
+           {"link", true, true},
+         }) {
+      fs::create_symlink(row.target, link);
+      expect(shipkit::util::check_plan_links(plan, worktree, planning).has_value() == row.prune)
+        << row.target.string();
+      expect(shipkit::util::check_plan_links(plan, worktree, plan).has_value() == row.land)
+        << row.target.string();
+      fs::remove(link);
+    }
+    if (::geteuid() != 0) {
+      // The target may exist, so it counts as lost.
+      fs::create_symlink(worktree / "scratch" / "data.md", link);
+      fs::permissions(worktree / "scratch", fs::perms::none);
+      auto const unknown = shipkit::util::check_plan_links(plan, worktree, planning);
+      fs::permissions(worktree / "scratch", fs::perms::owner_all);
+      expect(!unknown.has_value() && unknown.error().contains("cannot resolve"));
     }
   };
 
