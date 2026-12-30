@@ -22,7 +22,7 @@ runs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         repository: ray-manaloto/dotfiles-v2
-        ref: 8d652d60b26aa01101ce08b9ecaa49097a6f6fe4
+        ref: e69ef35e0c8c1fe86901881f358784ddf3b9f543
         path: .shipkit-tools
         persist-credentials: false
         sparse-checkout-cone-mode: false

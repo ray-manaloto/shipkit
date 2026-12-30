@@ -40,7 +40,8 @@ function fixture() {
   const rules = [
     { type: "required_status_checks", parameters: { required_status_checks: required } },
   ];
-  const checks = required.map(({ context: name }) => ({
+  const checks = required.map(({ context: name }, i) => ({
+    id: i + 1,
     name,
     app: { id: 15368 },
     status: "completed",
@@ -53,7 +54,7 @@ function fixture() {
     if (route.startsWith("rules/branches/main")) return rules;
     if (route === `commits/${next}`) return tip;
     if (route.startsWith(`commits/${next}/check-runs`))
-      return { total_count: 2, check_runs: checks };
+      return [{ total_count: 2, check_runs: checks }];
     assert.fail("Unexpected GET " + route);
   }
   function merge(...args) {
@@ -104,6 +105,7 @@ for (const [name, change] of Object.entries({
   "wrong mise group": (f) =>
     (f.tip.commit.message = f.tip.commit.message.replace("vcpkg-ut", "other")),
   "truncated checks": (f) => f.checks.pop(),
+  "overlapping pages": (f) => (f.checks[1].id = f.checks[0].id),
   "missing check rule": (f) => f.required.pop(),
   "wrong check source": (f) => (f.required[0].integration_id = 99),
   "red check": (f) => (f.checks[1].conclusion = "failure"),
@@ -173,5 +175,24 @@ test("GitHub waits for pending checks only under the verified main rules", () =>
   f.checks[0].status = "in_progress";
   f.checks[0].conclusion = null;
   f.run("arm");
+  assert.deepEqual(f.writes, [[42, "--auto", "--squash", "--match-head-commit", next]]);
+});
+
+test("read beyond 100 checks and refuse a red required check on page two", () => {
+  const f = fixture();
+  const first = Array.from({ length: 100 }, (_, i) => ({ ...f.checks[0], id: i + 3 }));
+  function get(route, ...flags) {
+    if (!route.includes("/check-runs")) return f.get(route);
+    assert.deepEqual(flags, ["--paginate", "--slurp"]);
+    return [
+      { total_count: 101, check_runs: first },
+      { total_count: 101, check_runs: [f.checks[1]] },
+    ];
+  }
+  f.checks[1].conclusion = "failure";
+  assert.throws(() => decide("arm", settings, get, f.merge), /Check did not pass/);
+  assert.deepEqual(f.writes, []);
+  f.checks[1].conclusion = "success";
+  decide("arm", settings, get, f.merge);
   assert.deepEqual(f.writes, [[42, "--auto", "--squash", "--match-head-commit", next]]);
 });

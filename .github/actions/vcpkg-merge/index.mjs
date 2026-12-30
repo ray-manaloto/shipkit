@@ -7,6 +7,6 @@ const gh = (token, args) =>
 decide(
   PHASE,
   process.env,
-  (route) => JSON.parse(gh(GH_TOKEN, ["api", `repos/${repo}/${route}`])),
+  (route, ...flags) => JSON.parse(gh(GH_TOKEN, ["api", `repos/${repo}/${route}`, ...flags])),
   (number, ...flags) => gh(APP_TOKEN, ["pr", "merge", String(number), "--repo", repo, ...flags]),
 );

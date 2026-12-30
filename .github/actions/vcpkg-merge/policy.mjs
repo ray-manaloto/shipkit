@@ -82,9 +82,15 @@ export function decide(
     ),
     "Missing required GitHub Actions checks",
   );
-  const runs = get(`commits/${sha}/check-runs?per_page=100`);
-  assert(runs.total_count === runs.check_runs.length, "Incomplete checks");
-  for (const run of runs.check_runs) {
+  const pages = get(`commits/${sha}/check-runs?per_page=100`, "--paginate", "--slurp");
+  const runs = pages.flatMap((page) => page.check_runs);
+  assert(
+    pages.length &&
+      pages.every((page) => page.total_count === runs.length) &&
+      new Set(runs.map((run) => run.id)).size === runs.length,
+    "Incomplete checks",
+  );
+  for (const run of runs) {
     if (checks.includes(run.name) && run.app.id === actions && run.status === "completed")
       assert(run.conclusion === "success", "Check did not pass: " + run.name);
   }
