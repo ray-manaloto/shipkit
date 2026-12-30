@@ -24,17 +24,16 @@ plan = 'cmake -P "$MISE_DEPS_ROOT/cmake/vcpkg-upgrade.cmake" plan'
 apply = 'cmake -P "$MISE_DEPS_ROOT/cmake/vcpkg-upgrade.cmake" apply'
 
 [upgrade_prs]
+# One pin per group, including major updates. The workflow guards that one branch.
 automerge = false
 minimum_release_age = "24h"
 
 [upgrade_prs.groups.vcpkg-baseline]
 vcpkg-baseline = ["*"]
 minimum_release_age = "1h"
-breaking = "separate"
 
 [upgrade_prs.groups.vcpkg-ut]
 vcpkg-ut = ["*"]
-breaking = "separate"
 
 [tasks.check]
 description = "Run all hk lint/hygiene checks"
