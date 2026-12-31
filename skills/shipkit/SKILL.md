@@ -118,6 +118,7 @@ root = "~/dev/worktrees" # optional; `--root` and `$SHIPKIT_WORKTREE_ROOT` take 
 
 1. Create a worktree with `shipkit worktree new <slug>`.
 2. Run repository review gates, then `shipkit pr ship --title "<title>" --body-file <file>`.
+   Without an open PR it refuses before the gates and the push when one of the two is missing.
 3. `shipkit pr ship` never merges automatically. Repository-level `allow_auto_merge` alone
    only warns; an actual auto-merge request on the PR refuses (disable it with
    `gh pr merge --disable-auto`). Once `READY`, re-run `hk` on the exact head

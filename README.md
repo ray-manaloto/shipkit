@@ -10,7 +10,7 @@ mise use -g "github:ray-manaloto/shipkit@0.1.10"
 
 ## Subcommands
 
-- `shipkit pr ship` — run repo gates, push `wt/*`, open or inspect PR, wait via `gh event listen`, sweep bot comments, and print `READY` with the sanctioned merge command.
+- `shipkit pr ship` — run repo gates, push `wt/*`, open or inspect PR, wait via `gh event listen`, sweep bot comments, and print `READY` with the sanctioned merge command. Without an open PR it needs `--title` and `--body-file`, and refuses before the gates when one is missing.
 - `shipkit pr land` — verify merged state and `post-task-learn` review, fast-forward base, run repo post-land hooks, save every plan folder in `.planning/`, remove worktree and branch, and tidy finished Herdr agent tabs.
 - `shipkit worktree new <slug>` — create the worktree (see [Worktree location](#worktree-location)) on `wt/<slug>`, initialize `planning-with-files` with a plan name that no saved plan has yet (it refuses when it cannot list the saved plans), optionally link `--issue`, and pin `mise.local.toml`.
 - `shipkit worktree rm <slug>` — remove the worktree checked out on `wt/<slug>` (wherever git lists it), save every plan folder in `.planning/` and delete the branch.
