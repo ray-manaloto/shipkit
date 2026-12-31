@@ -572,6 +572,122 @@ suite shipkit_tests = [] {
     }
   };
 
+  "terminal occupancy refusal names the pid, live cwd and launch folder"_test = [] {
+    TempDir tmp("shipkit-occupancy");
+    auto const root = tmp.path / "wt";
+    std::filesystem::create_directories(root / "sub");
+    ScopedEnv no_term("HC_TERMINAL_ID", std::nullopt);
+    ScopedEnv no_herdr("HERDR_TERMINAL", std::nullopt);
+    ScopedEnv no_parent("SHIPKIT_LAND_PARENT", std::nullopt);
+    MockRunner runner;
+    runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+      if (spec.argv.front() == "ps") {
+        return {0, "1 0 S init\n", "", false};
+      }
+      if (spec.argv[1] == "ls") {
+        return {0, R"([{"address":"t4dr","agent":"","state":"live","where":"space / t4dr"}])", "",
+                false};
+      }
+      // The launch folder (top-level cwd) is elsewhere; the foreground shell is inside.
+      return {0,
+              R"({"address":"t4dr","state":"live","cwd":"/srv/launch","pid":66770,)"
+              R"("argv":["/bin/zsh"],"foreground":{"argv":["/usr/bin/zsh","-l"],"cwd":")"
+                + (root / "sub").string() + R"(","pid":66771}})",
+              "", false};
+    };
+    auto scan = shipkit::scan_live_agents(runner, root, false);
+    expect(scan.problems.size() == std::size_t{1});
+    if (!scan.problems.empty()) {
+      expect(scan.problems.front()
+             == "t4dr (t4dr): terminal occupies worktree (zsh pid 66771, live foreground cwd "
+                  + (root / "sub").string()
+                  + "; launched in /srv/launch); move it or close it first")
+        << scan.problems.front();
+    }
+
+    // Native cwd: the foreground cwd is elsewhere, the terminal process itself sits inside.
+    // `hc get` has a null launch folder, so the `hc ls` cwd is used; unknown pid and name show
+    // as unknown rather than as values.
+    auto const here = std::filesystem::current_path();
+    auto const me = std::to_string(::getpid());
+    for (bool with_argv : {true, false}) {
+      runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+        if (spec.argv.front() == "ps") {
+          return {0, "1 0 S init\n", "", false};
+        }
+        if (spec.argv[1] == "ls") {
+          return {
+            0,
+            R"([{"address":"t5","agent":"","state":"live","cwd":"/srv/from-ls","where":"s / t5"}])",
+            "", false};
+        }
+        return {0,
+                R"({"address":"t5","state":"live","cwd":null,"pid":)" + me + R"(,"argv":)"
+                  + (with_argv ? R"(["/bin/bash"])" : "[]")
+                  + R"(,"foreground":{"argv":[],"cwd":"/srv/elsewhere","pid":0}})",
+                "", false};
+      };
+      auto native = shipkit::scan_live_agents(runner, here, false);
+      expect(native.problems.size() == std::size_t{1});
+      if (!native.problems.empty()) {
+        expect(native.problems.front()
+               == "t5 (t5): terminal occupies worktree ("
+                    + std::string(with_argv ? "bash" : "unknown process") + " pid " + me
+                    + ", live native cwd " + here.string()
+                    + "; launched in /srv/from-ls); move it or close it first")
+          << native.problems.front();
+      }
+    }
+
+    // A process that rewrote its title has its arguments in argv[0]. They are never shown.
+    for (bool native : {false, true}) {
+      runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+        if (spec.argv.front() == "ps") {
+          return {0, "1 0 S init\n", "", false};
+        }
+        if (spec.argv[1] == "ls") {
+          return {0, R"([{"address":"t7","agent":"","state":"live","where":"s / t7"}])", "", false};
+        }
+        std::string const title = R"(["/srv/bin/tool run --key=hidden/value"])";
+        return {0,
+                R"({"address":"t7","state":"live","pid":)" + me + R"(,"argv":)" + title
+                  + R"(,"foreground":{"argv":)" + title + R"(,"cwd":")"
+                  + (native ? std::string("/srv/elsewhere") : here.string()) + R"(","pid":7}})",
+                "", false};
+      };
+      auto titled = shipkit::scan_live_agents(runner, here, false);
+      expect(titled.problems.size() == std::size_t{1});
+      if (!titled.problems.empty()) {
+        expect(titled.problems.front().contains("(tool pid " + (native ? me : "7") + ", live "))
+          << titled.problems.front();
+        expect(!titled.problems.front().contains("value")) << titled.problems.front();
+      }
+    }
+
+    // A foreground match with no pid or argv says so instead of printing pid 0.
+    runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+      if (spec.argv.front() == "ps") {
+        return {0, "1 0 S init\n", "", false};
+      }
+      if (spec.argv[1] == "ls") {
+        return {0, R"([{"address":"t6","agent":"","state":"live","where":"s / t6"}])", "", false};
+      }
+      return {0,
+              R"({"address":"t6","state":"live","foreground":{"argv":[],"cwd":")"
+                + (root / "sub").string() + R"("}})",
+              "", false};
+    };
+    auto unknown = shipkit::scan_live_agents(runner, root, false);
+    expect(unknown.problems.size() == std::size_t{1});
+    if (!unknown.problems.empty()) {
+      expect(unknown.problems.front()
+             == "t6 (t6): terminal occupies worktree (unknown process pid unknown, live foreground "
+                "cwd "
+                  + (root / "sub").string() + "; launched in unknown); move it or close it first")
+        << unknown.problems.front();
+    }
+  };
+
   "landing env keeps the mise location variables and drops other MISE_* names"_test = [] {
     auto contains = [](std::vector<std::string_view> const &names, std::string_view name) {
       return std::ranges::find(names, name) != names.end();

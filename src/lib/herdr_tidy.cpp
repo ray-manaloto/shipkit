@@ -38,6 +38,9 @@ struct Foreground {
 struct TerminalDetail {
   std::string address;
   std::string state;
+  // The folder the tab was launched in; never its live cwd. Optional: it is evidence only, so
+  // a null or absent value must never fail the scan.
+  std::optional<std::string> cwd;
   std::optional<Foreground> foreground;
   int pid = 0;
   std::vector<std::string> argv;
@@ -61,6 +64,16 @@ auto is_managed_agent(std::string_view agent) -> bool {
 }
 
 namespace {
+
+// Only the program's file name. A process can rewrite its title, and argv[0] then holds its
+// arguments too.
+auto program_name(std::vector<std::string> const &argv) -> std::string {
+  if (argv.empty()) {
+    return {};
+  }
+  auto const &title = argv.front();
+  return std::filesystem::path(title.substr(0, title.find_first_of(" \t\r\n"))).filename().string();
+}
 
 auto is_finished_status(std::string_view status) -> bool {
   return status == "done" || status == "idle";
@@ -208,9 +221,14 @@ auto scan_live_agents(ProcessRunner &runner, std::filesystem::path const &root, 
       }
       std::filesystem::path cwd;
       int pid = 0;
+      // Which process matched and where its cwd came from, for the refusal's evidence.
+      std::string process;
+      std::string cwd_source;
       if (detail.foreground) {
         cwd = detail.foreground->cwd;
         pid = detail.foreground->pid;
+        cwd_source = "foreground";
+        process = program_name(detail.foreground->argv);
       }
       if (!util::is_inside(cwd, root) && detail.pid > 0
           && (!managed
@@ -226,6 +244,8 @@ auto scan_live_agents(ProcessRunner &runner, std::filesystem::path const &root, 
         if (cwd.empty() || util::is_inside(*native_cwd, root)) {
           cwd = *native_cwd;
           pid = detail.pid;
+          cwd_source = "native";
+          process = program_name(detail.argv);
         }
       }
       if (!cwd.is_absolute()) {
@@ -235,8 +255,14 @@ auto scan_live_agents(ProcessRunner &runner, std::filesystem::path const &root, 
       if (util::is_inside(cwd, root)) {
         if (!managed) {
           // A foreground shell PID also covers builtins and shells with background jobs.
-          scan.problems.push_back(label
-                                  + ": terminal occupies worktree; move it or close it first");
+          std::string const launched = detail.cwd.value_or("").empty() ? tab.cwd : *detail.cwd;
+          scan.problems.push_back(
+            label + ": terminal occupies worktree ("
+            + (process.empty() ? std::string("unknown process") : process) + " pid "
+            + (pid > 0 ? std::to_string(pid) : std::string("unknown")) + ", live " + cwd_source
+            + " cwd " + cwd.string() + "; launched in "
+            + (launched.empty() ? std::string("unknown") : launched)
+            + "); move it or close it first");
         } else if (allow_self && me == tab.address) {
           scan.self_tab = tab.address;
           scan.self_pid = pid;
