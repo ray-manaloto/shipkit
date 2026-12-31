@@ -67,7 +67,8 @@ constexpr std::string_view kMergeStateQuery =
   "query=query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){"
   "pullRequest(number:$number){url state headRefOid baseRefName mergeCommit{oid} "
   "autoMergeRequest{enabledAt} mergeQueueEntry{state} timelineItems(last:1,itemTypes:["
-  "ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename "
+  "ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT,PULL_REQUEST_COMMIT,"
+  "HEAD_REF_FORCE_PUSHED_EVENT,AUTO_MERGE_ENABLED_EVENT]){nodes{__typename "
   "... on RemovedFromMergeQueueEvent{reason beforeCommit{oid}}}}}}}";
 
 // Leaving the queue sends no event, so a queued pull request is read again at least this often.
@@ -176,18 +177,21 @@ auto read_once(GitHubClient const &gh, PrMergedReport const &blank, std::string 
              ? say(ExitCode::queued, "queued", state)
              : unknown("GitHub gives an unknown queue state: " + util::truncate_for_error(state));
   }
-  if (pr.timelineItems.nodes->empty()) {
-    return pr.autoMergeRequest
-             ? say(ExitCode::queued, "queued", "auto-merge is on, not in the merge queue yet")
-             : say(ExitCode::check_failed, "refused", "open, and not in the merge queue", true);
-  }
-  // GitHub lists the events by time, so this one is newer than every other entry or removal.
-  auto const &last = pr.timelineItems.nodes->back();
+  // GitHub lists the events by time. A removal before a push or a new request is an old attempt.
+  auto const last = pr.timelineItems.nodes->empty() ? detail::MergeStateJson::Event{"none", {}, {}}
+                                                    : pr.timelineItems.nodes->back();
   if (last.typename_ == "AddedToMergeQueueEvent") {
     return say(ExitCode::queued, "queued", "entered the merge queue");
   }
   if (last.typename_ != "RemovedFromMergeQueueEvent") {
-    return unknown("GitHub gives an unknown queue event");
+    constexpr std::array<std::string_view, 4> kOthers{
+      "none", "PullRequestCommit", "HeadRefForcePushedEvent", "AutoMergeEnabledEvent"};
+    if (!std::ranges::contains(kOthers, last.typename_)) {
+      return unknown("GitHub gives an unknown queue event");
+    }
+    return pr.autoMergeRequest
+             ? say(ExitCode::queued, "queued", "auto-merge is on, not in the merge queue yet")
+             : say(ExitCode::check_failed, "refused", "open, and not in the merge queue", true);
   }
   if (last.reason == "merged") {
     return say(ExitCode::unknown, "unknown", "left the queue as merged, but is still open", true);
@@ -199,7 +203,7 @@ auto read_once(GitHubClient const &gh, PrMergedReport const &blank, std::string 
   return now;
 }
 
-// Returns at an event of the pull request, after `limit`, or 30 seconds after a failure.
+// Returns at an event of the pull request or after `limit`, but never at once.
 void wait_for_event(ProcessRunner &runner, PrMergedOptions const &opts, std::string const &url,
                     seconds limit) {
   auto const begin = runner.now();
@@ -210,9 +214,8 @@ void wait_for_event(ProcessRunner &runner, PrMergedOptions const &opts, std::str
   spec.argv = {"gh", "event", "listen", "--resource", url, "--event", types, "--timeout", timeout};
   spec.cwd = opts.cwd;
   spec.timeout = limit + seconds{10};
-  if (runner.run(spec).exit_code != 0) {
-    runner.pause_until(begin + std::min(limit, kFailedReadPause));
-  }
+  bool const event = runner.run(spec).exit_code == 0;
+  runner.pause_until(begin + std::min(limit, event ? kMinRereadInterval : kFailedReadPause));
 }
 
 } // namespace
@@ -233,13 +236,10 @@ auto run_pr_merged(ProcessRunner &runner, PrMergedOptions const &opts, std::ostr
   blank.sha = opts.head_sha;
   blank.reason = "no confirmed answer from GitHub yet";
   confirmed(blank);
-  auto finish = [&](PrMergedReport report) {
-    confirmed(report);
-    return report;
-  };
   auto give_up = [&](std::string reason) {
     blank.reason = std::move(reason);
-    return finish(blank);
+    confirmed(blank);
+    return blank;
   };
 
   auto const wait = parse_duration_seconds(opts.wait);
@@ -269,28 +269,33 @@ auto run_pr_merged(ProcessRunner &runner, PrMergedOptions const &opts, std::ostr
   }
   confirmed(blank);
 
-  auto const start = runner.now();
-  auto const deadline = start + *wait;
-  auto const settled = start + std::min<seconds>(*wait, kSettle);
+  auto settled = runner.now();
+  auto const deadline = settled + *wait;
+  bool was_queued = false;
   std::string previous;
   while (true) {
     auto const [report, url, settling] = read_once(gh, blank, base);
     auto const now = runner.now();
     bool const queued = report.result == "queued";
+    was_queued = was_queued || queued;
+    // A removal from before this wait may only mean that GitHub shows the new entry late.
+    bool const late = settling || (report.result == "left-queue" && !was_queued);
     // Merged and queued count at once. Everything else has to be read twice in a row.
-    bool const sure = queued || report.result == "merged" || report.result == previous;
-    if (report.result != previous) {
+    auto const answer = url.empty() ? "unreadable" : report.result + report.reason;
+    bool const sure = queued || report.result == "merged" || answer == previous;
+    if (answer != previous) {
+      settled = std::min<std::chrono::steady_clock::time_point>(deadline, now + kSettle);
       log << "pr:merged: #" << report.pr << " " << report.result
-          << (report.reason.empty() ? "" : ": " + report.reason) << '\n'
-          << std::flush;
+          << (report.reason.empty() ? "" : ": " + report.reason) << '\n';
     }
-    if (sure && (queued ? now >= deadline : !settling || now >= settled)) {
-      return finish(report);
+    if (sure && (queued ? now >= deadline : !late || now >= settled)) {
+      confirmed(report);
+      return report;
     }
     if (now > deadline + kSettle) {
       return give_up("GitHub's answers keep changing, the last one: " + report.result);
     }
-    previous = report.result;
+    previous = answer;
     if (sure) {
       confirmed(report);
       auto const left = std::chrono::ceil<seconds>((queued ? deadline : settled) - now);

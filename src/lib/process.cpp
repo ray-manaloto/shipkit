@@ -768,7 +768,7 @@ void install_signal_forwarding() {
 }
 
 void set_result_line(std::string line, int exit_code) {
-  ensure_sigpipe_ignored(); // A closed pipe must not replace the exit code.
+  (void)::signal(SIGPIPE, SIG_IGN); // A closed pipe must not replace the exit code.
   // Never freed, also not at the end of the program, because a signal can still come then.
   static auto &lines = *new std::list<ResultLine>;
   g_result_line.store(&lines.emplace_back(std::move(line), exit_code));

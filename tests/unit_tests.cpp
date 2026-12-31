@@ -3085,6 +3085,7 @@ jobs:
     std::string const merged = state("MERGED", commit);
     std::string const queued = state("OPEN", entry("AWAITING_CHECKS"), added);
     std::string const left = state("OPEN", "", removed("\"failed_checks\""));
+    std::string const as_merged = state("OPEN", "", removed("\"merged\""));
     auto check = [](int id, int run, std::string const &conclusion, std::string const &name) {
       return R"({"id":)" + std::to_string(id) + R"(,"name":")" + name
              + R"(","status":"completed","conclusion":")" + conclusion
@@ -3295,6 +3296,76 @@ jobs:
        "",
        "incomplete",
        2},
+      {"new commit after an old removal",
+       {state("OPEN", "", R"({"__typename":"PullRequestCommit"})")},
+       "0s",
+       "refused",
+       1,
+       "",
+       "",
+       "not in the merge queue",
+       2,
+       failed_runs},
+      {"new commit after an old removal, auto-merge on",
+       {state("OPEN", R"(,"autoMergeRequest":{"enabledAt":"x"})",
+              R"({"__typename":"HeadRefForcePushedEvent"})")},
+       "0s",
+       "queued",
+       11,
+       "",
+       "",
+       "auto-merge is on",
+       1,
+       failed_runs},
+      {"auto-merge on again after a removal",
+       {state("OPEN", R"(,"autoMergeRequest":{"enabledAt":"x"})",
+              R"({"__typename":"AutoMergeEnabledEvent"})")},
+       "0s",
+       "queued",
+       11,
+       "",
+       "",
+       "auto-merge is on",
+       1,
+       failed_runs},
+      {"new entry shown late",
+       {left, left, queued, merged},
+       "1h",
+       "merged",
+       0,
+       other,
+       "",
+       "",
+       4,
+       failed_runs},
+      {"left before the first read",
+       {left},
+       "1h",
+       "left-queue",
+       1,
+       "",
+       run71,
+       "failed_checks",
+       3,
+       failed_runs},
+      {"merge shown late after a long time in the queue",
+       {queued, queued, as_merged, as_merged, merged},
+       "1h",
+       "merged",
+       0,
+       other,
+       "",
+       "",
+       5},
+      {"a failed read after another unknown",
+       {as_merged, broken, merged},
+       "1h",
+       "merged",
+       0,
+       other,
+       "",
+       "",
+       3},
       {"answers keep changing",
        {state("CLOSED"), broken, state("CLOSED"), broken, state("CLOSED"), broken,
         state("CLOSED"), broken, state("CLOSED"), broken, state("CLOSED"), broken,
@@ -3367,6 +3438,39 @@ jobs:
         << c.name;
       expect(*runner.fake_now - start <= std::chrono::hours{1} + std::chrono::minutes{3}) << c.name;
     }
+  };
+
+  "pr merged reads at most every 10 seconds when the listener returns at once"_test = [] {
+    std::string const sha(40, 'a');
+    MockRunner runner;
+    runner.fake_now = std::chrono::steady_clock::now();
+    int reads = 0;
+    runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+      auto const line = shipkit::util::join(spec.argv, " ");
+      if (line.starts_with("gh repo view")) {
+        return {0, R"({"nameWithOwner":"o/r","defaultBranchRef":{"name":"main"}})", "", false};
+      }
+      if (!line.starts_with("gh api graphql")) {
+        return {0, "{}", "", false};
+      }
+      // Without the limit the time would stand still.
+      *runner.fake_now += std::chrono::milliseconds{100};
+      ++reads;
+      return {
+        0,
+        R"({"data":{"repository":{"pullRequest":{"url":"u","state":"OPEN","headRefOid":")" + sha
+          + R"(","baseRefName":"main","mergeQueueEntry":{"state":"QUEUED"},"timelineItems":{"nodes":[]}}}}})",
+        "", false};
+    };
+    shipkit::PrMergedOptions opts;
+    opts.pr_number = 9;
+    opts.head_sha = sha;
+    opts.base_branch = "main";
+    opts.wait = "1m";
+    std::ostringstream log;
+    auto const got =
+      shipkit::run_pr_merged(runner, opts, log, [](shipkit::PrMergedReport const &) {});
+    expect(got.result == "queued" && reads <= 8) << got.result << reads;
   };
 
   "pr merged refuses to guess from wrong input"_test = [] {
@@ -3495,6 +3599,7 @@ jobs:
     std::string const sha(40, 'a');
     auto const waiting = run(SIGTERM, [&](int ready) {
       MockRunner runner;
+      runner.fake_now = std::chrono::steady_clock::now();
       int reads = 0;
       runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
         auto const line = shipkit::util::join(spec.argv, " ");
@@ -3514,7 +3619,10 @@ jobs:
               + R"(","baseRefName":"main","mergeQueueEntry":{"state":"QUEUED"},"timelineItems":{"nodes":[]}}}}})",
             "", false};
         }
-        (void)!::write(ready, "x", 1);
+        if (reads == 3) {
+          (void)!::write(ready, "x", 1);
+          ::sleep(60);
+        }
         return {1, "", "HTTP 502", false};
       };
       shipkit::PrMergedOptions opts;

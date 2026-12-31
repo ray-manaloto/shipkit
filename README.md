@@ -109,8 +109,9 @@ SHIPKIT_RESULT {"pr":9,"repo":"o/r","sha":"...","result":"left-queue","merge_com
 
 - The base is `--base`, then `base_branch` in `.shipkit.toml`, then the default branch.
 - Without `--wait` it does not wait for the queue. Every answer except `merged` and `queued` is read a second time before it counts.
-- The wait uses `gh event listen`. Leaving the queue sends no event, so the state is also read every two minutes. A pull request that is not in the
-  queue yet gets up to two minutes of the wait to appear there.
+- The wait uses `gh event listen`. Leaving the queue sends no event, so the state is also read every two minutes. GitHub can be late, so a pull
+  request that is not in the queue yet, or left it before the wait began, gets up to two minutes of the wait to appear there.
+- A removal counts only while nothing newer follows it. After a push or a new auto-merge request it belongs to an earlier attempt.
 - One failed read does not end the wait, two in a row do.
 - After a signal the line holds the last confirmed state, and the exit code belongs to it.
 
