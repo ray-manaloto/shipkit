@@ -4856,6 +4856,258 @@ jobs:
     }
   };
 
+  "worktree rm keeps a branch without a worktree and names every commit that goes"_test = [] {
+    namespace fs = std::filesystem;
+    TempDir tmp("shipkit-rm-branch");
+    auto const base = fs::canonical(tmp.path); // The temp folder of macOS is behind a link.
+    ScopedEnv git_no_sys("GIT_CONFIG_NOSYSTEM", "1");
+    ScopedEnv git_no_glob("GIT_CONFIG_GLOBAL", "/dev/null");
+    ScopedEnv home("HOME", base.string());
+    ScopedEnv root("SHIPKIT_WORKTREE_ROOT", (base / "work").string());
+    auto const repo = base / "repo";
+    std::string failing; // Git fails when one of its arguments is this one.
+    std::function<void()> before_delete;
+    std::function<void()> before_log;
+    MockRunner runner;
+    runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+      if (spec.argv.front() == "hc") {
+        return {0, "[]", "", false};
+      }
+      if (spec.argv.front() == "ps") {
+        return {0, "1 0 S init\n", "", false};
+      }
+      if (!failing.empty() && std::ranges::contains(spec.argv, failing)) {
+        return {128, "", "fatal: made to fail", false};
+      }
+      if (failing == "after remove" && std::ranges::contains(spec.argv, std::string("remove"))) {
+        (void)runner.real.run(spec);
+        return {255, "", "error: failed to delete", false};
+      }
+      if (before_log && std::ranges::contains(spec.argv, std::string("--max-count=10"))) {
+        std::exchange(before_log, {})();
+      }
+      // A command that writes the branch back has read it before the other process moves it.
+      bool const writes_back = std::ranges::contains(spec.argv, std::string("-f"));
+      if (before_delete
+          && (writes_back || std::ranges::contains(spec.argv, std::string("update-ref")))) {
+        auto command = spec;
+        if (writes_back) {
+          command.argv.back() = git_cmd(runner.real, repo, {"rev-parse", spec.argv.back()});
+        }
+        std::exchange(before_delete, {})();
+        return runner.real.run(command);
+      }
+      return runner.real.run(spec);
+    };
+    auto git = [&](fs::path const &where, std::vector<std::string> args) {
+      return git_cmd(runner.real, where, std::move(args));
+    };
+    auto folder = [&](std::string const &slug) { return base / "work" / "repo" / slug; };
+    auto add = [&](std::string const &slug, std::optional<fs::path> const &where = {}) {
+      auto const dir = where.value_or(folder(slug));
+      (void)git(repo, {"worktree", "add", "-q", "-b", "wt/" + slug, dir.string(), "main"});
+      commit_file(runner.real, dir, slug + ".txt");
+      return dir;
+    };
+    auto detach = [&](fs::path const &where, std::string const &file) {
+      (void)git(where, {"switch", "-q", "--detach"});
+      commit_file(runner.real, where, file);
+      return git(where, {"rev-parse", "HEAD"});
+    };
+    auto has_branch = [&](std::string const &slug) {
+      return !git(repo, {"for-each-ref", "refs/heads/wt/" + slug}).empty();
+    };
+    std::ostringstream out;
+    auto remove = [&](std::string const &slug, bool force) {
+      out.str("");
+      return shipkit::run_worktree_rm(runner, {slug, force, false, repo}, out);
+    };
+    // Refused with all of `parts` in the message, and never a way that gives something up.
+    auto refuses = [&](std::string const &slug, bool force, std::vector<std::string> const &parts) {
+      auto const res = remove(slug, force);
+      std::string const message = res ? "removed" : res.error().message;
+      for (auto const &part : parts) {
+        expect(message.contains(part)) << slug << force << "lacks" << part << ":" << message;
+      }
+      expect(!res && !message.contains("--force") && !message.contains("-D") && out.str().empty())
+        << slug << force << message << out.str();
+    };
+    (void)git(base, {"init", "-q", "-b", "main", repo.string()});
+    commit_file(runner.real, repo, ".gitignore", ".planning\n");
+
+    // A detached HEAD with a commit of its own.
+    auto const detached = add("detached");
+    auto const only = detach(detached, "only.txt");
+    refuses("detached", false,
+            {detached.string() + " has 1 commit(s)", "git branch <new name> " + only});
+    expect(fs::exists(detached) && has_branch("detached"));
+    (void)git(repo, {"config", "branch.wt/detached.remote", "origin"});
+    (void)git(repo, {"tag", "wt/detached", "main"});
+    (void)git(repo, {"symbolic-ref", "refs/heads/alias", "refs/heads/wt/detached"});
+    (void)git(repo, {"symbolic-ref", "refs/remotes/origin/alias", "refs/heads/wt/detached"});
+    {
+      // Its commit and the one of the branch go, each of them counts once. The alias holds nothing.
+      auto const res = remove("detached", true);
+      expect(res && res->deleted_branch && res->lost_commit_count == 2
+             && res->lost_commits.size() == 2)
+        << (res ? "" : res.error().message);
+      expect(out.str().contains(only) && out.str().contains("deleting wt/detached, last commit "))
+        << out.str();
+      expect(!fs::exists(detached) && !has_branch("detached"));
+      expect(!git(repo, {"config", "--list"}).contains("branch.wt/detached"));
+      (void)git(repo, {"symbolic-ref", "--delete", "refs/heads/alias"});
+      (void)git(repo, {"symbolic-ref", "--delete", "refs/remotes/origin/alias"});
+    }
+    (void)git(repo, {"config", "color.ui", "always"}); // Git's hints then begin with a colour.
+    // Do what the message says. The branch is not merged, so Git keeps it, and the next run says so.
+    auto const followed = add("followed");
+    (void)git(repo, {"branch", "keep", detach(followed, "only.txt")});
+    refuses("followed", false, {"not fully merged", "The worktree is removed"});
+    for (bool const force : {false, true}) {
+      refuses("followed", force,
+              {"no worktree of wt/followed found", "git log refs/heads/wt/followed",
+               "When it is merged, delete it with git branch -d wt/followed"});
+    }
+    expect(!fs::exists(followed) && has_branch("followed"));
+    (void)git(repo, {"config", "--unset", "color.ui"});
+    // A remote called wt has a branch of the same name, so nothing is lost.
+    (void)git(add("held"), {"update-ref", "refs/remotes/wt/held", "wt/held"});
+    {
+      auto const res = remove("held", true);
+      expect(res && res->lost_commit_count == 0) << (res ? out.str() : res.error().message);
+    }
+    // A detached worktree whose branch is gone. A longer name is another branch.
+    auto const bare_head = add("nobranch");
+    auto const last = detach(bare_head, "only.txt");
+    (void)git(repo, {"branch", "-D", "wt/nobranch"});
+    (void)git(repo, {"branch", "wt/nobranch/more", "main"});
+    {
+      auto const res = remove("nobranch", true);
+      expect(res && !res->deleted_branch && res->lost_commit_count == 2 && out.str().contains(last))
+        << (res ? out.str() : res.error().message);
+    }
+
+    // Without a worktree of its own, a branch stays.
+    auto const stray = add("stray", base / "elsewhere");
+    (void)detach(stray, "only.txt");
+    auto const moved = add("moved");
+    write_file(moved / ".planning" / "plan-moved" / "notes.md", "notes");
+    fs::rename(moved, base / "new place");
+    auto const gone = add("gone");
+    auto const gone_head = detach(gone, "only.txt");
+    (void)git(repo, {"worktree", "lock", gone.string()});
+    fs::rename(gone, base / "trash");
+    auto const foreign = add("foreign");
+    (void)git(foreign, {"switch", "-q", "-c", "other"});
+    auto const twice = add("twice");
+    (void)git(repo, {"worktree", "add", "-q", "-f", (base / "second").string(), "wt/twice"});
+    auto const broken = add("broken");
+    auto const ref_file = repo / ".git" / "refs" / "heads" / "wt" / "broken";
+    auto const ref = git(repo, {"rev-parse", "wt/broken"});
+    write_file(ref_file, "");
+    for (bool const force : {false, true}) {
+      refuses("stray", force,
+              {"no worktree of wt/stray found", stray.string(), "git log refs/heads/wt/stray"});
+      refuses("moved", force,
+              {moved.string() + " is missing", "git worktree repair <new path>",
+               "run git worktree prune", "git branch -d wt/moved"});
+      refuses("gone", force,
+              {"git branch <new name> " + gone_head + " to keep its commits, then git"
+               + " worktree unlock " + gone.string() + ", then git worktree prune"});
+      refuses("foreign", force, {"no worktree of wt/foreign found"});
+      refuses("twice", force, {"wt/twice is also checked out in " + base.string()});
+      refuses("broken", force, {"git cannot read wt/broken"});
+      refuses("nothing", force,
+              {"no worktree of wt/nothing found", "There is no branch wt/nothing"});
+    }
+    write_file(ref_file, ref + "\n");
+    for (auto const *slug : {"stray", "moved", "foreign", "twice", "broken"}) {
+      expect(has_branch(slug)) << slug;
+    }
+    expect(fs::exists(stray) && fs::exists(foreign) && fs::exists(twice) && fs::exists(broken));
+    (void)git(repo, {"worktree", "repair", (base / "new place").string()});
+    {
+      auto const res = remove("moved", true);
+      expect(res && res->deleted_branch) << (res ? "" : res.error().message);
+      expect(fs::exists(repo / ".planning" / "plan-moved" / "notes.md"));
+    }
+
+    // The main checkout has the branch.
+    (void)git(repo, {"switch", "-q", "-c", "wt/inmain"});
+    for (bool const force : {false, true}) {
+      refuses("inmain", force, {"wt/inmain is checked out in the main checkout " + repo.string()});
+    }
+    (void)git(repo, {"switch", "-q", "main"});
+    expect(has_branch("inmain"));
+
+    // When Git does not answer, nothing is removed.
+    auto const asked = add("asked");
+    (void)detach(asked, "only.txt");
+    for (std::string const question : {"list", "for-each-ref", "rev-list", "log"}) {
+      for (bool const force : {false, true}) {
+        failing = question;
+        auto const res = remove("asked", force);
+        failing.clear();
+        expect(!res && out.str().empty() && fs::exists(asked) && has_branch("asked"))
+          << question << force << out.str();
+      }
+    }
+
+    // A reference that appears between the count and the list.
+    before_log = [&] { (void)git(asked, {"branch", "meanwhile"}); };
+    refuses("asked", false, {"Run this again"});
+    expect(fs::exists(asked));
+    // Without the list, nothing goes. When Git fails halfway, the list is out.
+    (void)git(repo, {"branch", "-D", "meanwhile"});
+    {
+      std::ostringstream closed;
+      closed.setstate(std::ios::badbit);
+      auto const res = shipkit::run_worktree_rm(runner, {"asked", true, false, repo}, closed);
+      expect(!res && res.error().message.contains("cannot write the list"));
+      expect(fs::exists(asked) && has_branch("asked"));
+      auto const head = git(asked, {"rev-parse", "HEAD"});
+      failing = "after remove";
+      expect(!remove("asked", true) && !fs::exists(asked) && has_branch("asked"));
+      failing.clear();
+      expect(out.str().contains(head)) << out.str();
+    }
+    // Another worktree bisects the branch, so Git keeps it.
+    auto const bisecting = add("bisected", base / "bisecting");
+    commit_file(runner.real, bisecting, "more.txt");
+    (void)git(bisecting, {"bisect", "start", "wt/bisected", "main"});
+    (void)git(repo, {"worktree", "add", "-q", "--detach", folder("bisected").string(), "main"});
+    {
+      auto const res = remove("bisected", true);
+      expect(!res
+             && res.error().message.contains("worktrees/bisecting/BISECT_START. The worktree is"))
+        << (res ? "removed" : res.error().message);
+      expect(has_branch("bisected"));
+    }
+
+    // A commit that arrives directly before the deletion stays, and the list is out by then.
+    struct Flushed : std::stringbuf {
+      std::string seen;
+      auto sync() -> int override {
+        seen = str();
+        return 0;
+      }
+    } buffer;
+    std::ostream flushed(&buffer);
+    (void)add("late");
+    auto const late = git(repo, {"rev-parse", "keep"});
+    std::string seen;
+    before_delete = [&] {
+      seen = buffer.seen;
+      (void)git(repo, {"update-ref", "refs/heads/wt/late", late});
+    };
+    auto const res = shipkit::run_worktree_rm(runner, {"late", true, false, repo}, flushed);
+    expect(!res && res.error().message.contains("The worktree is removed")
+           && res.error().message.contains(late))
+      << (res ? "removed" : res.error().message);
+    expect(seen.contains("deleting wt/late") && seen.contains("late.txt")) << seen;
+    expect(git(repo, {"rev-parse", "wt/late"}) == late);
+  };
+
   "worktree new takes a plan name that is free where the plan is saved later"_test = [] {
     namespace fs = std::filesystem;
     TempDir tmp("shipkit-plan-name");
