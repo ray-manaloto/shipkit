@@ -663,7 +663,8 @@ auto worktree_tips(GitClient const &git, std::filesystem::path const &wt_dir,
     std::string id;
     std::getline(std::ifstream(file), id);
     if (name == "MERGE_AUTOSTASH" && id.empty()) { // With reftable, it is not a file.
-      id = git.git({"rev-parse", "-q", "--verify", name}, {}, wt_dir).value_or("");
+      auto const ref = git.run_raw({"rev-parse", "-q", "--verify", name}, {}, wt_dir);
+      id = ref.exit_code == 1 ? "" : ref.exit_code == 0 ? util::trim(ref.stdout_str) : "unknown";
     }
     if (std::error_code ec; id.empty() && !std::filesystem::exists(file, ec) && !ec) {
       continue;

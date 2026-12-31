@@ -190,9 +190,10 @@ folder is missing, the message says how to go on: if it was moved, with `git wor
 Landing, `worktree audit --prune-merged` and `worktree rm` without `--force` refuse while a merge, rebase,
 `git am`, cherry-pick, revert or bisect is in progress in the worktree, also when nothing would be lost, as after
 a forgotten bisect. Only the operation knows the changes that `--autostash` put away, and the commit that it
-began on with a detached HEAD. `git status` in the worktree says how to finish or abort it, and
-`git bisect reset` ends a bisect. `worktree rm --force` prints the ids of that stash and that commit before it
-removes the worktree. `git branch <new name> <id>` keeps one.
+began on with a detached HEAD. `git status` in the worktree says how to finish or abort most of them.
+`git merge --abort` ends a merge, `git merge --quit` one with `--squash`, whose stash is in `git stash list` after
+that, and `git bisect reset` a bisect. `worktree rm --force` prints the ids of that stash and that commit before
+it removes the worktree. `git branch <new name> <id>` keeps one.
 
 Shipkit reports plain terminals using the worktree. Move their shell to another directory or close them before retrying. Before retiring agent tabs or saving plans, Shipkit checks the registered worktree, Git locks, directory permissions and, for unforced Git removal, cleanliness and submodules.
 

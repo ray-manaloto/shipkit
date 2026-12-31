@@ -5043,13 +5043,21 @@ jobs:
     ScopedEnv home("HOME", base.string());
     ScopedEnv root("SHIPKIT_WORKTREE_ROOT", (base / "work").string());
     auto const repo = base / "repo";
+    std::function<void()> during_scan; // Runs once, while tabs are looked for.
+    std::optional<shipkit::ProcessResult> stash_ref; // What Git says, as with reftable.
     MockRunner runner;
     runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
       if (spec.argv.front() == "hc") {
         return {0, "[]", "", false};
       }
       if (spec.argv.front() == "ps") {
+        if (auto const start_it = std::exchange(during_scan, nullptr)) {
+          start_it();
+        }
         return {0, "1 0 S init\n", "", false};
+      }
+      if (stash_ref && spec.argv.back() == "MERGE_AUTOSTASH") {
+        return *stash_ref;
       }
       return runner.real.run(spec);
     };
@@ -5092,6 +5100,8 @@ jobs:
            {"bisect", "BISECT_LOG", ""},
            {"revert", "REVERT_HEAD", ""},
            {"cherry-picks", "CHERRY_PICK_HEAD", ""},
+           {"cherry-picks-left", "sequencer", ""},
+           {"squash", "MERGE_AUTOSTASH", "MERGE_AUTOSTASH"},
          }) {
       auto const &slug = state.name;
       auto const folder = base / "work" / "repo" / slug;
@@ -5102,6 +5112,10 @@ jobs:
       }
       if (slug == "merge") {
         (void)merge_with_stash(runner.real, folder, "own.txt", "main");
+      } else if (slug == "squash") {
+        commit_file(runner.real, folder, "both.txt", "mine\n");
+        write_file(folder / "own.txt", "stashed\n");
+        stops(folder, {"merge", "--squash", "--autostash", "main"});
       } else if (slug.starts_with("bisect")) {
         if (slug == "bisect") {
           (void)git(folder, {"merge", "-q", "--ff-only", "main"});
@@ -5121,6 +5135,9 @@ jobs:
         (void)git(folder, {"merge", "-q", "--ff-only", "main"});
         stops(folder, slug == "revert" ? std::vector<std::string>{"revert", "--no-edit", "main~1"}
                                        : std::vector<std::string>{"cherry-pick", "main~1", "main"});
+        if (slug == "cherry-picks-left") {
+          commit_file(runner.real, folder, "both.txt", "resolved\n");
+        }
       }
 
       // Nothing is saved, closed or removed.
@@ -5154,6 +5171,31 @@ jobs:
       expect(!out.str().contains("BISECT_START wt/")) << slug << out.str();
       fs::remove_all(repo / ".planning");
     }
+
+    // A merge that starts after the first check.
+    auto const late = base / "work" / "repo" / "late";
+    (void)git(repo, {"worktree", "add", "-q", "-b", "wt/late", late.string(), start});
+    during_scan = [&] { (void)merge_with_stash(runner.real, late, "own.txt", "main"); };
+    auto const started = remove("late", false);
+    expect(!started && !during_scan && fs::exists(late));
+    expect(!started && started.error().message.contains("(MERGE_HEAD)"));
+    (void)git(late, {"merge", "--abort"});
+    (void)git(late, {"checkout", "-q", "HEAD", "--", "own.txt"});
+
+    // With reftable, only Git knows the stash. When it cannot say, nothing is removed.
+    std::string const stash(40, 'a');
+    for (int const code : {0, 124, 128}) {
+      stash_ref = shipkit::ProcessResult{code, code == 0 ? stash + "\n" : "", "", code == 124};
+      auto const kept = remove("late", false);
+      expect(!kept && kept.error().message.contains("MERGE_AUTOSTASH")) << code;
+      auto const forced = code == 0 ? kept : remove("late", true);
+      expect(!forced && fs::exists(late)) << code;
+      expect(code == 0 || forced.error().message.contains("cannot read the commit in")) << code;
+    }
+    stash_ref = shipkit::ProcessResult{0, stash + "\n", "", false};
+    expect(remove("late", true) && out.str().contains("MERGE_AUTOSTASH " + stash + "\n"))
+      << out.str();
+    stash_ref.reset();
 
     // After the abort, the stashed change is back and keeps the worktree.
     auto const back = base / "work" / "repo" / "back";
