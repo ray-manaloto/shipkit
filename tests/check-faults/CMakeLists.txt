@@ -38,7 +38,11 @@ endif()
 
 enable_testing()
 if(NOT FAULT STREQUAL "no-test")
-  add_test(NAME faults COMMAND faults "${FAULT}")
+  if(FAULT STREQUAL "argument")
+    add_test(NAME faults COMMAND "${CMAKE_COMMAND}" -E echo $<TARGET_FILE:faults>)
+  else()
+    add_test(NAME faults COMMAND faults "${FAULT}")
+  endif()
   set_tests_properties(faults PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 if(FAULT STREQUAL "skipped")
@@ -46,7 +50,19 @@ if(FAULT STREQUAL "skipped")
 elseif(FAULT STREQUAL "known-leak")
   set_tests_properties(
     faults
-    PROPERTIES ENVIRONMENT "LSAN_OPTIONS=suppressions=${CMAKE_SOURCE_DIR}/known.txt"
+    PROPERTIES ENVIRONMENT "LSAN_OPTIONS=suppressions=${CMAKE_SOURCE_DIR}/known-leak.txt"
+  )
+elseif(FAULT STREQUAL "known-race")
+  set_tests_properties(
+    faults
+    PROPERTIES
+      ENVIRONMENT_MODIFICATION
+        "TSAN_OPTIONS=path_list_prepend:suppressions=${CMAKE_SOURCE_DIR}/known-race.txt"
+  )
+elseif(FAULT STREQUAL "test-modification")
+  set_tests_properties(
+    faults
+    PROPERTIES ENVIRONMENT_MODIFICATION "ASAN_OPTIONS=set:halt_on_error=1"
   )
 elseif(FAULT STREQUAL "test-options")
   set_tests_properties(faults PROPERTIES ENVIRONMENT "ASAN_OPTIONS=halt_on_error=1")

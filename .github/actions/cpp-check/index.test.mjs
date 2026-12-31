@@ -10,7 +10,10 @@ import {
   findings,
   finish,
   interpreter,
+  leakCheckOff,
+  replacesReports,
   sanitizers,
+  startedBy,
   testStep,
   toolPath,
 } from "./check.mjs";
@@ -107,6 +110,10 @@ test("the last sanitizer option of a command counts", () => {
   ]);
   assert.deepEqual(of("g++ -fsanitize=address -fno-sanitize=all -c a.cpp"), [[], ["all"]]);
   assert.deepEqual(of("g++ -fno-sanitize-recover=undefined -c a.cpp"), [[], []]);
+  assert.deepEqual(of('clang++ -fsanitize=thread "-fsanitize-ignorelist=/a/list.txt" -c a.cpp'), [
+    ["thread"],
+    ["sanitize-ignorelist=/a/list.txt"],
+  ]);
 });
 
 test("a finding counts in a report file and in the test log", () => {
@@ -135,6 +142,52 @@ test("a used suppression is no finding, but it hides none either", () => {
   }
 });
 
+test("ThreadSanitizer's own table is no finding", () => {
+  const reports = folder();
+  const used = "ThreadSanitizer: Matched 2 suppressions (pid=7):\n2 race:known\n";
+  writeFileSync(join(reports, "tsan.7"), used);
+  assert.equal(findings(reports, ""), true);
+  writeFileSync(join(reports, "tsan.7"), `WARNING: ThreadSanitizer: data race (pid=7)\n${used}`);
+  assert.throws(() => findings(reports, ""), /data race/);
+});
+
+test("only the program that a test starts counts", () => {
+  assert.equal(startedBy(["/b/t", "-v"]), "/b/t");
+  assert.equal(startedBy(["/bin/cmake", "-E", "echo", "/b/t"]), "/bin/cmake");
+  const env = ["/bin/cmake", "-E", "env"];
+  assert.equal(
+    startedBy([...env, "A=1", "--unset=B", "--modify", "C=set:1", "--", "/b/t", "D=2"]),
+    "/b/t",
+  );
+  assert.equal(startedBy(env), undefined);
+  assert.equal(startedBy([]), undefined);
+});
+
+test("a test may add to the sanitizer options, not replace them", () => {
+  for (const word of [
+    "ASAN_OPTIONS=halt_on_error=1",
+    "TSAN_OPTIONS=set:halt_on_error=1",
+    "UBSAN_OPTIONS=unset:",
+    "LSAN_OPTIONS=log_path=/x",
+    "ASAN_OPTIONS=string_append::log_path=/x",
+  ])
+    assert.equal(replacesReports(word), true, word);
+  for (const word of [
+    "TSAN_OPTIONS=path_list_prepend:suppressions=/x",
+    "LSAN_OPTIONS=suppressions=/x",
+    "MY_OPTIONS=set:1",
+    "/b/t",
+  ])
+    assert.equal(replacesReports(word), false, word);
+});
+
+test("the result says when no leak check ran", () => {
+  assert.equal(leakCheckOff(["ASAN_OPTIONS=log_path=/x", ""], "linux"), false);
+  assert.equal(leakCheckOff(["log_path=/x", "LSAN_OPTIONS=detect_leaks=0"], "linux"), true);
+  assert.equal(leakCheckOff(["log_path=/x"], "darwin"), true);
+  assert.equal(leakCheckOff(["detect_leaks=1:log_path=/x"], "darwin"), false);
+});
+
 test("coverage compares counts, and every source file has to be built", () => {
   const row = (filename, line_covered, line_total) => ({ filename, line_covered, line_total });
   const files = ["src/a.cpp", "include/a.hpp", "include/types.hpp"];
@@ -148,6 +201,8 @@ test("coverage compares counts, and every source file has to be built", () => {
   assert.throws(() => covered(files, new Set(), full), /not built with coverage: src\/a\.cpp/);
   assert.throws(() => covered(files, new Set(files), { files: [] }), /holds no line/);
   const more = [...files, "src/b.cpp", "src/m.cppm"];
+  const zero = { files: [...full.files, row("src/b.cpp", 0, 0)] };
+  assert.throws(() => covered(more, new Set(more), zero), /no measured line in src\/b\.cpp$/);
   assert.throws(() => covered(more, new Set(more), full), /no measured line in src\/b\.cpp$/);
 });
 

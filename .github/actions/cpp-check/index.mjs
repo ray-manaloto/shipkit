@@ -31,9 +31,11 @@ try {
   } else {
     const { KIND: kind, PRESET: preset } = env;
     const result = check(env);
-    const folder = join(env.RUNNER_TEMP, "cpp-check-result");
+    // One folder per check: a job can run several. The path is the one inside a container job.
+    const folder = join(env.RUNNER_TEMP, "cpp-check-result", `${kind}-${preset}`);
     mkdirSync(folder, { recursive: true });
     writeFileSync(join(folder, `${kind}-${preset}.json`), JSON.stringify({ kind, preset, result }));
+    if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `result=${folder}\n`);
     summary = [`- ${kind} \`${preset}\`: ${result}`];
   }
   console.log(summary.join("\n"));

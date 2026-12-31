@@ -17,13 +17,17 @@ import { basename, delimiter, dirname, join, relative, resolve, sep } from "node
 export const KINDS = ["asan", "tsan", "coverage"];
 const FINDING =
   /(?:(?:\S+:\d+(?::\d+)?|<unknown>): runtime error|(?:ERROR|WARNING|FATAL): (?:Address|Leak|Thread|UndefinedBehavior)Sanitizer): .*/;
-const SUPPRESSED = /^-+\nSuppressions used:\n[^\n]*\n(?: *\d+ +\d+ [^\n]*\n)+-+\n*$/;
+// The tables of LeakSanitizer and ThreadSanitizer, and nothing else in the file.
+const SUPPRESSED = [
+  /^-+\nSuppressions used:\n[^\n]*\n(?: *\d+ +\d+ [^\n]*\n)+-+\n*$/,
+  /^ThreadSanitizer: Matched \d+ suppressions \(pid=\d+\):\n(?:\d+ \w+:[^\n]*\n)+\n*$/,
+];
 const INTERFACE = /\.(?:cppm|ccm|cxxm|c\+\+m|ixx|mpp)$/i;
 const UNIT = /\.(?:c|cc|cpp|cxx|c\+\+|cppm|ccm|cxxm|c\+\+m|ixx|mpp)$/i;
-const HEADER = /\.(?:h|hh|hpp|hxx|h\+\+|inl|ipp)$/i;
+const HEADER = /\.(?:h|hh|hpp|hxx|h\+\+|inl|ipp|tpp|txx|tcc)$/i;
 // Ways to take code out of the counters without a word in the report.
 const HIDING_FLAG =
-  /(?<= )-f(?:profile-(?:list|exclude-files|filter-files|prefix-map)|file-prefix-map|coverage-prefix-map)=\S*/;
+  /(?<=[ "'])-f(?:profile-(?:list|exclude-files|filter-files|prefix-map)|file-prefix-map|coverage-prefix-map)=\S*/;
 const HIDING_ATTRIBUTE = /no_profile_instrument_function|skipprofile/;
 const SANITIZER_ATTRIBUTE = /no_sanitize|disable_sanitizer_instrumentation/;
 // Files that nm can read: ELF, Mach-O and a universal Mach-O.
@@ -96,11 +100,6 @@ export function testStep(output) {
   return { preset, build, passed, others: [...others] };
 }
 
-const isProgram = (file) => {
-  if (!statSync(file).isFile()) return false;
-  return BINARY.includes(readFileSync(file).subarray(0, 4).toString("hex"));
-};
-
 // Sanitizers that a compiler command switches on, and those it leaves out.
 export function sanitizers(command) {
   const [on, off] = [new Set(), new Set()];
@@ -110,15 +109,26 @@ export function sanitizers(command) {
       (no ? on : off).delete(name);
       (no ? off : on).add(name);
     }
+  for (const [, list] of command.matchAll(/[ "']-f(sanitize-(?:ignorelist|blacklist)=[^ "']+)/g))
+    off.add(list);
   return { on, off };
 }
 
-// Which source files of this repository did the build compile, and how?
+const trackedSources = () =>
+  read("git", ["ls-files", "-z"])
+    .split("\0")
+    .filter((file) => (UNIT.test(file) || HEADER.test(file)) && existsSync(file));
+
+// Which source files of this repository did the build compile, and how? CMake also lists targets that it didn't build.
 function compiled(build, root) {
   const file = join(build, "compile_commands.json");
   if (!existsSync(file)) refuse("the preset does not set CMAKE_EXPORT_COMPILE_COMMANDS");
   const tracked = new Set(read("git", ["ls-files", "-z"]).split("\0"));
   const own = JSON.parse(readFileSync(file, "utf8"))
+    .filter(
+      ({ directory, file: source, output }) =>
+        output && existsSync(resolve(directory, output)) && existsSync(resolve(directory, source)),
+    )
     .map((entry) => ({
       ...entry,
       name: relative(root, realpathSync(resolve(entry.directory, entry.file))),
@@ -140,44 +150,72 @@ function instrumented(kind, { build, preset, passed }, env) {
   }
   const { tests } = JSON.parse(read("ctest", ["--preset", preset, "--show-only=json-v1"], { env }));
   const ran = tests.filter((test) => passed.has(test.name));
-  const own = ran.find((test) =>
-    test.properties?.some(
-      ({ name, value }) =>
-        name === "ENVIRONMENT" &&
-        [value].flat().some((word) => /^(?:ASAN|UBSAN|TSAN)_OPTIONS=/.test(word)),
-    ),
-  );
-  if (own) refuse(`the test ${own.name} replaces the sanitizer options`);
-  const programs = new Set(
-    ran
-      .flatMap((test) => test.command ?? [])
-      .map((word) => resolve(build, word))
-      .filter((file) => existsSync(file) && inside(realpathSync(build), realpathSync(file)))
-      .filter(isProgram),
-  );
-  if (!programs.size) refuse("no passed test starts a program from the build folder");
-  for (const program of programs)
-    if (!read("nm", [program]).includes(`__${kind}_init`))
+  const settings = [];
+  for (const test of ran) {
+    const words = (test.properties ?? [])
+      .filter(({ name }) => /^ENVIRONMENT(?:_MODIFICATION)?$/.test(name))
+      .flatMap(({ value }) => value)
+      .concat(test.command ?? []);
+    if (words.some(replacesReports)) refuse(`the test ${test.name} replaces the sanitizer options`);
+    settings.push(...words.filter((word) => /^\w*SAN_OPTIONS=/.test(word)));
+  }
+  const programs = new Set();
+  const elsewhere = [];
+  for (const test of ran) {
+    const file = resolve(build, startedBy(test.command ?? []) ?? ".");
+    if (isOwnProgram(build, file)) programs.add(file);
+    else elsewhere.push(test.name);
+  }
+  if (!programs.size) refuse("no passed test starts a program of this build");
+  for (const program of programs) {
+    const loads = (...args) => read("nm", [...args, program]).includes(`__${kind}_init`);
+    // A stripped program keeps only its dynamic symbols.
+    if (!loads() && !(process.platform === "linux" && loads("-D")))
       refuse(`${relative(build, program)} was linked without ${kind}`);
-  const spared = read("git", ["ls-files", "-z"])
-    .split("\0")
-    .filter((file) => (UNIT.test(file) || HEADER.test(file)) && existsSync(file))
-    .filter((file) => SANITIZER_ATTRIBUTE.test(readFileSync(file, "utf8")));
-  return { programs: programs.size, left: [...left], spared };
+  }
+  const spared = trackedSources().filter((file) =>
+    SANITIZER_ATTRIBUTE.test(readFileSync(file, "utf8")),
+  );
+  return { programs: programs.size, left: [...left], spared, elsewhere, settings };
+}
+
+// The program that a test starts, also behind "cmake -E env NAME=value".
+export function startedBy(words) {
+  const isEnv = /^cmake/.test(basename(words[0] ?? "")) && words[1] === "-E" && words[2] === "env";
+  if (!isEnv) return words[0];
+  let index = 3;
+  while (/^(?:--.*|[^=]+=.*)$/.test(words[index] ?? ""))
+    index += words[index] === "--modify" ? 2 : 1;
+  return words[index];
+}
+
+function isOwnProgram(build, file) {
+  if (!existsSync(file) || !statSync(file).isFile()) return false;
+  const real = realpathSync(file);
+  if (!inside(realpathSync(build), real) || real.includes(`${sep}vcpkg_installed${sep}`))
+    return false;
+  return BINARY.includes(readFileSync(real).subarray(0, 4).toString("hex"));
+}
+
+// Would this setting of one test send the reports elsewhere? Adding to the options is fine.
+export function replacesReports(word) {
+  if (/^\w*SAN_OPTIONS=.*log_path=/.test(word)) return true;
+  const adds = /^\w+=(?:string|path_list|cmake_list)_(?:append|prepend):/;
+  return /^(?:ASAN|UBSAN|TSAN)_OPTIONS=/.test(word) && !adds.test(word);
 }
 
 // CTest resolves the preset itself: does a test still get the report path? Returns the options that it gets.
 function reportPaths(preset, options, scratch, env) {
   const script = join(scratch, "options.cmake");
-  const target = join(scratch, "options.json");
-  const names = Object.keys(options);
+  const target = join(scratch, "options.txt");
+  const names = [...Object.keys(options), "LSAN_OPTIONS"];
   const fields = names.map((name) => `"$ENV{${name}}"`).join(" ");
   writeFileSync(
     script,
     `foreach(value ${fields})\n  file(APPEND "${target}" "\${value}\\n")\nendforeach()\n`,
   );
   read("ctest", ["--preset", preset, "-S", script], { env });
-  const values = readFileSync(target, "utf8").split("\n");
+  const values = readFileSync(target, "utf8").split("\n").slice(0, names.length);
   names.forEach((name, index) => {
     const last = [...values[index].matchAll(/(?:^|[:, ])log_path=([^:, ]*)/g)].at(-1)?.[1];
     if (last !== options[name])
@@ -186,10 +224,17 @@ function reportPaths(preset, options, scratch, env) {
   return values;
 }
 
+// Apple's AddressSanitizer looks for leaks only when it is told to.
+export function leakCheckOff(settings, platform = process.platform) {
+  const values = settings.flatMap((text) => [...text.matchAll(/detect_leaks=(\w+)/g)]);
+  const isOff = ([, value]) => ["0", "false", "no"].includes(value);
+  return values.some(isOff) || (platform === "darwin" && !values.length);
+}
+
 // Returns whether a suppression was used. Anything else in a report file counts as a fault.
 export function findings(folder, log) {
   const reports = readdirSync(folder).map((name) => readFileSync(join(folder, name), "utf8"));
-  const faults = reports.filter((text) => !SUPPRESSED.test(text));
+  const faults = reports.filter((text) => !SUPPRESSED.some((table) => table.test(text)));
   if (FINDING.test(log)) faults.push(log);
   if (faults.length) {
     const text = faults.join("\n");
@@ -202,7 +247,8 @@ export function findings(folder, log) {
 
 // Counts, not a percentage: 9,999 of 10,000 lines is not 100 %.
 export function covered(files, units, summary) {
-  const rows = new Map(summary.files.map((row) => [row.filename, row]));
+  const measured = summary.files.filter((row) => row.line_total > 0);
+  const rows = new Map(measured.map((row) => [row.filename, row]));
   const open = [...rows.values()].filter((row) => row.line_covered !== row.line_total);
   if (open.length)
     refuse(
@@ -237,6 +283,9 @@ function coverage(build, sources, scratch, tool, started) {
   if (!files.length) refuse(`no C++ file below ${folders.join(" ")}`);
   const hiding = files.filter((file) => HIDING_ATTRIBUTE.test(readFileSync(file, "utf8")));
   if (hiding.length) refuse(`code taken out of the coverage in ${hiding.join(", ")}`);
+  const macros = trackedSources().filter((file) =>
+    HIDING_ATTRIBUTE.test(readFileSync(file, "utf8")),
+  );
   const gcov = cached(build, "COVERAGE_COMMAND");
   if (!gcov || gcov.endsWith("NOTFOUND")) refuse("the preset sets no COVERAGE_COMMAND");
   // The counters of an earlier run would add to those of this one.
@@ -246,14 +295,13 @@ function coverage(build, sources, scratch, tool, started) {
   if (old) refuse(`${old} is older than this run: use a new build folder`);
   const own = compiled(build, root);
   for (const { name, command } of own) {
-    const flag = HIDING_FLAG.exec(command)?.[0];
+    const flag = (HIDING_FLAG.exec(command) ?? HIDING_ATTRIBUTE.exec(command))?.[0];
     if (flag) refuse(`${name} is built with ${flag}, which hides code from the coverage`);
   }
   const units = new Set(
     own
-      .filter(
-        ({ directory, output }) =>
-          output && existsSync(resolve(directory, output).replace(/\.(?:o|obj)$/, ".gcno")),
+      .filter(({ directory, output }) =>
+        existsSync(resolve(directory, output).replace(/\.(?:o|obj)$/, ".gcno")),
       )
       .map(({ name }) => name),
   );
@@ -269,7 +317,7 @@ function coverage(build, sources, scratch, tool, started) {
     .concat([build]);
   const run = spawnSync(tool, args, { stdio: "inherit" });
   if (run.status !== 0) refuse(`gcovr failed with exit code ${run.status}`);
-  return covered(files, units, JSON.parse(readFileSync(summary, "utf8")));
+  return { ...covered(files, units, JSON.parse(readFileSync(summary, "utf8"))), macros };
 }
 
 export function check(env) {
@@ -334,14 +382,15 @@ export function check(env) {
 
   const notes = others.length ? [`Not run: ${others.join(", ")}`] : [];
   if (kind === "coverage") {
-    const { lines, unmeasured } = coverage(build, sources, scratch, tools.gcovr, started);
+    const { lines, unmeasured, macros } = coverage(build, sources, scratch, tools.gcovr, started);
+    if (macros.length) notes.push(`Can hide code from the coverage: ${macros.join(", ")}`);
     if (unmeasured.length) notes.push(`Without a measured line: ${unmeasured.join(", ")}`);
     return [`${lines} lines, all covered by ${passed.size} test(s)`, ...notes].join(". ");
   }
-  const { programs, left, spared } = instrumented(kind, step, own);
-  const [asanOptions] = reportPaths(step.preset, paths, scratch, own);
-  const leaks = [...asanOptions.matchAll(/detect_leaks=(\w+)/g)].at(-1)?.[1];
-  if (kind === "asan" && ["0", "false", "no"].includes(leaks)) notes.push("Leak check off");
+  const { programs, left, spared, elsewhere, settings } = instrumented(kind, step, own);
+  settings.push(...reportPaths(step.preset, paths, scratch, own));
+  if (kind === "asan" && leakCheckOff(settings)) notes.push("Leak check off");
+  if (elsewhere.length) notes.push(`Starts no program of this build: ${elsewhere.join(", ")}`);
   if (findings(reports, log)) notes.push("Suppressions were used");
   if (spared.length) notes.push(`Switched off in the source: ${spared.join(", ")}`);
   if (left.length) notes.push(`Switched off: ${left.join(", ")}`);

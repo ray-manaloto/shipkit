@@ -276,15 +276,17 @@ preset and refuses a pass that checked nothing. It fails when
 - cmake, ctest, ninja, node, gcovr or gcovr's Python don't come from the mise lock,
 - the preset is missing, fails or runs no test,
 - a source file of the repository was built without the sanitizer (`asan` needs
-  both address and undefined), or no passed test starts an instrumented program,
+  both address and undefined), or no passed test starts an instrumented program
+  itself, a script around it does not count,
 - a sanitizer reported a fault although the tests passed, for example in a child
   process whose exit code the test ignores,
 - a line is uncovered, or a source file was not built with coverage or has no
   measured line.
 
 The result names what it could not check: tests that were skipped, headers and
-module interfaces without a measured line, sanitizer checks that a preset switches
-off, files with `no_sanitize`, used suppressions and a leak check that is off.
+module interfaces without a measured line, sanitizer checks that a preset
+or an ignore list leaves out, files with `no_sanitize`, used suppressions, a leak
+check that is off and tests that start no program of the build.
 
 What a preset needs:
 
@@ -296,9 +298,13 @@ What a preset needs:
   `UBSAN_OPTIONS` and `TSAN_OPTIONS`.
 
 Markers in the source, a `gcovr.cfg`, prefix maps and `no_profile_instrument_function`
-cannot hide a line. One gap remains: GCC's UBSan writes only to stderr when it is
-combined with ASan. The check misses its report when a test drops both the output and
-the exit code of a child process.
+in the checked folders cannot hide a line. Gaps that remain:
+
+- Coverage measures only code that the compiler emits. An inline function or template
+  in a header that nobody uses has no line in the report.
+- A macro from outside the repository can still hide a function from the coverage.
+- GCC's UBSan writes only to stderr when it is combined with ASan. The check misses
+  its report when a test drops both the output and the exit code of a child process.
 
 The workflow `check-faults.yml` plants such faults daily and whenever the check,
 the presets or the pinned tools change. To run it here:

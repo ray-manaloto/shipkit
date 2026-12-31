@@ -59,5 +59,5 @@ int main(int count, char **words) {
     return overflow();
   if (fault == "child")
     return child(words[0]);
-  return fault == "race" ? race() : 0;
+  return fault == "race" || fault == "known-race" ? race() : 0;
 }

@@ -15,7 +15,7 @@ inputs:
 outputs:
   result:
     description: Folder with the result of this check, written only when it passed
-    value: ${{ runner.temp }}/cpp-check-result
+    value: ${{ steps.check.outputs.result }}
 runs:
   using: composite
   steps:
@@ -24,12 +24,13 @@ runs:
       with:
         tools: cmake ninja node python uv pypi:gcovr github:microsoft/vcpkg-tool
     - name: Run the check
+      id: check
       shell: bash
       env:
         KIND: ${{ inputs.kind }}
         PRESET: ${{ inputs.preset }}
         SOURCES: ${{ inputs.sources }}
       run: |
-        VCPKG_ROOT="$(mise exec -- printenv VCPKG_ROOT)"
-        export VCPKG_ROOT
+        # A project without vcpkg does not set it.
+        if root="$(mise exec -- printenv VCPKG_ROOT)"; then export VCPKG_ROOT="${root}"; fi
         node "${GITHUB_ACTION_PATH}/index.mjs"
