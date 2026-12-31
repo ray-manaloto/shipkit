@@ -2423,7 +2423,8 @@ jobs:
   "pr land waits a limited time for the landing lock"_test = [] {
     ScopedEnv git_no_sys("GIT_CONFIG_NOSYSTEM", "1");
     ScopedEnv git_no_glob("GIT_CONFIG_GLOBAL", "/dev/null");
-    for (std::string const mode : {"free", "released", "held", "landed meanwhile", "link"}) {
+    for (std::string const mode :
+         {"free", "released", "held", "landed meanwhile", "cancelled", "link"}) {
       TempDir tmp("shipkit-land-lock");
       ScopedEnv xdg("XDG_STATE_HOME", (tmp.path / "state").string());
       shipkit::SystemProcessRunner real;
@@ -2455,9 +2456,23 @@ jobs:
       runner.handler = [&](shipkit::ProcessSpec const &spec) {
         return merged_pr_response(real, spec, head, merged);
       };
+      // In a self-landing the caller is another process. It is gone once it has been reaped.
+      pid_t const caller = ::fork();
+      if (caller == 0) {
+        ::pause();
+        ::_exit(0);
+      }
+      ScopedEnv handoff("SHIPKIT_LAND_CALLER", std::to_string(caller));
+      auto const end_caller = [&] {
+        ::kill(caller, SIGKILL);
+        ::waitpid(caller, nullptr, 0);
+      };
       int pauses = 0;
       runner.on_pause = [&] {
         if (++pauses == 3 && mode != "held") {
+          if (mode == "cancelled") {
+            end_caller();
+          }
           if (mode == "landed meanwhile") {
             (void)git_cmd(real, local, {"worktree", "remove", topic.string()});
           }
@@ -2474,12 +2489,16 @@ jobs:
       if (holder >= 0) {
         ::close(holder);
       }
+      if (mode != "cancelled") {
+        end_caller();
+      }
       auto const label = mode + ": " + out.str() + (landed ? "" : landed.error().message);
       bool const lands = mode == "free" || mode == "released";
       bool const waits = mode != "free" && mode != "link";
       expect(landed.has_value() == lands) << label;
       expect(std::filesystem::exists(posted) == lands) << label;
-      expect(std::filesystem::exists(topic) == (mode == "held" || mode == "link")) << label;
+      bool const refused = mode == "held" || mode == "cancelled" || mode == "link";
+      expect(std::filesystem::exists(topic) == refused) << label;
       auto const notice = "pr:land: waiting up to 30 seconds for " + lock_path.string() + "\n";
       auto const first = out.str().find(notice);
       expect((first != std::string::npos) == waits) << label;
@@ -2488,9 +2507,9 @@ jobs:
       expect(pauses == (mode == "held" ? 150 : waits ? 3 : 0)) << label << pauses;
       if (mode == "held") {
         expect(*runner.fake_now - start == std::chrono::seconds{30}) << label;
-        expect(git_cmd(real, local, {"rev-parse", "main"}) != merged) << label;
       }
-      if (mode == "held" || mode == "link") {
+      expect((git_cmd(real, local, {"rev-parse", "main"}) == merged) == lands) << label;
+      if (refused) {
         expect(!landed && landed.error().code == shipkit::ExitCode::refused
                && landed.error().message.contains("landing lock " + lock_path.string()))
           << label;

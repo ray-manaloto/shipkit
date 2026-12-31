@@ -172,6 +172,8 @@ may use: an exclusive `flock` on `<git-common-dir>/shipkit-land.lock`, created w
 without following links. The file stays after its holder exits, so its existence says nothing. `pr land`
 waits up to 30 seconds for the lock, then refuses and names the file. It holds the lock until it exits,
 also while `land:post` runs, which can take minutes. Other tools must therefore always wait with a limit.
+When an agent lands its own worktree, the wait runs in the separate terminal: the caller sees the waiting
+line only afterwards. The wait ends when the caller ends. Once the lock is held, the landing finishes without it.
 
 Landing, `worktree audit --prune-merged` and `worktree rm` save every plan folder in `.planning/` before
 they remove a worktree. `worktree rm --force` gives up changes in the tree, but not plans: it saves and

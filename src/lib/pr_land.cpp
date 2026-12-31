@@ -282,22 +282,22 @@ auto run_pr_land(ProcessRunner &runner, PrLandOptions const &opts, std::ostream 
   if (wait) {
     out << "pr:land: waiting up to 30 seconds for " << lock_path.string() << '\n' << std::flush;
   }
-  for (int tries = 150; wait && !locked && tries > 0; --tries) {
+  auto const caller = util::getenv_opt("SHIPKIT_LAND_CALLER"); // Set in a self-landing.
+  auto const cancelled = [&] { return caller && ::getpgid(::atoi(caller->c_str())) < 0; };
+  for (int tries = 150; wait && !locked && !cancelled() && tries > 0; --tries) {
     runner.pause_until(runner.now() + std::chrono::milliseconds{200});
-    locked = ::flock(lock.fd, LOCK_EX | LOCK_NB) == 0;
+    locked = !cancelled() && ::flock(lock.fd, LOCK_EX | LOCK_NB) == 0;
   }
   if (!locked) {
     return err(ExitCode::refused, "cannot acquire main checkout landing lock " + lock_path.string()
                                     + "; retry the land");
   }
   GitClient main_git(runner, main_root);
-  if (wait) {
-    // Another landing may have removed this worktree meanwhile.
-    if (auto check =
-          check_land_worktrees(main_git, *common_dir, branch, head, util::normalize_path(wt_path));
-        !check) {
-      return std::unexpected(check.error());
-    }
+  // Another landing may have removed this worktree meanwhile.
+  if (auto check =
+        check_land_worktrees(main_git, *common_dir, branch, head, util::normalize_path(wt_path));
+      !check) {
+    return std::unexpected(check.error());
   }
 
   auto const base_ref = "refs/heads/" + base_branch;
