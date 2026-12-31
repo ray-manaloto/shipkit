@@ -273,12 +273,16 @@ suite shipkit_tests = [] {
       expect(removed == (mode == "empty" || mode == "outside"));
       expect(result.has_value() == removed);
       if (mode == "occupied" && !result) {
-        expect(result.error().message.find("busy (t1)") != std::string::npos);
+        // Nothing but `hc ls` and `hc get` ran, and the message says what helps.
+        expect(result.error().message
+               == "live-agent scan: busy (t1); worktree retained. End each named agent in its tab, "
+                  "then run the command again")
+          << result.error().message;
       }
     }
   };
 
-  "forced tab retirement waits for a removable worktree"_test = [] {
+  "a removal checks the worktree before it saves the plans"_test = [] {
     for (auto const &[blocker, reason] : std::vector<std::pair<std::string, std::string>>{
            {"locked", "unlocked linked worktree"},
            {"dirty", "topic has modified or untracked files"},
@@ -301,22 +305,22 @@ suite shipkit_tests = [] {
       (void)git_cmd(runner.real, repo,
                     {"worktree", "add", "-q", "-b", "wt/topic", target.string()});
       // The plans go to a folder without write permission. That only matters if one has to be copied.
-      std::optional<std::filesystem::path> archive;
-      if (blocker.ends_with("archive")) {
+      auto const archive = tmp.path / "archive";
+      std::filesystem::create_directory(archive);
+      bool const read_only = blocker.ends_with("archive");
+      commit_file(runner.real, target, ".gitignore", ".planning\n");
+      write_file(target / ".planning/plan/notes.md", "notes");
+      if (read_only) {
         if (::geteuid() == 0) {
           continue; // Root can write everywhere.
         }
-        archive = tmp.path / "archive";
-        commit_file(runner.real, target, ".gitignore", ".planning\n");
-        write_file(target / ".planning/plan/notes.md", "notes");
-        std::filesystem::create_directory(*archive);
         if (blocker == "saved archive") {
-          write_file(*archive / "plan/notes.md", "notes");
+          write_file(archive / "plan/notes.md", "notes");
         }
-        std::filesystem::permissions(*archive, std::filesystem::perms::owner_read
-                                                 | std::filesystem::perms::owner_exec);
+        std::filesystem::permissions(archive, std::filesystem::perms::owner_read
+                                                | std::filesystem::perms::owner_exec);
       }
-      if (archive) {
+      if (read_only) {
         // Nothing else blocks.
       } else if (blocker == "config.lock") {
         write_file(repo / ".git/config.lock", "");
@@ -342,7 +346,6 @@ suite shipkit_tests = [] {
           write_file(std::filesystem::path(admin) / "index.lock", "");
         }
       }
-      bool closed = false;
       runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
         auto const &args = spec.argv;
         if (args[0] == "git") {
@@ -355,33 +358,15 @@ suite shipkit_tests = [] {
         if (args[0] == "ps") {
           return {0, "1 0 S init\n", "", false};
         }
-        if (args[0] == "mise") {
-          return {0, "session-id", "", false};
-        }
-        if (args[1] == "ls") {
-          return {0, closed ? "[]" : R"([{"address":"t2","agent":"codex","name":"busy"}])", "",
-                  false};
-        }
-        if (reason.empty() && (args[1] == "interrupt" || args[1] == "rm")) {
-          closed = args[1] == "rm";
-          return {0, "", "", false};
-        }
-        if (args[1] != "get") {
-          return {1, "", "unexpected retirement attempt", false};
-        }
-        return {
-          0, R"({"address":"t2","state":"live","foreground":{"cwd":")" + target.string() + R"("}})",
-          "", false};
+        return {0, "[]", "", false};
       };
       auto result =
-        shipkit::GitClient(runner, repo).worktree_remove(target, false, nullptr, true, {}, archive);
-      if (archive) {
-        std::filesystem::permissions(*archive, std::filesystem::perms::owner_all);
-      }
+        shipkit::GitClient(runner, repo).worktree_remove(target, false, nullptr, {}, archive);
+      std::filesystem::permissions(archive, std::filesystem::perms::owner_all);
       if (reason.empty()) {
         expect(result.has_value()) << (result ? "" : result.error().message);
-        expect(closed);
         expect(!std::filesystem::exists(target));
+        expect(std::filesystem::exists(archive / "plan/notes.md"));
         continue;
       }
       expect(!result.has_value());
@@ -390,10 +375,7 @@ suite shipkit_tests = [] {
           << blocker << result.error().message;
       }
       expect(std::filesystem::is_directory(target));
-      expect(!std::filesystem::exists(tmp.path / "state/shipkit/land/retired-tabs.log"));
-      for (auto const &args : runner.recorded) {
-        expect(args.front() != "hc" || args[1] == "ls" || args[1] == "get");
-      }
+      expect(std::filesystem::is_empty(archive));
     }
   };
 
@@ -401,11 +383,17 @@ suite shipkit_tests = [] {
   // files in the worktree gitdir. Only a live holder may block retirement.
   "persistent flock lock files block retirement only while a process holds them"_test = [] {
     using Rel = std::string;
-    for (std::string const mode : {"stale", "flock-held", "fcntl-held"}) {
+    // In a self-landing the tab that called it is still open in the worktree during the check.
+    for (auto const &[mode, self_land] :
+         {std::pair{std::string("stale"), false}, std::pair{std::string("flock-held"), false},
+          std::pair{std::string("fcntl-held"), false}, std::pair{std::string("stale"), true},
+          std::pair{std::string("flock-held"), true}, std::pair{std::string("fcntl-held"), true}}) {
       for (Rel const rel :
            {"hk/output.lock", "dotfiles-local-pytest-v2.lock", "dotfiles-local-gates-v2.lock"}) {
         TempDir tmp("g27-flock-lock");
-        ScopedEnv caller("HC_TERMINAL_ID", "fixture-caller");
+        ScopedEnv caller("HC_TERMINAL_ID", "finisher");
+        ScopedEnv parent("SHIPKIT_LAND_PARENT",
+                         self_land ? std::optional<std::string>("t2") : std::nullopt);
         ScopedEnv home("HOME", tmp.path.string());
         ScopedEnv xdg("XDG_STATE_HOME", (tmp.path / "state").string());
         MockRunner runner;
@@ -454,24 +442,31 @@ suite shipkit_tests = [] {
           if (args[0] == "ps") {
             return {0, "1 0 S init\n", "", false};
           }
-          if (args[0] == "mise") {
-            return {0, "session-id", "", false};
-          }
           if (args[1] == "ls") {
-            return {0, closed ? "[]" : R"([{"address":"t2","agent":"codex","name":"busy"}])", "",
-                    false};
+            return {0,
+                    closed || !self_land ? "[]"
+                                         : R"([{"address":"t2","agent":"codex","name":"caller"}])",
+                    "", false};
           }
-          if (args[1] == "interrupt" || args[1] == "rm") {
+          if (args[1] == "kill" || args[1] == "rm") {
+            expect(args.back() == "t2");
             closed = closed || args[1] == "rm";
             return {0, "", "", false};
+          }
+          if (args[2] == "finisher") {
+            return {0, R"({"address":"finisher","parent":"t2","die_with_parent":false})", "",
+                    false};
           }
           return {0,
                   R"({"address":"t2","state":"live","foreground":{"cwd":")" + target.string()
                     + R"("}})",
                   "", false};
         };
-        auto result =
-          shipkit::GitClient(runner, repo).worktree_remove(target, false, nullptr, true);
+        std::ostringstream land_output;
+        auto result = shipkit::GitClient(runner, repo)
+                        .worktree_remove(target, false, self_land ? &land_output : nullptr, {},
+                                         tmp.path / "archive");
+        expect(closed == (self_land && mode == "stale")) << rel << mode;
         if (mode == "stale") {
           expect(result.has_value()) << rel << (result ? "" : result.error().message);
           expect(!std::filesystem::exists(target));
@@ -526,17 +521,10 @@ suite shipkit_tests = [] {
         if (args[0] == "ps") {
           return {0, "1 0 S init\n", "", false};
         }
-        if (args[0] == "mise") {
-          return {0, "session-id", "", false};
-        }
-        if (args[1] == "ls") {
-          return {0, R"([{"address":"t2","agent":"codex","name":"busy"}])", "", false};
-        }
-        return {
-          0, R"({"address":"t2","state":"live","foreground":{"cwd":")" + target.string() + R"("}})",
-          "", false};
+        return {0, "[]", "", false};
       };
-      auto result = shipkit::GitClient(runner, repo).worktree_remove(target, false, nullptr, true);
+      auto result = shipkit::GitClient(runner, repo)
+                      .worktree_remove(target, false, nullptr, {}, tmp.path / "archive");
       expect(!result.has_value()) << rel;
       if (!result) {
         expect(result.error().message.find("Git lock prevents retirement") != std::string::npos
@@ -546,7 +534,7 @@ suite shipkit_tests = [] {
     }
   };
 
-  "occupied shells survive force unless their idleness can be verified"_test = [] {
+  "an occupied shell blocks a removal until it is finished"_test = [] {
     for (bool finished : {false, true}) {
       MockRunner runner;
       runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
@@ -563,63 +551,12 @@ suite shipkit_tests = [] {
         return {0, R"({"address":"t1","state":"live","foreground":{"cwd":"/target/subdirectory"}})",
                 "", false};
       };
-      auto result = shipkit::guard_worktree_removal(runner, "/target", nullptr, true);
+      auto result = shipkit::guard_worktree_removal(runner, "/target", nullptr);
       expect(result.has_value() == finished);
       if (!result) {
         expect(result.error().message.contains("console (t1)"));
+        expect(!result.error().message.contains("End each named agent"));
       }
-    }
-  };
-
-  "forced removal records recoverable tabs before interrupt and checks their exit"_test = [] {
-    for (std::string const mode :
-         {"success", "unknown-session", "resume-option", "failed-interrupt", "still-live"}) {
-      TempDir state("land-force");
-      ScopedEnv state_env("XDG_STATE_HOME", state.path.string());
-      MockRunner runner;
-      bool interrupted = false;
-      bool closed = false;
-      runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
-        auto const &args = spec.argv;
-        if (args.front() == "ps") {
-          return {0, "1 0 S init\n", "", false};
-        }
-        if (args.front() == "mise") {
-          expect(args.back() == "t2");
-          return {mode == "unknown-session" ? 1 : 0,
-                  mode == "resume-option" ? "--last" : "fixture-session", "", false};
-        }
-        if (args[1] == "ls") {
-          return {0,
-                  closed && mode != "still-live"
-                    ? "[]"
-                    : R"([{"address":"t2","agent":"codex","where":"space / busy"}])",
-                  "", false};
-        }
-        if (args[1] == "get") {
-          std::string argv = mode == "unknown-session" ? "[]" : R"(["codex","resume","--last"])";
-          return {0,
-                  R"({"address":"t2","state":"live","foreground":{"cwd":"/target","argv":)" + argv
-                    + "}}",
-                  "", false};
-        }
-        if (args[1] == "interrupt") {
-          std::ifstream log(state.path / "shipkit/land/retired-tabs.log");
-          std::string line;
-          expect(static_cast<bool>(std::getline(log, line)));
-          expect(line.find("busy (t2) resume fixture-session") != std::string::npos);
-          interrupted = true;
-          return {mode == "failed-interrupt" ? 1 : 0, "", "", false};
-        }
-        if (args[1] == "rm") {
-          closed = interrupted;
-        }
-        return {0, "", "", false};
-      };
-      auto result = shipkit::guard_worktree_removal(runner, "/target", nullptr, true);
-      expect(result.has_value() == (mode == "success"));
-      expect(interrupted == (mode != "unknown-session" && mode != "resume-option"));
-      expect(closed == (mode == "success" || mode == "still-live"));
     }
   };
 
@@ -1197,7 +1134,7 @@ jobs:
     expect(hc_calls[2] == "hc rm a");
   };
 
-  "worktree guard refuses incomplete process scans even with force"_test = [] {
+  "worktree guard refuses incomplete process scans"_test = [] {
     TempDir tmp("shipkit-incomplete-scan");
     for (auto const &failure : std::vector<shipkit::ProcessResult>{
            {1, "", "", false}, {0, "1 0 S init\n", "", true}, {0, "unreadable row\n", "", false}}) {
@@ -1211,11 +1148,8 @@ jobs:
         expect(spec.argv.size() >= 2 && spec.argv[0] == "hc" && spec.argv[1] == "ls");
         return {0, "[]", "", false};
       };
-      for (bool force : {false, true}) {
-        scanned = false;
-        auto result = shipkit::guard_worktree_removal(runner, tmp.path, nullptr, force);
-        expect(scanned && !result.has_value());
-      }
+      auto result = shipkit::guard_worktree_removal(runner, tmp.path, nullptr);
+      expect(scanned && !result.has_value());
     }
   };
 
@@ -4543,7 +4477,7 @@ jobs:
     // rm finds each worktree through git, whichever layout it uses and whether or not the
     // environment still names the root it was created under.
     {
-      auto res = shipkit::run_worktree_rm(runner, {"stray", true, false, main_repo}, out);
+      auto res = shipkit::run_worktree_rm(runner, {"stray", true, main_repo}, out);
       expect(res.has_value()) << (res.has_value() ? "" : res.error().message);
       expect(res.has_value()
              && (res.has_value()
@@ -4557,13 +4491,13 @@ jobs:
       auto new2 = root / "repo" / "new2";
       (void)git_cmd(runner, main_repo, {"worktree", "add", "-q", "-b", "wt/sib2", sib2.string()});
       (void)git_cmd(runner, main_repo, {"worktree", "add", "-q", "-b", "wt/new2", new2.string()});
-      auto r1 = shipkit::run_worktree_rm(runner, {"sib2", false, false, main_repo}, out);
+      auto r1 = shipkit::run_worktree_rm(runner, {"sib2", false, main_repo}, out);
       expect(r1.has_value()
              && shipkit::util::normalize_path(r1->worktree_dir)
                   == shipkit::util::normalize_path(sib2)
              && r1->removed_worktree && r1->deleted_branch);
       ScopedEnv unset_root("SHIPKIT_WORKTREE_ROOT", std::nullopt);
-      auto r2 = shipkit::run_worktree_rm(runner, {"new2", false, false, main_repo}, out);
+      auto r2 = shipkit::run_worktree_rm(runner, {"new2", false, main_repo}, out);
       expect(r2.has_value()
              && shipkit::util::normalize_path(r2->worktree_dir)
                   == shipkit::util::normalize_path(new2)
@@ -4652,7 +4586,7 @@ jobs:
         }
         (void)git(main_repo, add);
         auto remove = [&](std::ostream &out) {
-          return shipkit::run_worktree_rm(runner, {slug, force, false, main_repo}, out);
+          return shipkit::run_worktree_rm(runner, {slug, force, main_repo}, out);
         };
         auto const name = "plan-" + slug;
         auto const saved = plans / name;
@@ -4846,7 +4780,7 @@ jobs:
     std::ostringstream out;
     auto remove = [&](std::string const &slug, bool force) {
       out.str("");
-      return shipkit::run_worktree_rm(runner, {slug, force, false, repo}, out);
+      return shipkit::run_worktree_rm(runner, {slug, force, repo}, out);
     };
     // Refused with all of `parts` in the message, and never a way that gives something up.
     auto refuses = [&](std::string const &slug, bool force, std::vector<std::string> const &parts) {
@@ -4988,7 +4922,7 @@ jobs:
     {
       std::ostringstream closed;
       closed.setstate(std::ios::badbit);
-      auto const res = shipkit::run_worktree_rm(runner, {"asked", true, false, repo}, closed);
+      auto const res = shipkit::run_worktree_rm(runner, {"asked", true, repo}, closed);
       expect(!res && res.error().message.contains("cannot write the list"));
       expect(fs::exists(asked) && has_branch("asked"));
       auto const head = git(asked, {"rev-parse", "HEAD"});
@@ -5026,7 +4960,7 @@ jobs:
       seen = buffer.seen;
       (void)git(repo, {"update-ref", "refs/heads/wt/late", late});
     };
-    auto const res = shipkit::run_worktree_rm(runner, {"late", true, false, repo}, flushed);
+    auto const res = shipkit::run_worktree_rm(runner, {"late", true, repo}, flushed);
     expect(!res && res.error().message.contains("The worktree is removed")
            && res.error().message.contains(late))
       << (res ? "removed" : res.error().message);
@@ -5075,7 +5009,7 @@ jobs:
     std::ostringstream out;
     auto remove = [&](std::string const &slug, bool force) {
       out.str("");
-      return shipkit::run_worktree_rm(runner, {slug, force, false, repo}, out);
+      return shipkit::run_worktree_rm(runner, {slug, force, repo}, out);
     };
 
     (void)git(base, {"init", "-q", "-b", "main", repo.string()});
@@ -5315,7 +5249,7 @@ if [ "$1" = intruder ]; then touch .planning/day-main/file; echo "tool failed" >
     for (auto const *id : {"day-again", "day-again-2", "day-again-3"}) {
       expect_plan("again", id);
       std::ostringstream out;
-      auto const gone = shipkit::run_worktree_rm(runner, {"again", false, false, repo}, out);
+      auto const gone = shipkit::run_worktree_rm(runner, {"again", false, repo}, out);
       expect(gone.has_value()) << id << (gone ? "" : gone.error().message);
       expect(read(saved / id / "worktree-evidence.json").contains(id)) << id;
     }

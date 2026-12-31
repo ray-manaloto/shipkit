@@ -34,7 +34,6 @@ struct WorktreeNewReport {
 struct WorktreeRmOptions {
   std::string slug;
   bool force = false;
-  bool force_live_tabs = false;
   std::filesystem::path cwd;
 };
 

@@ -344,8 +344,7 @@ auto run_pr_land(ProcessRunner &runner, PrLandOptions const &opts, std::ostream 
     }
     return {};
   };
-  auto const saved_plans =
-    main_git.worktree_remove(wt_path, false, &out, opts.force_live_tabs, verify, archive);
+  auto const saved_plans = main_git.worktree_remove(wt_path, false, &out, verify, archive);
   if (!saved_plans) {
     return err(ExitCode::refused,
                "#" + std::to_string(pr_number) + " is merged, but its worktree cannot be removed: "

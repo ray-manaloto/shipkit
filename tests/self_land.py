@@ -180,6 +180,8 @@ chmod 500 "$2/topic/readonly"
 "$1" pr land --pr 1 > "$2/permissions.log" 2>&1 && exit 25
 chmod 700 "$2/topic/readonly"
 rmdir "$2/topic/readonly"
+# A lock file that nobody holds, as a finished check leaves it, must not stop the landing.
+touch "$admin/finished-check.lock"
 "$1" pr land --pr 1 --no-audit-warn > "$2/land.log" 2>&1
 touch "$2/resumed"
 """

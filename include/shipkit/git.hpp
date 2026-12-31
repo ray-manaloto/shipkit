@@ -117,7 +117,7 @@ public:
   // before Git removes the worktree.
   [[nodiscard]] auto
   worktree_remove(std::filesystem::path const &wt_dir, bool force,
-                  std::ostream *land_output = nullptr, bool force_live_tabs = false,
+                  std::ostream *land_output = nullptr,
                   std::function<Result<void>()> const &verify = {},
                   std::optional<std::filesystem::path> const &plan_archive = std::nullopt,
                   bool refuse_tracked = false, std::function<Result<void>()> const &last = {}) const

@@ -967,7 +967,7 @@ auto tracked_planning_files(GitClient const &git, std::filesystem::path const &r
 } // namespace
 
 auto GitClient::worktree_remove(std::filesystem::path const &wt_dir, bool force,
-                                std::ostream *land_output, bool force_live_tabs,
+                                std::ostream *land_output,
                                 std::function<Result<void>()> const &verify,
                                 std::optional<std::filesystem::path> const &plan_archive,
                                 bool refuse_tracked,
@@ -1010,14 +1010,14 @@ auto GitClient::worktree_remove(std::filesystem::path const &wt_dir, bool force,
     return verify ? verify() : Result<void>{};
   };
   if (plan_archive) {
-    // The guard runs these checks only before it closes tabs. Run them here in any case, because a
-    // refusal must not leave a saved plan, and before the scan, because they can take a while.
+    // The guard runs these checks only before it closes the landing tab. Run them here in any
+    // case, because a refusal must not leave a saved plan, and before the scan, because they can
+    // take a while.
     if (auto ready = preflight(); !ready) {
       return std::unexpected(ready.error());
     }
   }
-  if (auto guard = guard_worktree_removal(runner_, wt_dir, land_output, force_live_tabs, preflight);
-      !guard) {
+  if (auto guard = guard_worktree_removal(runner_, wt_dir, land_output, preflight); !guard) {
     return std::unexpected(guard.error());
   }
   // A branch can move while we scan or retire tabs.

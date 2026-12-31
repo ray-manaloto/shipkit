@@ -159,8 +159,6 @@ auto main(int argc, char **argv) -> int {
                     "(one per line, no values) and exit");
   auto *opt_land_pr = pr_land->add_option("--pr", land_pr_num,
                                           "PR number (default: merged PR for current wt/* branch)");
-  pr_land->add_flag("--force-live-tabs", land_opts.force_live_tabs,
-                    "Record resume IDs and stop occupied Herdr tabs before removal");
   pr_land->add_flag("--skip-learn-check", land_opts.skip_learn_check,
                     "Land without a recorded post-task-learn review (warns)");
   pr_land->add_option("--base", land_base, "Override base branch");
@@ -195,8 +193,6 @@ auto main(int argc, char **argv) -> int {
   auto *wt_rm =
     wt_cmd->add_subcommand("rm", "Remove the git worktree on wt/<slug> and delete that branch");
   wt_rm->add_option("slug", wt_rm_opts.slug, "Worktree slug to remove")->required();
-  wt_rm->add_flag("--force-live-tabs", wt_rm_opts.force_live_tabs,
-                  "Record resume IDs and stop occupied Herdr tabs before removal");
   wt_rm->add_flag(
     "--force", wt_rm_opts.force,
     "Force remove even if dirty or unmerged; saves the plans and lists the lost commits");

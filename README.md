@@ -195,11 +195,10 @@ began on with a detached HEAD. `git status` in the worktree says how to finish o
 that, and `git bisect reset` a bisect. `worktree rm --force` prints the ids of that stash and that commit before
 it removes the worktree. `git branch <new name> <id>` keeps one.
 
-Shipkit reports plain terminals using the worktree. Move their shell to another directory or close them before retrying. Before retiring agent tabs or saving plans, Shipkit checks the registered worktree, Git locks, directory permissions and, for unforced Git removal, cleanliness and submodules.
+Shipkit reports plain terminals using the worktree. Move their shell to another directory or close them before retrying. Before closing the tab of a landing agent or saving plans, Shipkit checks the registered worktree, Git locks, directory permissions and, for unforced Git removal, cleanliness and submodules.
 
-`--force-live-tabs` saves the named tabs' resume IDs in the Shipkit state directory before interrupting and closing them.
-For each tab, Shipkit runs `mise run -q roll:session <tab-id>` from the user's home directory to resolve its current session. If the resolver is unavailable or returns an invalid ID, Shipkit retains the tabs and worktree.
-Removal still requires a successful scan with no remaining occupants. Wrappers can use `pr land --print-self-tab`
+When another agent works in the worktree, landing and `worktree rm` refuse, also with `--force`, and name its tab.
+End that agent in its tab, then run the command again. Wrappers can use `pr land --print-self-tab`
 to identify a calling agent that needs a handoff.
 
 ## Build and Test

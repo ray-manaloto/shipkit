@@ -1468,8 +1468,8 @@ auto run_worktree_rm(ProcessRunner &runner, WorktreeRmOptions const &opts, std::
   };
 
   // `force` gives up changes in the tree. It says nothing about plans, so they are saved anyway.
-  auto rm_res = main_git.worktree_remove(tree->path, opts.force, nullptr, opts.force_live_tabs,
-                                         unmoved, main_root / ".planning", true, name_commits);
+  auto rm_res = main_git.worktree_remove(tree->path, opts.force, nullptr, unmoved,
+                                         main_root / ".planning", true, name_commits);
   if (!rm_res.has_value()) {
     return std::unexpected(rm_res.error());
   }
@@ -1757,8 +1757,8 @@ auto prune_merged_worktrees(ProcessRunner &runner, std::filesystem::path const &
       continue;
     }
     if (entry.worktree.has_value()) {
-      auto rm_res = main_git.worktree_remove(*entry.worktree, false, nullptr, false, {},
-                                             main_root / ".planning");
+      auto rm_res =
+        main_git.worktree_remove(*entry.worktree, false, nullptr, {}, main_root / ".planning");
       if (!rm_res.has_value()) {
         report.failed.push_back(label + ": worktree left in place: " + rm_res.error().message);
         continue;
