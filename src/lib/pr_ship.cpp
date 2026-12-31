@@ -358,6 +358,7 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
   std::vector<std::string> not_allowed; // Skipped or neutral, and nothing allows it.
   std::vector<std::string> not_started;
   std::vector<std::string> unknown_names; // Allowed names that no check run has.
+  std::vector<std::string> failed_on_head; // Also checks that are not required.
   bool list_would_allow = false;
 
   // The configured total is max_waits waits of wait_timeout. When the check event is refused the
@@ -385,6 +386,15 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
       }
       same_name.push_back(&cr);
     }
+    failed_on_head.clear();
+    for (auto const &name : ordered_names) {
+      auto const &same_name = runs_by_name[name];
+      auto const run = std::ranges::find_if_not(same_name, is_skip);
+      if (run != same_name.end() && (*run)->status == "completed"
+          && (*run)->conclusion != "success") {
+        failed_on_head.push_back(with_results(name, same_name));
+      }
+    }
     unknown_names.clear();
     std::ranges::copy_if(cfg.allowed_skips, std::back_inserter(unknown_names),
                          [&](std::string const &name) { return !runs_by_name.contains(name); });
@@ -399,6 +409,7 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
     list_would_allow = false;
     std::vector<std::string> allowed;
     std::vector<std::string> several_runs;
+    bool any_success = false;
     if (names.empty() && req.source == RequiredChecks::Source::head_check_runs) {
       not_started.emplace_back("any check run on head");
     }
@@ -440,6 +451,7 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
         continue;
       }
       ++done_n;
+      any_success = any_success || (deciding != nullptr && deciding->conclusion == "success");
       if (deciding != nullptr && deciding->conclusion != "success") {
         failed.push_back(with_results(name, same_name));
       } else if (is_skip(&newest)) {
@@ -447,6 +459,13 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
       } else if (std::ranges::any_of(same_name, is_skip)) {
         several_runs.push_back(with_results(name, same_name));
       }
+    }
+
+    // Skips finish at once, so the first runs on a head can all be skips. The other checks may still
+    // register.
+    if (req.source == RequiredChecks::Source::head_check_runs && !allow_skipped && total > 0
+        && allowed.size() == total && !any_success) {
+      not_started.emplace_back("any check that is not skipped");
     }
 
     out << "pr:ship: required " << done_n << '/' << total << " complete";
@@ -465,7 +484,7 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
       verdict = "RED";
       break;
     }
-    if (total > 0 && done_n == total) {
+    if (total > 0 && done_n == total && not_started.empty()) {
       verdict = "GREEN";
       break;
     }
@@ -517,7 +536,10 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
     }
   }
 
-  if (list_would_allow) {
+  if (!not_allowed.empty() && !failed_on_head.empty()) {
+    out << "pr:ship: failed on this head: " << util::join(failed_on_head, "; ")
+        << ". A check can be skipped because another one failed, so fix that first\n";
+  } else if (list_would_allow) {
     out << "pr:ship: a skipped or neutral check prevents READY. If this repository expects it, "
            "list its exact name in `[ship] allow_skipped_checks` in .shipkit.toml\n";
   }
@@ -584,7 +606,7 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
     }
     return report;
   }
-  if (verdict == "RED" && failed.empty()) {
+  if (verdict == "RED" && failed_on_head.empty()) {
     return err(ExitCode::check_failed,
                "pr:ship: RED: no check failed, but a skipped or neutral one is not allowed");
   }

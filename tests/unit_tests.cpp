@@ -1869,6 +1869,7 @@ jobs:
       int unfinished_polls = 0;
       std::string step = "Classify changed paths";
       std::vector<std::string> eligible = {"Bootstrap Convergence", "Lint, Gates, and Tests"};
+      std::string older = ""; // The result of an older run with the name of the skipped one.
     };
     auto const existing_pr = runner.handler;
     ship_opts.max_waits = 1;
@@ -1900,6 +1901,20 @@ jobs:
             0,
             "Classify changed paths",
             {}},
+           {"skipped",
+            "success",
+            "success",
+            "true",
+            7,
+            1,
+            true,
+            false,
+            0,
+            true,
+            0,
+            "Classify changed paths",
+            {"Lint, Gates, and Tests"},
+            "failure"},
            {"skipped", "success", "success", "false", 7, 1, true, false},
            {"skipped", "success", "failure", "true", 7, 1, true, false},
            {"skipped", "success", "success", "true", 8, 1, true, false},
@@ -1932,11 +1947,17 @@ jobs:
         if (args.find("/check-runs?") != std::string::npos) {
           ++polls;
           auto sibling_status = polls <= row.unfinished_polls ? "in_progress" : "completed";
-          return ok(std::string(R"({"check_runs":[{"id":11,"app":{"slug":")")
-                    + (row.actions_check ? "github-actions" : "other")
-                    + R"("},"name":"Lint, Gates, and Tests","status":"completed","conclusion":")"
-                    + row.check + R"("},{"id":12,"name":"tests","status":")" + sibling_status
-                    + R"(","conclusion":")" + row.other + R"("}]})");
+          return ok(
+            std::string(R"({"check_runs":[{"id":11,"app":{"slug":")")
+            + (row.actions_check ? "github-actions" : "other")
+            + R"("},"name":"Lint, Gates, and Tests","status":"completed","conclusion":")"
+            + row.check + R"("},{"id":12,"name":"tests","status":")" + sibling_status
+            + R"(","conclusion":")" + row.other + R"("})"
+            + (row.older.empty()
+                 ? ""
+                 : R"(,{"id":10,"name":"Lint, Gates, and Tests","status":"completed","conclusion":")"
+                     + row.older + R"("})")
+            + "]}");
         }
         if (args == "gh api repos/ray-manaloto/demo/actions/jobs/11") {
           return ok(
@@ -2131,7 +2152,7 @@ jobs:
        {", failed: bot (neutral; older runs: skipped, failure)"},
        {}},
       {list,
-       {{"bot", "neutral"}, {"bot", "skipped"}},
+       {{"ci", "success"}, {"bot", "neutral"}, {"bot", "skipped"}},
        green,
        {"allowed: bot (neutral; older run: skipped)"},
        {}},
@@ -2150,6 +2171,29 @@ jobs:
        green,
        {"more than one run: bot (success; older run: skipped)"},
        {}},
+      // Skips finish at once. READY needs a check that did something.
+      {list,
+       {{"bot", "skipped"}},
+       waits,
+       {"allowed: bot (skipped), no check run yet: any check that is not skipped\n"},
+       {}},
+      {every, {{"bot", "skipped"}}, green, {}, {}},
+      // F1 and F2: a skip can follow from a failure, so the advice is not to allow it.
+      {"required_checks = [\"ci\"]\n",
+       {{"ci", "skipped"}, {"build", "failure"}},
+       red,
+       {"not allowed: ci (skipped)", "failed on this head: build (failure)"},
+       {by_name, "no check failed"}},
+      {"",
+       {{"bot", "skipped"}, {"bot", "failure"}},
+       red,
+       {"failed on this head: bot (skipped; older run: failure)"},
+       {by_name, "no check failed"}},
+      {"",
+       {{"bot", "skipped"}, {"ci", "success"}, {"ci", "failure"}},
+       red,
+       {by_name, "no check failed"},
+       {"failed on this head"}},
       // A name no check has is probably mistyped.
       {"allow_skipped_checks = [\"Bot\"]\n", {{"ci", "success"}}, green, {"\"Bot\"", typo}, {}},
       // The docs-only option switches off "all" but not the names, and wants its proof.
