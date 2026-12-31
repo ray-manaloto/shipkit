@@ -75,7 +75,7 @@ for (const [kind, fault, preset, expected, passesPlain, sources] of cases) {
     const ok = caught && (plain.status === 0) === passesPlain;
     wrong += ok ? 0 : 1;
     console.log(
-      `::${ok ? "notice" : "error"}::${ok ? "ok" : "WRONG"} ${preset} with ${fault}: CMake alone exit ${plain.status}, check: ${message?.split("\n")[0] ?? "passed"}`,
+      `::${ok ? "notice" : "error"}::${ok ? "ok" : "WRONG"} ${preset} with ${fault}${sources ? ` in ${sources}` : ""}: CMake alone exit ${plain.status}, check: ${message?.split("\n")[0] ?? "passed"}`,
     );
   } finally {
     rmSync(folder, { recursive: true, force: true });
