@@ -571,8 +571,10 @@ suite shipkit_tests = [] {
     auto result = shipkit::guard_worktree_removal(runner, std::filesystem::current_path(), nullptr);
     expect(!result.has_value());
     if (!result) {
-      expect(result.error().message.find("codex (PID " + std::to_string(::getpid()) + ")")
-             != std::string::npos);
+      // It has no tab, so the message does not send anybody to one.
+      expect(result.error().message.ends_with("codex (PID " + std::to_string(::getpid())
+                                              + "); worktree retained"))
+        << result.error().message;
     }
   };
 
@@ -843,6 +845,13 @@ suite shipkit_tests = [] {
         return {0, "", "", false};
       };
       std::ostringstream output;
+      // Something that appeared during the scan refuses before the tab is closed.
+      auto const late = shipkit::guard_worktree_removal(
+        runner, "/repo/worktree", &output, [] -> shipkit::Result<void> {
+          return shipkit::err(shipkit::ExitCode::refused, "late lock");
+        });
+      expect(!late && late.error().message == "late lock");
+      expect(!kill_requested && !close_requested && output.str().empty());
       auto result = shipkit::guard_worktree_removal(runner, "/repo/worktree", &output);
       expect(kill_requested && close_requested);
       expect(result.has_value() == shutdown_succeeds);

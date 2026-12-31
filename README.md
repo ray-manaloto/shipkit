@@ -197,7 +197,7 @@ it removes the worktree. `git branch <new name> <id>` keeps one.
 
 Shipkit reports plain terminals using the worktree. Move their shell to another directory or close them before retrying. Before closing the tab of a landing agent or saving plans, Shipkit checks the registered worktree, Git locks, directory permissions and, for unforced Git removal, cleanliness and submodules.
 
-When another agent works in the worktree, landing and `worktree rm` refuse, also with `--force`, and name its tab.
+When another agent works in the worktree, landing and `worktree rm` (also with `--force`) refuse and name its tab.
 End that agent in its tab, then run the command again. Wrappers can use `pr land --print-self-tab`
 to identify a calling agent that needs a handoff.
 

@@ -2,10 +2,7 @@
 
 #include <glaze/glaze.hpp>
 #include <optional>
-#include <unistd.h>
-#include <cerrno>
-#include <sstream>
-#include <iostream>
+#include <ostream>
 #include <algorithm>
 #include <string>
 #include <unordered_set>
@@ -300,10 +297,11 @@ auto guard_worktree_removal(ProcessRunner &runner, std::filesystem::path const &
     }
   }
   if (!scan.problems.empty()) {
-    bool const agents = !scan.occupied.empty() || scan.native_occupants > 0;
     return err(ExitCode::refused,
                "live-agent scan: " + util::join(scan.problems, ", ") + "; worktree retained"
-                 + (agents ? ". End each named agent in its tab, then run the command again" : ""));
+                 + (scan.occupied.empty()
+                      ? ""
+                      : ". End each named agent in its tab, then run the command again"));
   }
   return {};
 }

@@ -39,7 +39,7 @@ Self-land requires `betterleaks` on PATH to verify the Herdr handoff. Install `s
 
 Landing processes inherit only an allowlist of environment variables, including `MISE_DATA_DIR`, `MISE_CONFIG_DIR`, `MISE_CACHE_DIR` and `MISE_STATE_DIR`. `shipkit pr land --print-helper-env` prints the allowed names, one per line. With `SHIPKIT_LOG=debug`, each landing process logs its redacted arguments (`NAME=<hidden>` for an assignment, `sh -c <hidden>` for a hook command) and its variable names to stderr, never values.
 
-When another agent works in the worktree, `pr land` and `worktree rm` refuse, also with `--force`, and name its tab. Never stop another agent yourself: ask for it to be ended in its tab, then run the command again.
+When another agent works in the worktree, `pr land` and `worktree rm` (also with `--force`) refuse and name its tab. Never stop another agent yourself: ask for it to be ended in its tab, then run the command again.
 
 Pass `--allow-docs-only-skips "Lint, Gates, and Tests" --allow-docs-only-skips "Bootstrap Convergence"`
 to allow just those two exact names. Repeat the option once per eligible check.
