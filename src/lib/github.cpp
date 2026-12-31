@@ -5,6 +5,7 @@
 #include <charconv>
 #include <chrono>
 #include <glaze/glaze.hpp>
+#include <map>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -87,7 +88,11 @@ struct GhCheckRunItemJson {
   struct App {
     std::string slug;
   };
+  struct Suite {
+    std::int64_t id = 0;
+  };
   std::optional<App> app;
+  std::optional<Suite> check_suite;
   std::int64_t id = 0;
   std::string name;
   std::string status;
@@ -96,6 +101,15 @@ struct GhCheckRunItemJson {
 
 struct GhCheckRunsPageJson {
   std::optional<std::vector<GhCheckRunItemJson>> check_runs;
+};
+
+struct WorkflowRunsPage {
+  struct Run {
+    std::int64_t check_suite_id = 0;
+    std::int64_t workflow_id = 0;
+    std::string path;
+  };
+  std::vector<Run> workflow_runs;
 };
 
 struct ActionsJob {
@@ -1012,8 +1026,37 @@ auto GitHubClient::fetch_check_runs(std::string_view repo, std::string_view head
   std::vector<CheckRun> runs;
   for (auto const &page : pages) {
     for (auto const &cr : *page.check_runs) {
-      runs.push_back(CheckRun{cr.name, cr.status, cr.conclusion.value_or(""), cr.id,
-                              cr.app && cr.app->slug == "github-actions"});
+      runs.push_back(CheckRun{cr.name,
+                              cr.status,
+                              cr.conclusion.value_or(""),
+                              cr.id,
+                              cr.app && cr.app->slug == "github-actions",
+                              cr.check_suite ? cr.check_suite->id : 0,
+                              0,
+                              {}});
+    }
+  }
+  // A check run names its suite but not its workflow. Without the answer each suite counts alone.
+  std::map<std::string_view, std::int64_t> suites;
+  if (std::ranges::any_of(runs, [&](CheckRun const &run) {
+        return suites.try_emplace(run.name, run.suite).first->second != run.suite;
+      })) {
+    auto const listed =
+      gh_retry({"api", "--paginate", "--slurp",
+                "repos/" + std::string(repo)
+                  + "/actions/runs?per_page=100&head_sha=" + std::string(head_sha)});
+    std::vector<detail::WorkflowRunsPage> workflows;
+    if (listed && !glz::read<kOpts>(workflows, *listed)) {
+      for (auto const &from : workflows
+                                | std::views::transform(&detail::WorkflowRunsPage::workflow_runs)
+                                | std::views::join) {
+        for (auto &run : runs) {
+          if (run.suite == from.check_suite_id) {
+            run.workflow = from.workflow_id;
+            run.workflow_path = from.path;
+          }
+        }
+      }
     }
   }
   return runs;

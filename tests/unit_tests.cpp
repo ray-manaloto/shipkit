@@ -2071,6 +2071,9 @@ jobs:
       std::string conclusion; // Empty for a run that is not finished.
       // From an attempt that was run again. GitHub lists it only with filter=all.
       bool replaced = false;
+      // Each run that was not replaced has its own suite. 0: the workflows cannot be read, below:
+      // the list lacks this suite, because it is new (-1) or of another app (-2).
+      int workflow = 1;
     };
     using Names = std::vector<std::string>;
     struct Case {
@@ -2081,6 +2084,9 @@ jobs:
       Names never_says;
       std::optional<Names> docs_only;
       bool allow_skipped = false; // The command line option.
+      int max_waits = 1;
+      int looks = 0; // How often the checks are read, when that matters.
+      int listed_late = 0; // After so many looks the list has every suite.
     };
     std::string const red = "RED";
     std::string const green = "GREEN";
@@ -2090,6 +2096,8 @@ jobs:
     std::string const by_name = "`[ship] allow_skipped_checks`";
     std::string const required = "`[ship] required_checks`";
     std::string const typo = "no check run on this head has that name";
+    std::string const unread =
+      "cannot read the workflow of every run, so an older run may count too: ";
     std::vector<Case> const cases{
       // The three cases of the issue: an expected skip, an unexpected one, a failure beside one.
       {list,
@@ -2201,7 +2209,125 @@ jobs:
        red,
        {", failed: report (skipped; older run: failure)"},
        {}},
-      // Another workflow run can have a check of the same name. The newer result counts.
+      // One name from two workflows: each of them has to pass, whichever is newer.
+      {"",
+       {{"ci", "success", false, 1}, {"ci", "failure", false, 2}},
+       red,
+       {"required 2/2 complete, failed: ci in .github/workflows/2.yml (failure)\n"},
+       {}},
+      {"",
+       {{"ci", "failure", false, 1}, {"ci", "success", false, 2}},
+       red,
+       {", failed: ci in .github/workflows/1.yml (failure)\n"},
+       {}},
+      {"required_checks = [\"ci\"]\n",
+       {{"ci", "success", false, 1}, {"lint", "failure"}, {"ci", "failure", false, 2}},
+       red,
+       {"required 2/2 complete, failed: ci in .github/workflows/2.yml (failure)\n"},
+       {"lint"}},
+      {"required_checks = [\"ci\"]\n",
+       {{"ci", "success", false, 1}, {"ci", "", false, 2}},
+       waits,
+       {"required 1/2 complete\n"},
+       {}},
+      {"",
+       {{"ci", "success", false, 1}, {"ci", "success", false, 2}},
+       green,
+       {"required 2/2 complete\n"},
+       {}},
+      {"",
+       {{"bot", "success", false, 1}, {"bot", "skipped", false, 2}},
+       red,
+       {"not allowed: bot in .github/workflows/2.yml (skipped)\n", by_name},
+       {}},
+      {list,
+       {{"bot", "success", false, 1}, {"bot", "skipped", false, 2}},
+       green,
+       {"allowed: bot in .github/workflows/2.yml (skipped)\n"},
+       {}},
+      {list,
+       {{"bot", "skipped", false, 1}, {"bot", "success", false, 2}, {"bot", "failure", true, 1}},
+       red,
+       {", failed: bot in .github/workflows/1.yml (skipped; older run: failure)"},
+       {}},
+      // The older run of one workflow is replaced, also when it was cancelled.
+      {"", {{"ci", "success"}, {"ci", "cancelled"}}, green, {"required 1/1 complete\n"}, {}},
+      {"",
+       {{"ci", "success", false, 1}, {"ci", "success", false, 2}, {"ci", "cancelled", false, 1}},
+       green,
+       {"required 2/2 complete\n"},
+       {}},
+      // A skip never covers a failure in another workflow, whichever is newer.
+      {list,
+       {{"bot", "skipped", false, 1}, {"bot", "failure", false, 2}},
+       red,
+       {", failed: bot in .github/workflows/2.yml (failure)",
+        ", allowed: bot in .github/workflows/1.yml (skipped)\n"},
+       {unread}},
+      {list,
+       {{"bot", "failure", false, 1}, {"bot", "skipped", false, 2}},
+       red,
+       {", failed: bot in .github/workflows/1.yml (failure)"},
+       {}},
+      // Nobody can say whether these belong together, so none hides the other. One more look.
+      {"",
+       {{"ci", "success", false, 0}, {"ci", "failure", false, 0}},
+       red,
+       {unread + "ci\n", "required 2/2 complete, failed: ci (failure)\n"},
+       {},
+       {},
+       false,
+       5,
+       2},
+      {"",
+       {{"ci", "success", false, 0}, {"ci", "cancelled", false, 0}},
+       red,
+       {unread + "ci\n", ", failed: ci (cancelled)\n"},
+       {},
+       {},
+       false,
+       0,
+       1},
+      {"",
+       {{"ci", "success", false, 0}, {"ci", "success", false, 0}},
+       green,
+       {unread + "ci\n", "required 2/2 complete\n"},
+       {},
+       {},
+       false,
+       5,
+       1},
+      // The list lacks a suite: counted alone, and right as soon as the list has it.
+      {"",
+       {{"ci", "success", false, -1}, {"ci", "failure", false, 1}},
+       red,
+       {unread + "ci\n", ", failed: ci in .github/workflows/1.yml (failure)\n"},
+       {},
+       {},
+       false,
+       5,
+       2},
+      {"",
+       {{"ci", "success", false, -1}, {"ci", "cancelled", false, 1}},
+       green,
+       {unread + "ci\n", "required 1/1 complete\n"},
+       {},
+       {},
+       false,
+       5,
+       2,
+       1},
+      // A check of another app has no workflow. It counts on its own, and nothing is unread.
+      {"",
+       {{"ci", "success", false, 1}, {"ci", "failure", false, -2}},
+       red,
+       {"required 2/2 complete, failed: ci (failure)\n"},
+       {unread},
+       {},
+       false,
+       5,
+       1},
+      // Another run of the same workflow. The newer result counts.
       {list,
        {{"bot", "skipped"}, {"bot", "failure", true}, {"bot", "success"}},
        red,
@@ -2269,12 +2395,42 @@ jobs:
       write_file(repo / ".shipkit.toml", "[ship]\n" + row.setting);
       std::string runs;
       std::string latest;
+      std::string workflows;
+      std::string late_workflows;
+      int looks = 0;
+      std::map<std::pair<std::string, int>, std::size_t> newest_suite;
+      std::map<std::string, int> suites_of_name;
+      bool workflows_asked = false;
       auto id = row.runs.size();
       for (auto const &run : row.runs) {
-        auto const json =
-          std::format(R"({{"id":{},"name":"{}","status":"{}","conclusion":{}}})", id--, run.name,
-                      run.conclusion.empty() ? "in_progress" : "completed",
-                      run.conclusion.empty() ? "null" : "\"" + run.conclusion + "\"");
+        auto suite = 100 + id;
+        if (run.replaced) { // A rerun stays in its suite.
+          suite = newest_suite.try_emplace({run.name, run.workflow}, suite).first->second;
+        } else {
+          newest_suite.try_emplace({run.name, run.workflow}, suite);
+          ++suites_of_name[run.name];
+          // One run to a page, and all workflows have the same display name.
+          auto const page = [&](int workflow) {
+            return std::format(
+              R"({{"workflow_runs":[{{"check_suite_id":{},"workflow_id":{},"path":".github/workflows/{}.yml","name":"CI"}}]}})",
+              suite, workflow, workflow);
+          };
+          auto const add = [&](std::string &pages, int workflow) {
+            pages += (pages.empty() ? "" : ",") + page(workflow);
+          };
+          if (run.workflow > 0) {
+            add(workflows, run.workflow);
+          }
+          if (run.workflow > -2) {
+            add(late_workflows, std::abs(run.workflow));
+          }
+        }
+        auto const json = std::format(
+          R"({{"id":{},{}"name":"{}","status":"{}","conclusion":{},"check_suite":{{"id":{}}}}})",
+          id--,
+          run.workflow == 0 || run.workflow == -1 ? R"("app":{"slug":"github-actions"},)" : "",
+          run.name, run.conclusion.empty() ? "in_progress" : "completed",
+          run.conclusion.empty() ? "null" : "\"" + run.conclusion + "\"", suite);
         runs += (runs.empty() ? "" : ",") + json;
         if (!run.replaced) {
           latest += (latest.empty() ? "" : ",") + json;
@@ -2304,15 +2460,29 @@ jobs:
             "", false};
         }
         if (args.contains("/check-runs")) {
+          looks += args.contains("filter=all") ? 0 : 1;
           return {0, R"({"check_runs":[)" + (args.contains("filter=all") ? runs : latest) + "]}",
                   "", false};
+        }
+        if (args.contains("/actions/runs?")) {
+          workflows_asked = true;
+          expect(args.contains("head_sha=" + head)) << args;
+          return row.runs.front().workflow == 0
+                   ? shipkit::ProcessResult{1, "", "HTTP 403: Resource not accessible", false}
+                   : shipkit::ProcessResult{0,
+                                            "["
+                                              + (row.listed_late > 0 && looks > row.listed_late
+                                                   ? late_workflows
+                                                   : workflows)
+                                              + "]",
+                                            "", false};
         }
         return {0, "[]", "", false};
       };
       shipkit::PrShipOptions opts;
       opts.cwd = repo;
       opts.author_email = "1+o@users.noreply.github.com";
-      opts.max_waits = 1;
+      opts.max_waits = row.max_waits;
       opts.docs_only_skip_checks = row.docs_only;
       opts.allow_skipped_checks = row.allow_skipped;
       std::ostringstream said;
@@ -2328,6 +2498,11 @@ jobs:
                                            : shipkit::ExitCode::timeout))
           << label;
       }
+      expect(row.looks == 0 || looks == row.looks) << looks << label;
+      expect(workflows_asked
+             == std::ranges::any_of(suites_of_name | std::views::values,
+                                    [](int suites) { return suites > 1; }))
+        << label;
       for (auto const &part : row.says) {
         expect(text.contains(part)) << part << " is missing in\n" << label;
       }

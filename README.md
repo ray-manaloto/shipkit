@@ -168,10 +168,13 @@ allow_skipped_checks = ["Repowise review", "Retry publication checks"]
 ```
 
 `true` allows every skipped or neutral check, also one that was skipped by mistake. Neither form excuses
-a failed, cancelled or unfinished check. When several runs have the same name, the newest counts. If that
-one is an allowed skip, the newest run that was neither skipped nor neutral counts instead, so a skip never
-hides a failure, not even one from an attempt that was run again. With a list and no named checks, READY also
-needs a check that succeeded, because a skipped one can finish before the others have started.
+a failed, cancelled or unfinished check. When a workflow has several runs of one check, the newest counts.
+So a green pull request run replaces an older red push run of the same workflow, as on GitHub.
+Checks of the same name from different workflows count apart, and all of them must pass, also for a name in
+`required_checks`. A run whose workflow cannot be read counts on its own, and `pr ship` says so. If the
+newest run is an allowed skip, the newest run that was neither skipped nor neutral counts instead, so a
+skip never hides a failure, not even one from an attempt that was run again. With a list and no named
+checks, READY also needs a check that succeeded, because a skipped one can finish before the others have started.
 A listed name that no check has gives a warning. The other way is to name the checks that decide in
 `required_checks`; then no other check counts. Required checks in a GitHub ruleset come before that list.
 Both lists are read from the branch being shipped, so review a pull request that changes them with care.

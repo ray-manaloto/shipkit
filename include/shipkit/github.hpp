@@ -61,6 +61,10 @@ struct CheckRun {
   std::string conclusion;
   std::int64_t id = 0;
   bool github_actions = false;
+  std::int64_t suite = 0;
+  // Read only when several suites have a check of one name. Zero when that failed.
+  std::int64_t workflow = 0;
+  std::string workflow_path;
 };
 
 struct PrInfo {
