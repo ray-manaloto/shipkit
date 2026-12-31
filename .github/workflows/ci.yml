@@ -155,7 +155,7 @@ jobs:
 
   # Temporary for #119: which checks work with AppleClang. Removed before READY.
   appleclang-trial:
-    name: Trial (${{ matrix.check }}, AppleClang)
+    name: Trial (${{ matrix.check }}, AppleClang, quarantine ${{ matrix.quarantine }})
     runs-on: macos-26
     timeout-minutes: 90
     permissions:
@@ -164,6 +164,7 @@ jobs:
       fail-fast: false
       matrix:
         check: [asan]
+        quarantine: [default, small]
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -179,15 +180,25 @@ jobs:
         if: ${{ always() }}
         env:
           CHECK: ${{ matrix.check }}
+          QUARANTINE: ${{ matrix.quarantine }}
         run: |
           VCPKG_ROOT="$(mise exec -- printenv VCPKG_ROOT)"
           export VCPKG_ROOT
           cmake --preset "appleclang-${CHECK}"
           cmake --build --preset "appleclang-${CHECK}"
-          for _ in 1 2 3 4 5 6 7 8 9 10; do
-            UT_RUN="worktree rm and prune recognise legacy layouts with a root set" "build/appleclang-${CHECK}/tests/shipkit-tests" 2>&1 | grep -E "^asserts|failed: " || true
-          done
-          ctest --preset "appleclang-${CHECK}" --timeout 4500
+          if [[ "${QUARANTINE}" == small ]]; then export ASAN_OPTIONS=quarantine_size_mb=8; fi
+          sysctl hw.memsize kern.maxprocperuid
+          (while true; do
+            echo "$(date -u +%T) rss $(ps -axo rss=,comm= | awk '/shipkit-tests/ {s += $1} END {print int(s / 1024)}') MB, $(sysctl -n vm.swapusage), free $(memory_pressure -Q | tail -1), processes $(ps -ax | wc -l)"
+            sleep 10
+          done) > memory.txt &
+          sampler=$!
+          status=0
+          ctest --preset "appleclang-${CHECK}" --timeout 4500 || status=$?
+          kill "${sampler}"
+          cat memory.txt
+          log show --last 14m --style compact --predicate 'process == "kernel" AND (eventMessage CONTAINS[c] "memorystatus" OR eventMessage CONTAINS[c] "jetsam" OR eventMessage CONTAINS[c] "killed" OR eventMessage CONTAINS[c] "killing" OR eventMessage CONTAINS[c] "SIGKILL" OR eventMessage CONTAINS[c] "code signature")' | cut -c1-300 | tail -80
+          exit "${status}"
       - name: Look at the result
         if: ${{ always() }}
         env:
