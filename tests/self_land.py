@@ -159,14 +159,18 @@ case "$1 $2" in""",
             stderr=subprocess.STDOUT,
             text=True,
         ) as waiting:
-            said = ""
-            for line in waiting.stdout:
-                said += line
-                if "waiting up to 30 seconds for" in line:
-                    break
-            assert "shipkit-land.lock" in said, said
-            waiting.send_signal(signal.SIGTERM)
-            assert waiting.wait(timeout=10) == 128 + signal.SIGTERM, waiting
+            try:
+                said = ""
+                for line in waiting.stdout:
+                    said += line
+                    if "waiting up to 30 seconds for" in line:
+                        break
+                assert "shipkit-land.lock" in said, said
+                waiting.send_signal(signal.SIGTERM)
+                assert waiting.wait(timeout=10) == 128 + signal.SIGTERM, waiting
+            finally:
+                # Leaving the block waits without a limit for a landing that still runs.
+                waiting.kill()
         assert topic.is_dir()
     usable.unlink()
     # The same caller must survive denied authentication and use the refreshed
@@ -254,8 +258,9 @@ touch "$2/resumed"
 
 
 if __name__ == "__main__":
-    # CTest sends SIGTERM at its time limit. As an exception it reaches the `finally`.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit("ended by SIGTERM"))
+    # CTest sends SIGTERM at its time limit. As an exception a signal reaches the `finally`.
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, lambda n, _: sys.exit(f"ended by {signal.Signals(n).name}"))
     with tempfile.TemporaryDirectory(prefix="sk-land-", dir="/tmp") as scratch:
         private, herdr = Path(scratch), Path(sys.argv[2]).absolute()
         herdr_env = private_env(private, herdr)
@@ -263,4 +268,6 @@ if __name__ == "__main__":
             check(private, Path(sys.argv[1]).resolve(), herdr, sys.argv[3], herdr_env)
         finally:
             # Any call of hc may have started the private server. Without one this does nothing.
+            for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+                signal.signal(number, signal.SIG_IGN)
             subprocess.run([herdr, "server", "stop"], env=herdr_env, timeout=30, check=True)
