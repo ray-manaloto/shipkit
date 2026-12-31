@@ -284,14 +284,14 @@ auto load_repo_config(std::filesystem::path const &repo_root) -> Result<ShipConf
         }
         cfg.required_checks = std::move(*arr);
       } else if (key == "allow_skipped_checks") {
-        if (val_buf == "true") {
-          cfg.allow_skipped_checks = true;
-        } else if (val_buf == "false") {
-          cfg.allow_skipped_checks = false;
-        } else {
+        auto names = parse_toml_string_array(val_buf);
+        if (!names.has_value() && val_buf != "true" && val_buf != "false") {
           return err(ExitCode::refused,
-                     path.string() + ": invalid boolean for allow_skipped_checks");
+                     path.string()
+                       + ": allow_skipped_checks must be true, false or an array of check names");
         }
+        cfg.allow_skipped_checks = val_buf == "true";
+        cfg.allowed_skips = std::move(names).value_or(std::vector<std::string>{});
       } else if (key == "author_email") {
         auto s = parse_toml_string(val_buf);
         if (!s.has_value()) {

@@ -4,10 +4,14 @@
 #include <cctype>
 #include <chrono>
 #include <fstream>
+#include <functional>
+#include <iterator>
 #include <limits>
+#include <ranges>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "shipkit/config.hpp"
@@ -40,14 +44,32 @@ auto short_sha(std::string_view sha) -> std::string {
   return std::string(sha.substr(0, std::min<std::size_t>(7, sha.size())));
 }
 
-auto is_check_passing(std::string_view conclusion, bool allow_skipped) -> bool {
-  if (conclusion == "success") {
-    return true;
+// Every run of one check name, the newest first.
+using CheckRuns = std::vector<CheckRun const *>;
+
+auto is_skip(CheckRun const *run) -> bool {
+  return run->status == "completed"
+         && (run->conclusion == "skipped" || run->conclusion == "neutral");
+}
+
+// The name with the result of each of its runs: `lint (skipped; older run: failure)`.
+auto with_results(std::string const &name, CheckRuns const &runs) -> std::string {
+  std::vector<std::string> results;
+  for (auto const *run : runs) {
+    results.push_back(run->status != "completed" ? run->status
+                      : run->conclusion.empty()  ? "no result"
+                                                 : run->conclusion);
   }
-  if (allow_skipped && (conclusion == "skipped" || conclusion == "neutral")) {
-    return true;
+  std::string text = name + " (" + results.front();
+  if (results.size() > 1) {
+    text += results.size() == 2 ? "; older run: " : "; older runs: ";
+    text += util::join(std::vector<std::string>(results.begin() + 1, results.end()), ", ");
   }
-  return false;
+  return text + ")";
+}
+
+auto lists(std::vector<std::string> const &names, std::string const &name) -> bool {
+  return std::ranges::find(names, name) != names.end();
 }
 
 auto run_local_gates(ProcessRunner &runner, std::filesystem::path const &repo_root,
@@ -313,6 +335,10 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
   }
   auto const &req = *req_res;
   out << "pr:ship: required checks source: " << source_label(req.source) << '\n';
+  if (req.source == RequiredChecks::Source::head_check_runs) {
+    out << "pr:ship: no required checks are named, so every check run on the head counts; "
+           "`[ship] required_checks` in .shipkit.toml names the ones that decide\n";
+  }
 
   if (!req.checks.empty()) {
     auto blockers =
@@ -327,11 +353,17 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
     }
   }
 
-  bool const allow_skipped = opts.allow_skipped_checks || cfg.allow_skipped_checks;
+  // The docs-only option switches this off.
+  bool const allow_all_skips = (opts.allow_skipped_checks || cfg.allow_skipped_checks)
+                               && !opts.docs_only_skip_checks.has_value();
 
   std::string verdict;
   std::vector<std::string> failed;
+  std::vector<std::string> not_allowed; // Skipped or neutral, and nothing allows it.
   std::vector<std::string> not_started;
+  std::vector<std::string> unknown_names; // Allowed names that no check run has.
+  std::vector<std::string> failed_on_head; // Also checks that are not required.
+  bool list_would_allow = false;
 
   // The configured total is max_waits waits of wait_timeout. When the check event is refused the
   // waits get short, so that total is then held as a deadline instead of a count.
@@ -348,66 +380,143 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
     }
     auto const &runs = *runs_res;
 
-    // GitHub API lists newest runs first; keep the newest entry per check name.
-    std::unordered_map<std::string, CheckRun const *> newest_by_name;
+    // GitHub API lists newest runs first.
+    std::unordered_map<std::string, CheckRuns> runs_by_name;
     std::vector<std::string> ordered_names;
     for (auto const &cr : runs) {
-      if (newest_by_name.try_emplace(cr.name, &cr).second) {
+      auto &same_name = runs_by_name[cr.name];
+      if (same_name.empty()) {
         ordered_names.push_back(cr.name);
+      }
+      same_name.push_back(&cr);
+    }
+    auto const &names =
+      req.source == RequiredChecks::Source::head_check_runs ? ordered_names : req.checks;
+
+    // GitHub leaves out the attempts that a rerun replaced. They are no checks of their own, because
+    // the new attempt can name its checks otherwise. But a skipped rerun must not hide a failure, so
+    // look behind the skips.
+    auto const newest_is_skip = [&](std::string const &name) {
+      auto const it = runs_by_name.find(name);
+      return it != runs_by_name.end() && is_skip(it->second.front());
+    };
+    std::vector<CheckRun> history;
+    if (std::ranges::any_of(names, newest_is_skip)) {
+      auto history_res = gh.fetch_check_runs(repo_res->name_with_owner, head, true);
+      if (!history_res.has_value()) {
+        return std::unexpected(history_res.error());
+      }
+      history = std::move(*history_res);
+      for (auto const &cr : history) {
+        if (!newest_is_skip(cr.name)) {
+          continue;
+        }
+        auto &same_name = runs_by_name[cr.name];
+        if (!std::ranges::contains(same_name, cr.id, &CheckRun::id)) {
+          same_name.push_back(&cr);
+        }
+      }
+      for (auto &same_name : runs_by_name | std::views::values) {
+        std::ranges::stable_sort(same_name | std::views::drop(1), std::ranges::greater{},
+                                 &CheckRun::id);
       }
     }
 
-    auto const &names =
-      req.source == RequiredChecks::Source::head_check_runs ? ordered_names : req.checks;
+    failed_on_head.clear();
+    for (auto const &name : ordered_names) {
+      auto const &same_name = runs_by_name[name];
+      auto const run = std::ranges::find_if_not(same_name, is_skip);
+      if (run != same_name.end() && (*run)->status == "completed"
+          && (*run)->conclusion != "success") {
+        failed_on_head.push_back(with_results(name, same_name));
+      }
+    }
+    unknown_names.clear();
+    std::ranges::copy_if(cfg.allowed_skips, std::back_inserter(unknown_names),
+                         [&](std::string const &name) { return !runs_by_name.contains(name); });
+
     auto const total = names.size();
     std::size_t done_n = 0;
     failed.clear();
+    not_allowed.clear();
     not_started.clear();
+    list_would_allow = false;
+    std::vector<std::string> allowed;
+    std::vector<std::string> several_runs;
+    bool any_success = false;
     if (names.empty() && req.source == RequiredChecks::Source::head_check_runs) {
       not_started.emplace_back("any check run on head");
     }
     for (auto const &name : names) {
-      auto it = newest_by_name.find(name);
-      if (it == newest_by_name.end()) {
+      auto it = runs_by_name.find(name);
+      if (it == runs_by_name.end()) {
         not_started.push_back(name);
         continue;
       }
-      auto const &check = *it->second;
-      if (check.status != "completed") {
-        continue;
-      }
-      bool passing =
-        is_check_passing(check.conclusion, allow_skipped && !opts.docs_only_skip_checks);
-      if (check.conclusion == "skipped" && opts.docs_only_skip_checks && !name.empty()
-          && std::ranges::find(*opts.docs_only_skip_checks, name)
-               != opts.docs_only_skip_checks->end()) {
-        auto proof = gh.docs_only_verdict(repo_res->name_with_owner, head, check);
-        if (proof == DocsOnlyVerdict::pending) {
-          out << "pr:ship: waiting for docs-only evidence for " << name << '\n';
+      auto const &same_name = it->second;
+      auto const &newest = *same_name.front();
+      auto const *deciding = &newest;
+      if (is_skip(&newest)) {
+        bool const needs_proof =
+          opts.docs_only_skip_checks.has_value() && lists(*opts.docs_only_skip_checks, name);
+        bool skip_allowed = !needs_proof && (lists(cfg.allowed_skips, name) || allow_all_skips);
+        if (needs_proof && newest.conclusion == "skipped") {
+          auto proof = gh.docs_only_verdict(repo_res->name_with_owner, head, newest);
+          if (proof == DocsOnlyVerdict::pending) {
+            out << "pr:ship: waiting for docs-only evidence for " << name << '\n';
+            continue;
+          }
+          skip_allowed = proof == DocsOnlyVerdict::passed;
+        }
+        if (!skip_allowed) {
+          ++done_n;
+          not_allowed.push_back(with_results(name, same_name));
+          list_would_allow = list_would_allow || !needs_proof;
           continue;
         }
-        passing = proof == DocsOnlyVerdict::passed;
+        // An allowed skip says nothing about the check. A run that did something decides, so that
+        // a skip never hides a failure.
+        auto const other = std::ranges::find_if_not(same_name, is_skip);
+        deciding = other == same_name.end() ? nullptr : *other;
+      }
+      if (deciding != nullptr && deciding->status != "completed") {
+        continue;
       }
       ++done_n;
-      if (!passing) {
-        failed.push_back(name);
+      any_success = any_success || (deciding != nullptr && deciding->conclusion == "success");
+      if (deciding != nullptr && deciding->conclusion != "success") {
+        failed.push_back(with_results(name, same_name));
+      } else if (is_skip(&newest)) {
+        allowed.push_back(with_results(name, same_name));
+      } else if (std::ranges::any_of(same_name, is_skip)) {
+        several_runs.push_back(with_results(name, same_name));
       }
+    }
+
+    // Skips finish at once, so the first runs on a head can all be skips. The other checks may still
+    // register.
+    if (req.source == RequiredChecks::Source::head_check_runs && !allow_all_skips && total > 0
+        && allowed.size() == total && !any_success) {
+      not_started.emplace_back("any check that is not skipped");
     }
 
     out << "pr:ship: required " << done_n << '/' << total << " complete";
-    if (!failed.empty()) {
-      out << ", failed: " << util::join(failed, "; ");
-    }
-    if (!not_started.empty()) {
-      out << ", no check run yet: " << util::join(not_started, "; ");
+    for (auto const &[what, checks] :
+         {std::pair{"failed", &failed}, std::pair{"skipped or neutral, not allowed", &not_allowed},
+          std::pair{"skipped or neutral, allowed", &allowed},
+          std::pair{"more than one run", &several_runs},
+          std::pair{"no check run yet", &not_started}}) {
+      if (!checks->empty()) {
+        out << ", " << what << ": " << util::join(*checks, "; ");
+      }
     }
     out << '\n';
 
-    if (!failed.empty()) {
+    if (!failed.empty() || !not_allowed.empty()) {
       verdict = "RED";
       break;
     }
-    if (total > 0 && done_n == total) {
+    if (total > 0 && done_n == total && not_started.empty()) {
       verdict = "GREEN";
       break;
     }
@@ -457,6 +566,18 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
                                       + head.substr(0, std::min<std::size_t>(7, head.size()))
                                       + "; re-run pr:ship");
     }
+  }
+
+  if (!not_allowed.empty() && !failed_on_head.empty()) {
+    out << "pr:ship: failed on this head: " << util::join(failed_on_head, "; ")
+        << ". A check can be skipped because another one failed, so fix that first\n";
+  } else if (list_would_allow) {
+    out << "pr:ship: a skipped or neutral check prevents READY. If this repository expects it, "
+           "list its exact name in `[ship] allow_skipped_checks` in .shipkit.toml\n";
+  }
+  for (auto const &name : unknown_names) {
+    err_out << "pr:ship: WARNING: .shipkit.toml lets \"" << name
+            << "\" be skipped, but no check run on this head has that name (a typing mistake?)\n";
   }
 
   // 5. Bot comment sweep (advisory).
@@ -516,6 +637,10 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
       out << "' here\n";
     }
     return report;
+  }
+  if (verdict == "RED" && failed_on_head.empty()) {
+    return err(ExitCode::check_failed,
+               "pr:ship: RED: no check failed, but a skipped or neutral one is not allowed");
   }
   if (verdict == "RED") {
     return err(ExitCode::check_failed, "pr:ship: RED: fix, re-gate, commit, and re-run pr:ship");

@@ -975,6 +975,21 @@ required_checks = [
     expect(ok_cfg->required_checks[0] == "lint # with hash and ] bracket");
     expect(ok_cfg->required_checks[1] == "tests");
 
+    write_file(tmp.path / ".shipkit.toml",
+               "[ship]\nallow_skipped_checks = [\n  'Lint, all',\n  \"bot\",\n]\n");
+    auto listed = shipkit::load_repo_config(tmp.path);
+    expect(listed.has_value() && !listed->allow_skipped_checks);
+    expect(listed.has_value()
+           && listed->allowed_skips == std::vector<std::string>{"Lint, all", "bot"});
+    write_file(tmp.path / ".shipkit.toml", "[ship]\nallow_skipped_checks = []\n");
+    auto none_listed = shipkit::load_repo_config(tmp.path);
+    expect(none_listed.has_value() && !none_listed->allow_skipped_checks
+           && none_listed->allowed_skips.empty());
+    for (std::string const wrong : {"\"bot\"", "[true]", "yes"}) {
+      write_file(tmp.path / ".shipkit.toml", "[ship]\nallow_skipped_checks = " + wrong + "\n");
+      expect(!shipkit::load_repo_config(tmp.path).has_value()) << wrong;
+    }
+
     write_file(tmp.path / ".shipkit.toml", "[ship]\nunknown_key = true\n");
     auto bad_key = shipkit::load_repo_config(tmp.path);
     expect(!bad_key.has_value());
@@ -1854,6 +1869,7 @@ jobs:
       int unfinished_polls = 0;
       std::string step = "Classify changed paths";
       std::vector<std::string> eligible = {"Bootstrap Convergence", "Lint, Gates, and Tests"};
+      std::string older = ""; // The result of an older run with the name of the skipped one.
     };
     auto const existing_pr = runner.handler;
     ship_opts.max_waits = 1;
@@ -1885,6 +1901,20 @@ jobs:
             0,
             "Classify changed paths",
             {}},
+           {"skipped",
+            "success",
+            "success",
+            "true",
+            7,
+            1,
+            true,
+            false,
+            0,
+            true,
+            0,
+            "Classify changed paths",
+            {"Lint, Gates, and Tests"},
+            "failure"},
            {"skipped", "success", "success", "false", 7, 1, true, false},
            {"skipped", "success", "failure", "true", 7, 1, true, false},
            {"skipped", "success", "success", "true", 8, 1, true, false},
@@ -1915,13 +1945,21 @@ jobs:
           return {0, std::move(json), "", false};
         };
         if (args.find("/check-runs?") != std::string::npos) {
-          ++polls;
+          if (!args.contains("filter=all")) {
+            ++polls; // The second request of a poll looks behind the skips.
+          }
           auto sibling_status = polls <= row.unfinished_polls ? "in_progress" : "completed";
-          return ok(std::string(R"({"check_runs":[{"id":11,"app":{"slug":")")
-                    + (row.actions_check ? "github-actions" : "other")
-                    + R"("},"name":"Lint, Gates, and Tests","status":"completed","conclusion":")"
-                    + row.check + R"("},{"id":12,"name":"tests","status":")" + sibling_status
-                    + R"(","conclusion":")" + row.other + R"("}]})");
+          return ok(
+            std::string(R"({"check_runs":[{"id":11,"app":{"slug":")")
+            + (row.actions_check ? "github-actions" : "other")
+            + R"("},"name":"Lint, Gates, and Tests","status":"completed","conclusion":")"
+            + row.check + R"("},{"id":12,"name":"tests","status":")" + sibling_status
+            + R"(","conclusion":")" + row.other + R"("})"
+            + (row.older.empty()
+                 ? ""
+                 : R"(,{"id":10,"name":"Lint, Gates, and Tests","status":"completed","conclusion":")"
+                     + row.older + R"("})")
+            + "]}");
         }
         if (args == "gh api repos/ray-manaloto/demo/actions/jobs/11") {
           return ok(
@@ -2006,6 +2044,293 @@ jobs:
     expect(git_cmd(real_runner, main_repo, {"branch", "--list", "wt/feat"}).empty());
     expect(
       std::filesystem::is_regular_file(main_repo / ".planning" / "plan-feat" / "task_plan.md"));
+  };
+
+  "pr ship tells allowed skips, other skips and failures apart"_test = [] {
+    TempDir tmp("shipkit-skips");
+    ScopedEnv git_no_sys("GIT_CONFIG_NOSYSTEM", "1");
+    ScopedEnv git_no_glob("GIT_CONFIG_GLOBAL", "/dev/null");
+    ScopedEnv no_sleep("SHIPKIT_NO_SLEEP", "1");
+    ScopedEnv no_required("PR_SHIP_REQUIRED", std::nullopt);
+    ScopedEnv no_required_either("SHIPKIT_REQUIRED_CHECKS", std::nullopt);
+    shipkit::SystemProcessRunner real;
+    auto const origin = tmp.path / "origin.git";
+    auto const repo = tmp.path / "repo";
+    (void)git_cmd(real, tmp.path, {"init", "-q", "--bare", origin.string()});
+    (void)git_cmd(real, tmp.path, {"init", "-q", "-b", "wt/feat", repo.string()});
+    (void)git_cmd(real, repo, {"remote", "add", "origin", origin.string()});
+    commit_file(real, repo, ".gitignore", ".shipkit.toml\n");
+    auto const head = git_cmd(real, repo, {"rev-parse", "HEAD"});
+
+    struct Run {
+      std::string name;
+      std::string conclusion; // Empty for a run that is not finished.
+      // From an attempt that was run again. GitHub lists it only with filter=all.
+      bool replaced = false;
+    };
+    using Names = std::vector<std::string>;
+    struct Case {
+      std::string setting;
+      std::vector<Run> runs; // The newest first, as GitHub lists them.
+      std::string verdict;
+      Names says;
+      Names never_says;
+      std::optional<Names> docs_only;
+      bool allow_skipped = false; // The command line option.
+    };
+    std::string const red = "RED";
+    std::string const green = "GREEN";
+    std::string const waits = "TIMEOUT";
+    std::string const list = "allow_skipped_checks = [\"bot\", \"retry, all\"]\n";
+    std::string const every = "allow_skipped_checks = true\n";
+    std::string const by_name = "`[ship] allow_skipped_checks`";
+    std::string const required = "`[ship] required_checks`";
+    std::string const typo = "no check run on this head has that name";
+    std::vector<Case> const cases{
+      // The three cases of the issue: an expected skip, an unexpected one, a failure beside one.
+      {list,
+       {{"ci", "success"}, {"bot", "neutral"}, {"retry, all", "skipped"}},
+       green,
+       {"required 3/3 complete, skipped or neutral, allowed: bot (neutral); retry, all (skipped)\n",
+        required},
+       {"failed", typo, "not allowed"}},
+      {list,
+       {{"ci", "success"}, {"deploy", "skipped"}, {"bot", "skipped"}, {"lint", "neutral"}},
+       red,
+       {"required 4/4 complete, skipped or neutral, not allowed: deploy (skipped); lint (neutral)"
+        ", skipped or neutral, allowed: bot (skipped)\n",
+        by_name, "no check failed"},
+       {", failed:"}},
+      {list,
+       {{"ci", "failure"}, {"bot", "skipped"}},
+       red,
+       {"complete, failed: ci (failure), skipped or neutral, allowed: bot (skipped)\n"},
+       {by_name, "no check failed"}},
+      // Without a list everything stays as it was, except for the text.
+      {"",
+       {{"ci", "success"}, {"bot", "skipped"}},
+       red,
+       {"complete, skipped or neutral, not allowed: bot (skipped)\n", by_name, required},
+       {", failed:"}},
+      {every, {{"ci", "success"}, {"other", "neutral"}}, green, {"allowed: other (neutral)"}, {}},
+      {"required_checks = [\"ci\"]\n",
+       {{"ci", "success"}, {"bot", "skipped"}},
+       green,
+       {"required 1/1 complete\n"},
+       {required, "skipped"}},
+      {"required_checks = [\"ci\"]\n",
+       {{"ci", "skipped"}},
+       red,
+       {"not allowed: ci (skipped)", by_name},
+       {required}},
+      // A listed name excuses a skip and nothing else.
+      {list, {{"bot", "failure"}}, red, {", failed: bot (failure)"}, {by_name}},
+      {list, {{"bot", "cancelled"}}, red, {", failed: bot (cancelled)"}, {}},
+      {list, {{"bot", "timed_out"}}, red, {", failed: bot (timed_out)"}, {}},
+      {list, {{"bot", "action_required"}}, red, {", failed: bot (action_required)"}, {}},
+      {list, {{"bot", ""}}, waits, {"required 0/1 complete\n"}, {}},
+      // Two runs with one name: a skip never hides the other one.
+      {list,
+       {{"bot", "skipped"}, {"bot", "success"}},
+       green,
+       {"allowed: bot (skipped; older run: success)"},
+       {}},
+      {list,
+       {{"bot", "success"}, {"bot", "skipped"}},
+       green,
+       {"more than one run: bot (success; older run: skipped)"},
+       {"allowed"}},
+      {list,
+       {{"bot", "skipped"}, {"bot", "failure"}},
+       red,
+       {", failed: bot (skipped; older run: failure)"},
+       {"allowed"}},
+      {list,
+       {{"bot", "failure"}, {"bot", "skipped"}},
+       red,
+       {", failed: bot (failure; older run: skipped)"},
+       {"allowed"}},
+      {list, {{"bot", "skipped"}, {"bot", ""}}, waits, {"required 0/1 complete\n"}, {}},
+      {list,
+       {{"bot", "neutral"}, {"bot", "skipped"}, {"bot", "failure"}},
+       red,
+       {", failed: bot (neutral; older runs: skipped, failure)"},
+       {}},
+      {list,
+       {{"ci", "success"}, {"bot", "neutral"}, {"bot", "skipped"}},
+       green,
+       {"allowed: bot (neutral; older run: skipped)"},
+       {}},
+      {every,
+       {{"other", "skipped"}, {"other", "failure"}},
+       red,
+       {", failed: other (skipped; older run: failure)"},
+       {}},
+      {"",
+       {{"bot", "skipped"}, {"bot", "success"}},
+       red,
+       {"not allowed: bot (skipped; older run: success)"},
+       {}},
+      {"",
+       {{"bot", "success"}, {"bot", "skipped"}},
+       green,
+       {"more than one run: bot (success; older run: skipped)"},
+       {}},
+      // A skipped rerun does not hide the attempt it replaced.
+      {list,
+       {{"bot", "skipped"}, {"ci", "success"}, {"bot", "failure", true}},
+       red,
+       {", failed: bot (skipped; older run: failure)"},
+       {by_name}},
+      {list,
+       {{"bot", "skipped"}, {"bot", "success"}, {"bot", "failure", true}},
+       green,
+       {"allowed: bot (skipped; older runs: success, failure)"},
+       {}},
+      {"",
+       {{"bot", "skipped"}, {"bot", "failure", true}},
+       red,
+       {"failed on this head: bot (skipped; older run: failure)"},
+       {by_name, "no check failed"}},
+      {every,
+       {{"report", "skipped"}, {"build", "success"}, {"report", "failure", true}},
+       red,
+       {", failed: report (skipped; older run: failure)"},
+       {}},
+      // Another workflow run can have a check of the same name. The newer result counts.
+      {list,
+       {{"bot", "skipped"}, {"bot", "failure", true}, {"bot", "success"}},
+       red,
+       {", failed: bot (skipped; older runs: failure, success)"},
+       {}},
+      {list,
+       {{"bot", "skipped"}, {"bot", "success", true}, {"bot", "failure"}},
+       green,
+       {"allowed: bot (skipped; older runs: success, failure)"},
+       {}},
+      // But a replaced run is no check of its own: the new attempt may name its checks otherwise,
+      // or not have started them yet.
+      {"",
+       {{"build a", "success"}, {"build <name>", "skipped", true}, {"gate", "failure", true}},
+       green,
+       {"required 1/1 complete\n"},
+       {}},
+      {list,
+       {{"bot", "skipped"}, {"build", "success"}, {"gate", "failure", true}},
+       green,
+       {"required 2/2 complete, skipped or neutral, allowed: bot (skipped)\n"},
+       {"gate"}},
+      {"required_checks = [\"tests\"]\n",
+       {{"build", ""}, {"tests", "success", true}, {"build", "failure", true}},
+       waits,
+       {"required 0/1 complete, no check run yet: tests\n"},
+       {}},
+      {"required_checks = [\"tests\"]\n",
+       {{"build", ""}, {"tests", "failure", true}},
+       waits,
+       {"no check run yet: tests\n"},
+       {}},
+      // Skips finish at once. READY needs a check that did something.
+      {list,
+       {{"bot", "skipped"}},
+       waits,
+       {"allowed: bot (skipped), no check run yet: any check that is not skipped\n"},
+       {}},
+      {every, {{"bot", "skipped"}}, green, {}, {}},
+      // F1 and F2: a skip can follow from a failure, so the advice is not to allow it.
+      {"required_checks = [\"ci\"]\n",
+       {{"ci", "skipped"}, {"build", "failure"}},
+       red,
+       {"not allowed: ci (skipped)", "failed on this head: build (failure)"},
+       {by_name, "no check failed"}},
+      {"",
+       {{"bot", "skipped"}, {"bot", "failure"}},
+       red,
+       {"failed on this head: bot (skipped; older run: failure)"},
+       {by_name, "no check failed"}},
+      {"",
+       {{"bot", "skipped"}, {"ci", "success"}, {"ci", "failure"}},
+       red,
+       {by_name, "no check failed"},
+       {"failed on this head"}},
+      // A name no check has is probably mistyped.
+      {"allow_skipped_checks = [\"Bot\"]\n", {{"ci", "success"}}, green, {"\"Bot\"", typo}, {}},
+      // The docs-only option switches off "all" but not the names, and wants its proof.
+      {every, {{"ci", "success"}, {"bot", "skipped"}}, red, {"not allowed: bot"}, {}, Names{}},
+      {list, {{"ci", "success"}, {"bot", "skipped"}}, green, {"allowed: bot"}, {}, Names{}},
+      {list, {{"bot", "skipped"}}, red, {"not allowed: bot"}, {by_name}, Names{"bot"}},
+      {list, {{"bot", "skipped"}}, waits, {"no check run yet"}, {}, Names{}, true},
+    };
+    for (auto const &row : cases) {
+      write_file(repo / ".shipkit.toml", "[ship]\n" + row.setting);
+      std::string runs;
+      std::string latest;
+      auto id = row.runs.size();
+      for (auto const &run : row.runs) {
+        auto const json =
+          std::format(R"({{"id":{},"name":"{}","status":"{}","conclusion":{}}})", id--, run.name,
+                      run.conclusion.empty() ? "in_progress" : "completed",
+                      run.conclusion.empty() ? "null" : "\"" + run.conclusion + "\"");
+        runs += (runs.empty() ? "" : ",") + json;
+        if (!run.replaced) {
+          latest += (latest.empty() ? "" : ",") + json;
+        }
+      }
+      MockRunner runner;
+      runner.fake_now = std::chrono::steady_clock::time_point{};
+      runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+        if (spec.argv[0] != "gh") {
+          return real.run(spec);
+        }
+        auto const args = shipkit::util::join(spec.argv, " ");
+        if (args.contains("repo view")) {
+          return {0, R"({"nameWithOwner":"o/demo","defaultBranchRef":{"name":"main"}})", "", false};
+        }
+        if (args == "gh api repos/o/demo") {
+          return {0, R"({"allow_auto_merge":false})", "", false};
+        }
+        if (args.contains("pr list")) {
+          return {0, R"([{"number":7}])", "", false};
+        }
+        if (args.contains("pr view")) {
+          return {
+            0,
+            R"({"state":"OPEN","url":"https://github.com/o/demo/pull/7","headRefName":"wt/feat","baseRefName":"main","headRefOid":")"
+              + head + R"(","mergeCommit":null,"commits":[],"autoMergeRequest":null})",
+            "", false};
+        }
+        if (args.contains("/check-runs")) {
+          return {0, R"({"check_runs":[)" + (args.contains("filter=all") ? runs : latest) + "]}",
+                  "", false};
+        }
+        return {0, "[]", "", false};
+      };
+      shipkit::PrShipOptions opts;
+      opts.cwd = repo;
+      opts.author_email = "1+o@users.noreply.github.com";
+      opts.max_waits = 1;
+      opts.docs_only_skip_checks = row.docs_only;
+      opts.allow_skipped_checks = row.allow_skipped;
+      std::ostringstream said;
+      auto const res = shipkit::run_pr_ship(runner, opts, said, said);
+      auto const text = said.str() + (res.has_value() ? "" : res.error().message);
+      auto const label = row.setting + runs + "\n" + text;
+      if (row.verdict == green) {
+        expect(res.has_value() && res->verdict == green) << label;
+      } else {
+        expect(!res.has_value()
+               && res.error().code
+                    == (row.verdict == red ? shipkit::ExitCode::check_failed
+                                           : shipkit::ExitCode::timeout))
+          << label;
+      }
+      for (auto const &part : row.says) {
+        expect(text.contains(part)) << part << " is missing in\n" << label;
+      }
+      for (auto const &part : row.never_says) {
+        expect(!text.contains(part)) << part << " is unexpected in\n" << label;
+      }
+    }
   };
 
   "land reports only a leading helper diagnostic and does not retry it"_test = [] {
