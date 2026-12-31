@@ -234,36 +234,34 @@ auto run_pr_merged(ProcessRunner &runner, PrMergedOptions const &opts, std::ostr
   PrMergedReport blank;
   blank.pr = opts.pr_number;
   blank.sha = opts.head_sha;
-  blank.reason = "no confirmed answer from GitHub yet";
-  confirmed(blank);
-  auto give_up = [&](std::string reason) {
+  auto unknown = [&](std::string reason) {
     blank.reason = std::move(reason);
     confirmed(blank);
     return blank;
   };
-
+  (void)unknown("no confirmed answer from GitHub yet");
   auto const wait = parse_duration_seconds(opts.wait);
   if (opts.pr_number <= 0) {
-    return give_up("--pr must be a positive number");
+    return unknown("--pr must be a positive number");
   }
   if (opts.head_sha.size() != 40
       || opts.head_sha.find_first_not_of("0123456789abcdef") != std::string::npos) {
-    return give_up("--sha must be a full commit of 40 lowercase hexadecimal digits");
+    return unknown("--sha must be a full commit of 40 lowercase hexadecimal digits");
   }
   if (!wait || *wait > std::chrono::days{7}) {
-    return give_up("--wait must be a duration such as 30m, 7d at most");
+    return unknown("--wait must be a duration such as 30m, 7d at most");
   }
   GitHubClient const gh(runner, opts.cwd);
   auto const repo = gh.detect_repo();
   if (!repo) {
-    return give_up(repo.error().message);
+    return unknown(repo.error().message);
   }
   blank.repo = repo->name_with_owner;
   std::string base = opts.base_branch.value_or("");
   if (base.empty()) {
-    auto const config = load_repo_config(GitClient(runner, opts.cwd).toplevel().value_or(opts.cwd));
+    auto const config = GitClient(runner, opts.cwd).toplevel().and_then(load_repo_config);
     if (!config) {
-      return give_up(config.error().message);
+      return unknown(config.error().message);
     }
     base = config->base_branch.empty() ? repo->default_branch : config->base_branch;
   }
@@ -293,11 +291,13 @@ auto run_pr_merged(ProcessRunner &runner, PrMergedOptions const &opts, std::ostr
       return report;
     }
     if (now > deadline + kSettle) {
-      return give_up("GitHub's answers keep changing, the last one: " + report.result);
+      return unknown("GitHub's answers keep changing, the last one: " + report.result);
     }
     previous = answer;
     if (sure) {
-      confirmed(report);
+      if (queued) { // Any other answer is not final before `settled`.
+        confirmed(report);
+      }
       auto const left = std::chrono::ceil<seconds>((queued ? deadline : settled) - now);
       wait_for_event(runner, opts, url, std::min(left, kMaxSlice));
     } else {

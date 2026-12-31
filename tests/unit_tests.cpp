@@ -3425,7 +3425,7 @@ jobs:
         expect(line.find("pr merge") == std::string::npos
                && line.find("mutation") == std::string::npos);
         if (spec.argv[0] == "git") {
-          return {128, "", "not a repository", false};
+          return {0, tmp.path.string() + "\n", "", false};
         }
         if (line.starts_with("gh repo view")) {
           return {0, R"({"nameWithOwner":"o/r","defaultBranchRef":{"name":"main"}})", "", false};
@@ -3477,6 +3477,11 @@ jobs:
       expect(reads == c.reads) << c.name << reads;
       expect(got.pr == 9 && got.repo == "o/r" && got.sha == sha) << c.name;
       expect(seen.front().result == "unknown" && shipkit::to_json_line(seen.back()) == line)
+        << c.name;
+      // A signal prints the last one, so an answer that is not final yet must not be among them.
+      seen.pop_back();
+      expect(std::ranges::all_of(
+        seen, [](auto const &r) { return r.result == "unknown" || r.result == "queued"; }))
         << c.name;
       expect(*runner.fake_now - start <= std::chrono::hours{1} + std::chrono::minutes{3}) << c.name;
     }
@@ -3541,6 +3546,19 @@ jobs:
       expect(got.result == "unknown" && got.exit == 12) << c.reason;
       expect(got.reason.contains(c.reason)) << got.reason;
     }
+    // Without the repository root a configured base branch would be missed.
+    MockRunner runner;
+    runner.handler = [](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+      if (spec.argv[0] == "git") {
+        return {128, "", "dubious ownership", false};
+      }
+      expect(!shipkit::util::join(spec.argv, " ").contains("graphql"));
+      return {0, R"({"nameWithOwner":"o/r","defaultBranchRef":{"name":"main"}})", "", false};
+    };
+    std::ostringstream log;
+    auto const got = shipkit::run_pr_merged(runner, {.pr_number = 9, .head_sha = sha}, log,
+                                            [](shipkit::PrMergedReport const &) {});
+    expect(got.result == "unknown" && got.exit == 12 && !got.reason.empty()) << got.reason;
     shipkit::PrMergedReport report;
     report.reason = "two\nlines \x01 \"quoted\"";
     expect(shipkit::to_json_line(report)
