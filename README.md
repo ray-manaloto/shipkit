@@ -48,6 +48,32 @@ suffix. The default is `ray-manaloto-mise-upgrade`. The guard checks the token's
 this input before publication and again before arming auto-merge. An empty slug or a mismatch
 stops the run. An existing upgrade PR must come from that App's bot in the same repository.
 
+Two more inputs decide the merge:
+
+- `auto_merge` (default `true`): with `false` the workflow opens or updates the PR, runs the same
+  checks and requests no merge. It still disables an auto-merge request before mise moves the branch.
+- `merge_method` (default `squash`): `squash`, `merge` or `rebase` for the auto-merge request. The
+  repository must allow that method.
+
+An empty or unknown value stops the run before publication. In a repository where a person merges:
+
+```yaml
+jobs:
+  upgrade:
+    permissions:
+      id-token: write
+      contents: read
+      actions: read
+      pull-requests: read
+      checks: read
+    uses: ray-manaloto/shipkit/.github/workflows/mise-upgrade.yml@<commit-on-main>
+    with:
+      provider: vcpkg-baseline
+      pins: '["vcpkg.json"]'
+      checks: '["ci"]'
+      auto_merge: false
+```
+
 ## Retrying unassigned hosted jobs
 
 The [CI listener](.github/workflows/retry-ci.yml) runs on the default branch when CI completes.
@@ -82,6 +108,10 @@ before dispatch and again before arming. To enable recovery, a reusable upgrade 
 set `retry_unassigned` to `true` for the covered groups and forward `recover_sha`.
 Pass the same `app-slug` to the retry listener and the upgrade workflow for these groups.
 Other upgrade callers still stop on a cancellation.
+
+Leave groups with `auto_merge: false` out of `upgrade_groups`. Their PRs always stay unarmed, so
+each green CI run would dispatch a recovery that fails because it has nothing to arm. The listener
+still restarts unassigned jobs on these PRs without that setting.
 
 ## Worktree location
 
@@ -166,6 +196,14 @@ When the main checkout is on another branch, landing fast-forwards the local bas
 It leaves that checkout's files and index alone, skips `land:post` and saves the plans under
 `<git-common-dir>/.planning/`. A base branch with unpushed commits or checked out in another worktree
 blocks the update. On the base branch, tracked changes still block landing.
+
+One landing at a time changes the main checkout. The lock for this is a fixed interface that other tools
+may use: an exclusive `flock` on `<git-common-dir>/shipkit-land.lock`, created with mode 0600 and opened
+without following links. The file stays after its holder exits, so its existence says nothing. `pr land`
+waits up to 30 seconds for the lock, then refuses and names the file. It holds the lock until it exits,
+also while `land:post` runs, which can take minutes. Other tools must therefore always wait with a limit.
+When an agent lands its own worktree, the wait runs in the separate terminal: the caller sees the waiting
+line only afterwards. The wait ends when the caller ends. Once the lock is held, the landing finishes without it.
 
 Landing, `worktree audit --prune-merged` and `worktree rm` save every plan folder in `.planning/` before
 they remove a worktree. `worktree rm --force` gives up changes in the tree, but not plans: it saves and
