@@ -351,6 +351,7 @@ auto supervise_land(ProcessRunner &runner, std::filesystem::path const &root,
                "--",
                "env",
                "SHIPKIT_LAND_PARENT=" + scan.self_tab,
+               "SHIPKIT_LAND_CALLER=" + std::to_string(::getpid()),
                "SHIPKIT_LAND_WORKTREE=" + root.string()};
   for (auto key : land_handoff_env_names()) {
     if (auto value = util::getenv_opt(std::string(key).c_str())) {
