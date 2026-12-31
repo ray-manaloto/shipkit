@@ -2123,9 +2123,10 @@ jobs:
         if (mode.ends_with("after the copy")) {
           // The copy stays, and the message says where it is.
           expect(std::filesystem::exists(kept_plan)) << mode;
-          expect(!landed
-                 && landed.error().message.contains("Already saved: "
-                                                    + kept_plan.parent_path().string()))
+          expect(
+            !landed
+            && landed.error().message.contains(
+              "Already saved: " + shipkit::util::normalize_path(kept_plan.parent_path()).string()))
             << mode << (landed ? "" : landed.error().message);
         } else {
           expect(!landed && !landed.error().message.contains("Already saved")) << mode;
@@ -3718,7 +3719,8 @@ jobs:
     expect(::setrlimit(RLIMIT_FSIZE, &old_limit) == 0);
     (void)::signal(SIGXFSZ, old_handler);
     expect(fs::exists(half) && failed("wt/half")) << out.str();
-    expect(out.str().contains("Already saved: " + (plans / "plan-half-a").string()));
+    expect(out.str().contains("Already saved: "
+                              + shipkit::util::normalize_path(plans / "plan-half-a").string()));
     expect(snapshot(half / ".planning") == half_wanted);
     auto after_half = snapshot(plans);
     expect(after_half.contains("plan-half-a/notes.md"));
