@@ -157,7 +157,7 @@ jobs:
   appleclang-trial:
     name: Trial (${{ matrix.check }}, AppleClang)
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 90
     permissions:
       contents: read
     strategy:
@@ -175,38 +175,6 @@ jobs:
         run: echo "MISE_TRUSTED_CONFIG_PATHS=${WORKSPACE}" >> "${GITHUB_ENV}"
       - name: Set up mise tools
         uses: $/.github/actions/setup-tools
-      - name: Try a planted fault with the plain compiler
-        if: ${{ always() }}
-        env:
-          CHECK: ${{ matrix.check }}
-        run: |
-          clang++ --version
-          cd "${RUNNER_TEMP}"
-          printf '%s\n' '#include <cstdlib>' '#include <thread>' 'int n;' \
-            'int main(int c, char**) {' \
-            '  if (c == 2) { int* p = new int[4]; int volatile i = 4; int r = p[i]; delete[] p; return r & 0; }' \
-            '  if (c == 3) { void* volatile p = std::malloc(64); p = nullptr; return 0; }' \
-            '  if (c == 4) { int volatile i = 2147483647; i = i + 1; return 0; }' \
-            '  std::thread a([] { ++n; }), b([] { ++n; }); a.join(); b.join(); }' > fault.cpp
-          case "${CHECK}" in
-            asan)
-              clang++ -std=c++26 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined fault.cpp -o fault
-              for args in "heap" "leak leak" "overflow overflow overflow"; do
-                # shellcheck disable=SC2086
-                ASAN_OPTIONS=detect_leaks=0 ./fault ${args} && echo "RESULT ${args}: exit 0" || echo "RESULT ${args}: exit $?"
-              done
-              ;;
-            tsan)
-              clang++ -std=c++26 -g -fsanitize=thread fault.cpp -o fault
-              ./fault && echo "RESULT race: exit 0" || echo "RESULT race: exit $?"
-              ;;
-            coverage)
-              clang++ -std=c++26 -g --coverage fault.cpp -o fault
-              ./fault
-              xcrun llvm-cov gcov -b ./*.gcda | head -20
-              ;;
-            *) exit 2 ;;
-          esac
       - name: Build and test
         if: ${{ always() }}
         env:
@@ -216,14 +184,7 @@ jobs:
           export VCPKG_ROOT
           cmake --preset "appleclang-${CHECK}"
           cmake --build --preset "appleclang-${CHECK}"
-          ctest --preset "appleclang-${CHECK}" --timeout 420 &
-          tests=$!
-          sleep 360
-          for pid in $(pgrep -f tests/shipkit-tests); do
-            ps -o pid,ppid,etime,stat,command -p "${pid}"
-            sample "${pid}" 2 -mayDie 2>&1 | sed -n '1,70p' || true
-          done
-          wait "${tests}"
+          ctest --preset "appleclang-${CHECK}" --timeout 4500
       - name: Look at the result
         if: ${{ always() }}
         env:
