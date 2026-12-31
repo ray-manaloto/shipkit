@@ -268,7 +268,10 @@ suite shipkit_tests = [] {
   "forced tab retirement waits for a removable worktree"_test = [] {
     for (auto const &[blocker, reason] : std::vector<std::pair<std::string, std::string>>{
            {"locked", "unlocked linked worktree"},
-           {"dirty", "clean worktree"},
+           {"dirty", "topic has modified or untracked files"},
+           {"config.lock", "Git lock prevents retirement"},
+           {"archive", "archive: cannot create a folder in it"},
+           {"saved archive", ""},
            {"index.lock", "Git lock prevents retirement"},
            {"modules", "submodule administration directory"},
            {"gitlink", "submodule gitlink"},
@@ -284,7 +287,27 @@ suite shipkit_tests = [] {
       commit_file(runner.real, repo, "README");
       (void)git_cmd(runner.real, repo,
                     {"worktree", "add", "-q", "-b", "wt/topic", target.string()});
-      if (blocker == "locked") {
+      // The plans go to a folder without write permission. That only matters if one has to be copied.
+      std::optional<std::filesystem::path> archive;
+      if (blocker.ends_with("archive")) {
+        if (::geteuid() == 0) {
+          continue; // Root can write everywhere.
+        }
+        archive = tmp.path / "archive";
+        commit_file(runner.real, target, ".gitignore", ".planning\n");
+        write_file(target / ".planning/plan/notes.md", "notes");
+        std::filesystem::create_directory(*archive);
+        if (blocker == "saved archive") {
+          write_file(*archive / "plan/notes.md", "notes");
+        }
+        std::filesystem::permissions(*archive, std::filesystem::perms::owner_read
+                                                 | std::filesystem::perms::owner_exec);
+      }
+      if (archive) {
+        // Nothing else blocks.
+      } else if (blocker == "config.lock") {
+        write_file(repo / ".git/config.lock", "");
+      } else if (blocker == "locked") {
         (void)git_cmd(runner.real, repo, {"worktree", "lock", target.string()});
       } else if (blocker == "dirty") {
         write_file(target / "untracked", "retain");
@@ -326,7 +349,7 @@ suite shipkit_tests = [] {
           return {0, closed ? "[]" : R"([{"address":"t2","agent":"codex","name":"busy"}])", "",
                   false};
         }
-        if (blocker == "uninitialized" && (args[1] == "interrupt" || args[1] == "rm")) {
+        if (reason.empty() && (args[1] == "interrupt" || args[1] == "rm")) {
           closed = args[1] == "rm";
           return {0, "", "", false};
         }
@@ -337,8 +360,12 @@ suite shipkit_tests = [] {
           0, R"({"address":"t2","state":"live","foreground":{"cwd":")" + target.string() + R"("}})",
           "", false};
       };
-      auto result = shipkit::GitClient(runner, repo).worktree_remove(target, false, nullptr, true);
-      if (blocker == "uninitialized") {
+      auto result =
+        shipkit::GitClient(runner, repo).worktree_remove(target, false, nullptr, true, {}, archive);
+      if (archive) {
+        std::filesystem::permissions(*archive, std::filesystem::perms::owner_all);
+      }
+      if (reason.empty()) {
         expect(result.has_value()) << (result ? "" : result.error().message);
         expect(closed);
         expect(!std::filesystem::exists(target));
@@ -1792,6 +1819,10 @@ jobs:
                                    "lock file",
                                    "edit after the copy",
                                    "new plan after the copy",
+                                   "git refuses after the copy",
+                                   "linked planning",
+                                   "dangling planning",
+                                   "unknown tracked files",
                                    "dirty base",
                                    "base ahead",
                                    "off base",
@@ -1842,6 +1873,10 @@ jobs:
       } else if (mode == "planning is a file") {
         std::filesystem::rename(planning, topic / "scratch");
         write_file(planning, "only copy");
+      } else if (mode == "linked planning" || mode == "dangling planning") {
+        std::filesystem::rename(planning, topic / "scratch");
+        std::filesystem::create_directory_symlink(mode == "linked planning" ? "scratch" : "gone",
+                                                  planning);
       } else if (mode == "active plan only") {
         write_file(planning / ".active_plan", "plan-feat\n");
       } else if (mode.contains("second plan")) {
@@ -1855,6 +1890,7 @@ jobs:
         write_file(admin / "index.lock", "");
       }
       auto const kept_before = snapshot(kept_plan.parent_path().parent_path());
+      bool const kept_folder = std::filesystem::exists(kept_plan.parent_path().parent_path());
       if (mode == "dirty base") {
         write_file(local / "squashed.txt", "keep me\n");
       } else if (mode == "base ahead") {
@@ -1929,7 +1965,8 @@ jobs:
           // The pull carries a per-command Git configuration override.
           bool const pulling = std::find(args.begin(), args.end(), "pull") != args.end();
           // Somebody works on the plan between the copy and the removal.
-          if (mode.ends_with("after the copy") && !removed && std::filesystem::exists(kept_plan)) {
+          if ((mode.starts_with("edit") || mode.starts_with("new plan")) && !removed
+              && std::filesystem::exists(kept_plan)) {
             write_file(topic
                          / (mode.starts_with("edit") ? ".planning/plan-feat/late.md"
                                                      : ".planning/plan-late/late.md"),
@@ -1939,6 +1976,11 @@ jobs:
             advance();
           } else if (pulling && mode == "switched") {
             (void)git_cmd(real, topic, {"switch", "-q", "-c", "wt/replacement"});
+          } else if (args.back() == ".planning" && mode == "unknown tracked files") {
+            return {1, "", "unavailable", false};
+          } else if (args[3] == "worktree" && args[4] == "remove"
+                     && mode == "git refuses after the copy") {
+            return {128, "", "fatal: not today", false};
           } else if (args[3] == "worktree" && args[4] == "remove") {
             auto result = real.run(spec);
             removed = result.exit_code == 0;
@@ -1981,7 +2023,7 @@ jobs:
       expect(std::filesystem::exists(topic) == !removed) << mode;
       std::string saved;
       auto const archive = off_base ? local / ".git" : local;
-      std::getline(std::ifstream(mode == "planning is a file"
+      std::getline(std::ifstream(mode == "planning is a file" || mode.ends_with(" planning")
                                    ? topic / "scratch/plan-feat/task_plan.md"
                                    : (removed ? archive : topic) / plan),
                    saved);
@@ -1989,6 +2031,8 @@ jobs:
       // A landing that refuses leaves no saved plan behind, unless the plan changed after the copy.
       if (!removed && !mode.ends_with("after the copy")) {
         expect(snapshot(kept_plan.parent_path().parent_path()) == kept_before) << mode;
+        expect(std::filesystem::exists(kept_plan.parent_path().parent_path()) == kept_folder)
+          << mode;
       }
       if (off_base) {
         expect(git_cmd(real, local, {"branch", "--show-current"}) == "in-progress") << mode;
@@ -2058,12 +2102,14 @@ jobs:
           expect(!landed && landed.error().message.contains("is in use by")) << mode;
         }
         // The refusals about plans name the entry and the way on, because the merge is done.
-        auto const named = mode == "loose file"                ? ".planning/notes.md"
-                           : mode == "loose link"              ? ".planning/current.md"
-                           : mode == "planning is a file"      ? "topic/.planning"
-                           : mode == "second plan differs"     ? ".planning/plan-second/notes.md"
-                           : mode == "lock file"               ? "index.lock"
-                           : mode == "edit after the copy"     ? ".planning/plan-feat/late.md"
+        auto const named = mode == "loose file"              ? ".planning/notes.md"
+                           : mode.ends_with(" planning")     ? "topic/.planning: is a link"
+                           : mode == "unknown tracked files" ? "which files in .planning Git tracks"
+                           : mode == "loose link"            ? ".planning/current.md"
+                           : mode == "planning is a file"    ? "topic/.planning"
+                           : mode == "second plan differs"   ? ".planning/plan-second/notes.md"
+                           : mode == "lock file"             ? "index.lock"
+                           : mode == "edit after the copy"   ? ".planning/plan-feat/late.md"
                            : mode == "new plan after the copy" ? ".planning/plan-late"
                            : mode.ends_with("other plan")      ? ".planning/plan-feat"
                            : mode.starts_with("link to")       ? ".planning/plan-feat/data.md"
@@ -2073,6 +2119,16 @@ jobs:
                  && landed.error().message.contains("#7 is merged, but")
                  && landed.error().message.contains("run shipkit pr land again"))
             << mode << (landed ? "" : landed.error().message);
+        }
+        if (mode.ends_with("after the copy")) {
+          // The copy stays, and the message says where it is.
+          expect(std::filesystem::exists(kept_plan)) << mode;
+          expect(!landed
+                 && landed.error().message.contains("Already saved: "
+                                                    + kept_plan.parent_path().string()))
+            << mode << (landed ? "" : landed.error().message);
+        } else {
+          expect(!landed && !landed.error().message.contains("Already saved")) << mode;
         }
         if (mode == "edit after the copy") {
           expect(std::filesystem::exists(topic / ".planning/plan-feat/late.md"));
@@ -3662,6 +3718,7 @@ jobs:
     expect(::setrlimit(RLIMIT_FSIZE, &old_limit) == 0);
     (void)::signal(SIGXFSZ, old_handler);
     expect(fs::exists(half) && failed("wt/half")) << out.str();
+    expect(out.str().contains("Already saved: " + (plans / "plan-half-a").string()));
     expect(snapshot(half / ".planning") == half_wanted);
     auto after_half = snapshot(plans);
     expect(after_half.contains("plan-half-a/notes.md"));
@@ -3688,7 +3745,31 @@ jobs:
     auto const again = shipkit::run_worktree_audit(
       runner, {main_repo, std::nullopt, true, false, 3.0}, out, err_out);
     expect(!again.has_value() && fs::exists(shared) && failed("wt/shared"));
+    expect(out.str().contains("shared/.planning: is a link"));
     expect(snapshot(plans) == shared_before);
+
+    // A file directly in `.planning` that Git tracks is in the merged commit, so it may go.
+    auto const tracked = add_merged("tracked");
+    write_file(tracked / ".planning" / "plan-tracked" / "notes.md", "notes");
+    write_file(tracked / ".planning" / "README.md", "tracked");
+    (void)git_cmd(runner, tracked, {"add", "-f", ".planning/README.md"});
+    (void)git_cmd(runner, tracked, {"commit", "-q", "-m", "track a file"});
+    (void)git_cmd(runner, main_repo, {"merge", "-q", "--no-ff", "-m", "again", "wt/tracked"});
+    // The same with an untracked file beside it, and with an edit that Git was told to ignore.
+    auto const mixed = add_merged("mixed");
+    write_file(mixed / ".planning" / "notes.md", "only copy");
+    auto const hidden = add_merged("hidden");
+    (void)git_cmd(runner, hidden, {"update-index", "--assume-unchanged", ".planning/README.md"});
+    write_file(hidden / ".planning" / "README.md", "only copy");
+    (void)git_cmd(runner, main_repo, {"push", "-q", "origin", "main"});
+    write_file(tmp.path / "state" / "agy-learn" / "reviews.jsonl", reviews);
+    prune();
+    expect(!fs::exists(tracked) && !failed("wt/tracked")) << out.str();
+    expect(read(plans / "plan-tracked" / "notes.md") == "notes");
+    expect(read(mixed / ".planning" / "notes.md") == "only copy");
+    expect(out.str().contains("mixed/.planning/notes.md: is not a plan folder")) << out.str();
+    expect(read(hidden / ".planning" / "README.md") == "only copy");
+    expect(out.str().contains("hidden/.planning/README.md: is not a plan folder")) << out.str();
   };
 
   "worktree rm and prune recognise legacy layouts with a root set"_test = [] {

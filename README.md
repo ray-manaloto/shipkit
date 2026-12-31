@@ -148,8 +148,9 @@ blocks the update. On the base branch, tracked changes still block landing.
 
 Landing and `worktree audit --prune-merged` save every plan folder in `.planning/` before they remove a
 worktree. Saving never overwrites a plan: an identical folder is skipped, and one that differs refuses.
-Any other entry directly in `.planning/` refuses too, except for `.active_plan`, which is dropped. A
-refusal names the entry and keeps the worktree.
+Any other entry directly in `.planning/` refuses too, except for `.active_plan`, which is dropped, and
+unchanged files that Git tracks. A `.planning` that is itself a link always refuses. A refusal names the
+entry and keeps the worktree. When a later step fails, the message names the plans that are already saved.
 
 Shipkit reports plain terminals using the worktree. Move their shell to another directory or close them before retrying. Before retiring agent tabs or saving plans, Shipkit checks the registered worktree, Git locks, directory permissions and, for unforced Git removal, cleanliness and submodules.
 

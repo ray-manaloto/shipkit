@@ -106,7 +106,8 @@ root = "~/dev/worktrees" # optional; `--root` and `$SHIPKIT_WORKTREE_ROOT` take 
   If the main checkout is on another branch, landing updates the local base ref directly,
   skips this hook and saves the plans under `<git-common-dir>/.planning/`.
   Landing and `worktree audit --prune-merged` save every plan folder and never overwrite a saved one. When one differs,
-  or when `.planning/` holds a loose file or link other than `.active_plan`, they refuse, keep the worktree and name the entry.
+  when `.planning/` holds a loose entry other than `.active_plan` or an unchanged tracked file, or when `.planning` is
+  a link, they refuse, keep the worktree and name the entry.
   Local-only base commits still block landing.
 
 ## Shipping Protocol
