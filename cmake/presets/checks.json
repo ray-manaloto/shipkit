@@ -19,11 +19,13 @@
     },
     {
       "name": "sk-coverage",
+      "$comment": "No compiler cache: Clang writes the folder for the counters into the object file, so a cached one counts for another build.",
       "hidden": true,
       "inherits": "sk-debug",
       "cacheVariables": {
         "CMAKE_CXX_FLAGS_DEBUG": "-g --coverage",
-        "CMAKE_EXE_LINKER_FLAGS_DEBUG": "--coverage"
+        "CMAKE_EXE_LINKER_FLAGS_DEBUG": "--coverage",
+        "CMAKE_CXX_COMPILER_LAUNCHER": ""
       }
     },
     {
