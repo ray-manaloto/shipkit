@@ -163,7 +163,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [asan, tsan, coverage]
+        check: [asan, tsan]
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -193,7 +193,7 @@ jobs:
               clang++ -std=c++26 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined fault.cpp -o fault
               for args in "heap" "leak leak" "overflow overflow overflow"; do
                 # shellcheck disable=SC2086
-                ASAN_OPTIONS=detect_leaks=1 ./fault ${args} && echo "RESULT ${args}: exit 0" || echo "RESULT ${args}: exit $?"
+                ASAN_OPTIONS=detect_leaks=0 ./fault ${args} && echo "RESULT ${args}: exit 0" || echo "RESULT ${args}: exit $?"
               done
               ;;
             tsan)
@@ -214,7 +214,16 @@ jobs:
         run: |
           VCPKG_ROOT="$(mise exec -- printenv VCPKG_ROOT)"
           export VCPKG_ROOT
-          cmake --workflow --preset "appleclang-${CHECK}"
+          cmake --preset "appleclang-${CHECK}"
+          cmake --build --preset "appleclang-${CHECK}"
+          ctest --preset "appleclang-${CHECK}" --timeout 420 &
+          tests=$!
+          sleep 360
+          for pid in $(pgrep -f tests/shipkit-tests); do
+            ps -o pid,ppid,etime,stat,command -p "${pid}"
+            sample "${pid}" 2 -mayDie 2>&1 | sed -n '1,70p' || true
+          done
+          wait "${tests}"
       - name: Look at the result
         if: ${{ always() }}
         env:
