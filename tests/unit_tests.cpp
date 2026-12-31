@@ -5,6 +5,10 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#endif
 
 #include <algorithm>
 
@@ -25,6 +29,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -632,6 +637,65 @@ suite shipkit_tests = [] {
              != std::string::npos);
     }
   };
+
+#ifdef __linux__
+  "an ended agent process is gone, one with a running thread is not"_test = [] {
+    TempDir tmp("shipkit-ended");
+    auto const root = std::filesystem::canonical(tmp.path);
+    for (bool const goes_on : {false, true}) {
+      pid_t const child = ::fork();
+      if (child == 0) {
+        bool const ready = ::chdir(root.c_str()) == 0 && ::prctl(PR_SET_NAME, "codex") == 0;
+        if (ready && goes_on) {
+          std::thread([] {
+            ::sleep(60);
+            ::_exit(0);
+          }).detach();
+          ::syscall(SYS_exit, 0); // Ends the main thread only.
+        }
+        ::_exit(ready ? 0 : 1);
+      }
+      expect(child > 0);
+      if (child < 0) {
+        return;
+      }
+      // The child is not reaped before the checks, so its main thread stays in /proc as a zombie.
+      auto const proc = "/proc/" + std::to_string(child);
+      std::string state;
+      for (int i = 0; i < 400 && state != "Z"; ++i) {
+        ::usleep(25'000);
+        std::ifstream stat(proc + "/stat");
+        stat >> state >> state >> state;
+      }
+      expect(state == "Z") << state;
+
+      auto const cwd = shipkit::process_cwd(child);
+      expect(cwd.has_value()) << (cwd ? "" : cwd.error().message);
+      expect(cwd.value_or("unread") == (goes_on ? root : std::filesystem::path{}));
+
+      shipkit::SystemProcessRunner real;
+      MockRunner runner;
+      runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+        if (spec.argv.front() != "ps") {
+          return {0, "[]", "", false};
+        }
+        auto only_child = spec;
+        only_child.argv[1] = "-p" + std::to_string(child);
+        return real.run(only_child);
+      };
+      auto const scan = shipkit::scan_live_agents(runner, root, false);
+      auto const found = "codex (PID " + std::to_string(child) + ")";
+      expect(scan.problems == (goes_on ? std::vector{found} : std::vector<std::string>{}))
+        << shipkit::util::join(scan.problems, ", ");
+      ::kill(child, SIGKILL);
+      expect(::waitpid(child, nullptr, 0) == child);
+    }
+    // A process that may not be read is not taken for gone.
+    std::error_code denied;
+    (void)std::filesystem::read_symlink("/proc/1/cwd", denied);
+    expect(shipkit::process_cwd(1).has_value() == !denied);
+  };
+#endif
 
   "terminal occupancy refusal names the pid, live cwd and launch folder"_test = [] {
     TempDir tmp("shipkit-occupancy");
