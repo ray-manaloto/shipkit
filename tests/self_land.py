@@ -11,13 +11,9 @@ import tempfile
 import time
 
 
-def check(root, shipkit, hc, compiler):
-    topic = root / "topic"
-    main = root / "main"
-    tools = root / "bin"
-    tools.mkdir()
-    env = {
-        "PATH": os.pathsep.join((str(tools), str(hc.parent), os.environ["PATH"])),
+def private_env(root, hc):
+    return {
+        "PATH": os.pathsep.join((str(root / "bin"), str(hc.parent), os.environ["PATH"])),
         "HOME": str(root),
         "XDG_STATE_HOME": str(root / "state"),
         "XDG_CONFIG_HOME": str(root / "config"),
@@ -26,6 +22,13 @@ def check(root, shipkit, hc, compiler):
         "PLAN_ID": "fixture",
         "GIT_CONFIG_NOSYSTEM": "1",
     }
+
+
+def check(root, shipkit, hc, compiler, env):
+    topic = root / "topic"
+    main = root / "main"
+    tools = root / "bin"
+    tools.mkdir()
     (root / "runtime").mkdir(mode=0o700)
 
     def run(*args, cwd=root):
@@ -251,5 +254,13 @@ touch "$2/resumed"
 
 
 if __name__ == "__main__":
+    # CTest sends SIGTERM at its time limit. As an exception it reaches the `finally`.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit("ended by SIGTERM"))
     with tempfile.TemporaryDirectory(prefix="sk-land-", dir="/tmp") as scratch:
-        check(Path(scratch), Path(sys.argv[1]).resolve(), Path(sys.argv[2]).absolute(), sys.argv[3])
+        private, herdr = Path(scratch), Path(sys.argv[2]).absolute()
+        herdr_env = private_env(private, herdr)
+        try:
+            check(private, Path(sys.argv[1]).resolve(), herdr, sys.argv[3], herdr_env)
+        finally:
+            # Any call of hc may have started the private server. Without one this does nothing.
+            subprocess.run([herdr, "server", "stop"], env=herdr_env, timeout=30, check=True)
