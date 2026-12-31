@@ -112,15 +112,14 @@ public:
     -> Result<void>;
   // With `plan_archive`, every plan of the worktree is saved there first, once all checks of the
   // removal have passed, and compared again directly before Git removes the worktree. Returns the
-  // saved plan folders. A file directly in `.planning` may go if it is the same as in the commit of
-  // the worktree. With `branch_may_go`, it must be the same as in the last common commit with the
-  // HEAD of this checkout, because the caller also deletes a branch that is not merged.
+  // saved plan folders. A file directly in `.planning` that Git tracks may go when it is unchanged,
+  // unless `refuse_tracked` says that the commits of the worktree may go too.
   [[nodiscard]] auto
   worktree_remove(std::filesystem::path const &wt_dir, bool force,
                   std::ostream *land_output = nullptr, bool force_live_tabs = false,
                   std::function<Result<void>()> const &verify = {},
                   std::optional<std::filesystem::path> const &plan_archive = std::nullopt,
-                  bool branch_may_go = false) const -> Result<std::vector<std::filesystem::path>>;
+                  bool refuse_tracked = false) const -> Result<std::vector<std::filesystem::path>>;
   [[nodiscard]] auto branch_delete(std::string_view branch, bool force) const -> Result<void>;
   [[nodiscard]] auto update_ref_delete(std::string_view ref, std::string_view old_val) const
     -> Result<void>;

@@ -108,7 +108,8 @@ root = "~/dev/worktrees" # optional; `--root` and `$SHIPKIT_WORKTREE_ROOT` take 
   Landing, `worktree audit --prune-merged` and `worktree rm` (also with `--force`) save every plan folder and never
   overwrite a saved one. When one differs,
   when `.planning/` holds a loose entry other than `.active_plan` or an unchanged tracked file, or when `.planning` is
-  a link, they refuse, keep the worktree and name the entry.
+  a link, they refuse, keep the worktree and name the entry. `worktree rm` refuses tracked loose files too: move them
+  into a plan folder or out of the worktree, commit that and run it again. `--force` lists the commits it gives up.
   Local-only base commits still block landing.
 
 ## Shipping Protocol
