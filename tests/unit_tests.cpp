@@ -1732,7 +1732,8 @@ jobs:
     (void)git_cmd(real_runner, tmp.path, {"init", "-q", "-b", "main", main_repo.string()});
     (void)git_cmd(real_runner, main_repo, {"remote", "add", "origin", origin.string()});
     write_file(main_repo / ".gitignore", ".planning/\nmise.local.toml\n");
-    write_file(main_repo / ".shipkit.toml", "[ship]\nallow_skipped_checks = true\n");
+    write_file(main_repo / ".shipkit.toml",
+               "[ship]\nallow_skipped_checks = true\n[hooks]\nship_gates = \"true\"\n");
     commit_file(real_runner, main_repo, "README");
     (void)git_cmd(real_runner, main_repo, {"add", ".gitignore", ".shipkit.toml"});
     (void)git_cmd(real_runner, main_repo, {"commit", "-q", "-m", "base"});
@@ -1822,11 +1823,66 @@ jobs:
     ship_opts.cwd = feature;
     std::ostringstream out;
     std::ostringstream err_out;
+    // Which of the gates and the push ran since the last call.
+    auto const steps = [&] {
+      std::string seen;
+      for (auto const &argv : std::exchange(runner.recorded, {})) {
+        if (argv == std::vector<std::string>{"sh", "-c", "true"}) {
+          seen += "gates ";
+        } else if (argv.front() == "git" && std::ranges::contains(argv, std::string("push"))) {
+          seen += "push ";
+        }
+      }
+      return seen;
+    };
+    (void)steps();
+    for (std::string const missing : {"title", "empty title", "body"}) {
+      auto opts = ship_opts;
+      if (missing == "title") {
+        opts.title.reset();
+      } else if (missing == "body") {
+        opts.body_file.reset();
+      } else {
+        opts.title = "";
+      }
+      auto const refused = shipkit::run_pr_ship(runner, opts, out, err_out);
+      expect(!refused.has_value() && refused.error().code == shipkit::ExitCode::refused
+             && refused.error().message
+                  == "no open PR for wt/feat; pass --title and --body-file to open one")
+        << missing;
+      auto const ran = steps();
+      expect(ran.empty()) << missing << ran;
+    }
+
     auto ship_res = shipkit::run_pr_ship(runner, ship_opts, out, err_out);
     expect(ship_res.has_value()) << (ship_res.has_value() ? "" : ship_res.error().message);
     expect(ship_res->verdict == "GREEN");
     expect(ship_res->required_source == "head-check-runs");
     expect(ship_res->ready_command.find("--match-head-commit " + head) != std::string::npos);
+    expect(steps() == "gates push ");
+
+    {
+      // With an open PR no title is needed, also when only the lookup after the push works.
+      auto const usual = runner.handler;
+      auto opts = ship_opts;
+      opts.title.reset();
+      opts.body_file.reset();
+      for (bool const early_lookup : {true, false}) {
+        bool pushed = early_lookup;
+        runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+          pushed = pushed || std::ranges::contains(spec.argv, std::string("push"));
+          if (!pushed && shipkit::util::join(spec.argv, " ").starts_with("gh pr list")) {
+            return {1, "", "gh: Bad Gateway (HTTP 502)\n", false};
+          }
+          return usual(spec);
+        };
+        auto const again = shipkit::run_pr_ship(runner, opts, out, err_out);
+        expect(again.has_value() && again->pr_number == 7)
+          << (again.has_value() ? "" : again.error().message);
+        expect(steps() == "gates push ");
+      }
+      runner.handler = usual;
+    }
 
     {
       // A GitHub App token cannot read /user. The ship then takes git's noreply address, and
