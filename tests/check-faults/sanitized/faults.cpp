@@ -6,15 +6,10 @@
 #include <string_view>
 #include <thread>
 
-namespace {
+int heap();
+int known_leak();
 
-int heap() {
-  int *const numbers = new int[4]();
-  int volatile index = 4;
-  int const value = numbers[index];
-  delete[] numbers;
-  return value * 0;
-}
+namespace {
 
 int leak() {
   void *volatile lost = std::malloc(64);
@@ -52,11 +47,15 @@ int race() {
 
 int main(int count, char **words) {
   std::string_view const fault = count > 1 ? words[1] : "none";
-  if (fault == "heap")
+  if (fault == "heap" || fault == "plain-library")
     return heap();
   if (fault == "leak")
     return leak();
-  if (fault == "overflow")
+  if (fault == "known-leak")
+    return known_leak();
+  if (fault == "skipped")
+    return 77;
+  if (fault == "overflow" || fault == "address-only")
     return overflow();
   if (fault == "child")
     return child(words[0]);

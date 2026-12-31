@@ -1,5 +1,12 @@
 // index.mjs: run one check and leave its result. index.mjs finish: compare all results with the lists.
-import { appendFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { check, finish, KINDS, Refused } from "./check.mjs";
 
@@ -10,7 +17,9 @@ const byKind = (prefix) =>
 try {
   let summary;
   if (process.argv[2] === "finish") {
-    const results = readdirSync(env.RESULTS, { recursive: true })
+    // Without any job there is no folder; finish() then misses the results that the lists ask for.
+    const names = existsSync(env.RESULTS) ? readdirSync(env.RESULTS, { recursive: true }) : [];
+    const results = names
       .filter((name) => name.endsWith(".json"))
       .map((name) => JSON.parse(readFileSync(join(env.RESULTS, name), "utf8")));
     summary = finish({

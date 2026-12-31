@@ -11,18 +11,24 @@ const FAULT = /a sanitizer reported a fault although the tests passed/;
 const failed = (finding) => new RegExp(`the workflow preset \\S+ failed: .*${finding}`);
 const cases = [
   ["asan", "none", "asan", null, true],
+  ["asan", "known-leak", "asan", null, true],
   ["asan", "heap", "asan", failed("heap-buffer-overflow"), false],
   ["asan", "leak", "asan", failed("detected memory leaks"), false],
   ["asan", "overflow", "asan", failed("signed integer overflow"), false],
   ["asan", "child", "asan", FAULT, true],
-  ["asan", "child", "asan-own-options", FAULT, true],
-  ["asan", "uninstrumented", "asan", /faults was built without asan/, true],
+  ["asan", "none", "asan-own-options", /asan-own-options replaces ASAN_OPTIONS/, true],
+  ["asan", "test-options", "asan", /the test faults replaces the sanitizer options/, true],
+  ["asan", "uninstrumented", "asan", /was built without address and undefined/, true],
+  ["asan", "address-only", "asan", /was built without undefined/, true],
+  ["asan", "plain-library", "asan", /library\.cpp was built without address and undefined/, true],
   ["asan", "no-test", "asan", /the preset ran no test/, true],
   ["asan", "none", "asan-no-test-step", /the preset ran no test/, true],
+  ["asan", "skipped", "asan", /no passed test starts a program/, true],
+  ["asan", "none", "asan-two-test-steps", /more than one test step/, true],
   ["asan", "none", "missing", /the workflow preset missing failed$/, false],
   ["tsan", "none", "tsan", null, true],
   ["tsan", "race", "tsan", failed("data race"), false],
-  ["tsan", "uninstrumented", "tsan", /faults was built without tsan/, true],
+  ["tsan", "uninstrumented", "tsan", /was built without thread/, true],
   ["coverage", "none", "coverage", null, true, "covered"],
   [
     "coverage",
@@ -48,6 +54,31 @@ const cases = [
     true,
     "covered",
   ],
+  [
+    "coverage",
+    "none",
+    "coverage",
+    /no measured line in inactive\/inactive\.cpp/,
+    true,
+    "covered inactive",
+  ],
+  [
+    "coverage",
+    "none",
+    "coverage",
+    /taken out of the coverage in hidden\/hidden\.cpp/,
+    true,
+    "covered hidden",
+  ],
+  [
+    "coverage",
+    "prefix-map",
+    "coverage",
+    /covered\.cpp is built with -ffile-prefix-map=/,
+    true,
+    "covered",
+  ],
+  ["coverage", "old-counters", "coverage", /is older than this run/, true, "covered"],
 ];
 
 process.chdir(import.meta.dirname);
@@ -57,7 +88,7 @@ let wrong = 0;
 for (const [kind, fault, preset, expected, passesPlain, sources] of cases) {
   if (kinds.length && !kinds.includes(kind)) continue;
   // Apple's AddressSanitizer has no leak check.
-  if (fault === "leak" && process.platform === "darwin") continue;
+  if (/leak/.test(fault) && process.platform === "darwin") continue;
   const folder = mkdtempSync(join(process.env.RUNNER_TEMP || tmpdir(), "check-faults-"));
   const env = { ...process.env, FAULT: fault, KIND: kind, PRESET: preset, SOURCES: sources };
   try {
@@ -66,7 +97,7 @@ for (const [kind, fault, preset, expected, passesPlain, sources] of cases) {
     });
     let message = null;
     try {
-      check({ ...env, FAULTS_BUILD: join(folder, "checked") });
+      check({ ...env, FAULTS_BUILD: join(folder, fault === "old-counters" ? "plain" : "checked") });
     } catch (error) {
       if (!(error instanceof Refused)) throw error;
       message = error.message;

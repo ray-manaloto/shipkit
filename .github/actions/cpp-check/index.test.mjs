@@ -1,25 +1,17 @@
 // The parts that need no compiler. tests/check-faults plants real faults for the rest.
 import assert from "node:assert/strict";
-import {
-  chmodSync,
-  mkdtempSync,
-  realpathSync,
-  symlinkSync,
-  utimesSync,
-  mkdirSync,
-  writeFileSync,
-} from "node:fs";
+import { chmodSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
-  buildFolder,
   check,
   covered,
   findings,
   finish,
   interpreter,
-  testLog,
+  sanitizers,
+  testStep,
   toolPath,
 } from "./check.mjs";
 
@@ -63,28 +55,63 @@ test("a gcovr that runs in another Python is refused", () => {
   assert.throws(() => interpreter(script, installs), /names no interpreter/);
 });
 
-test("the last build folder that CMake names counts", () => {
-  const line = "-- Build files have been written to: ";
-  assert.equal(buildFolder(`${line}/a\n${line}/b c\n`), "/b c");
-  assert.throws(() => buildFolder("-- Configuring done\n"), /named no build folder/);
+const workflow = (...steps) =>
+  steps
+    .map((step, index) => {
+      const [type, text = ""] = step;
+      return `Executing workflow step ${index + 1} of ${steps.length}: ${type} preset "${type}-x"\n\n${text}\n`;
+    })
+    .join("");
+const ctest = (...lines) => ["test", `Test project /b/x y\n    Start 1: a\n${lines.join("\n")}\n`];
+const PASSED = "1/2 Test #1: a b ...........   Passed    0.01 sec";
+
+test("the test step names the build folder and the tests that passed", () => {
+  const skipped = "2/2 Test #2: c .............***Skipped   0.00 sec";
+  assert.deepEqual(testStep(workflow(["configure"], ["build"], ctest(PASSED, skipped))), {
+    preset: "test-x",
+    build: "/b/x y",
+    passed: new Set(["a b"]),
+    others: ["c"],
+  });
+  // A test that passes on its second try counts as passed, a nested project in the build step does not count.
+  const again = "    Test #1: a b ...........***Failed    0.01 sec\n";
+  const nested = [
+    "build",
+    `-- Build files have been written to: /sub\nTest project /sub\n${PASSED}`,
+  ];
+  assert.equal(testStep(workflow(nested, ctest(again, PASSED))).build, "/b/x y");
 });
 
-test("only a passed test of this run counts", () => {
-  const build = folder();
-  assert.throws(() => testLog(build, 0), /ran no test/);
-  mkdirSync(join(build, "Testing", "Temporary"), { recursive: true });
-  const log = join(build, "Testing", "Temporary", "LastTest.log");
-  writeFileSync(log, "Start testing\nEnd testing\n");
-  assert.throws(() => testLog(build, 0), /ran no test/);
-  writeFileSync(log, "Output:\nTest Passed.\n");
-  assert.match(testLog(build, 0), /Test Passed/);
-  utimesSync(log, 1000, 1000);
-  assert.throws(() => testLog(build, 2_000_000), /ran no test/);
+test("a workflow without a passed test, or with two test steps, is refused", () => {
+  const disabled = "1/1 Test #1: a .............***Not Run (Disabled)   0.00 sec";
+  for (const output of [
+    "",
+    workflow(["configure"], ["build", `Test project /sub\n${PASSED}`]),
+    workflow(["test", "Test project /b\nNo tests were found!!!"]),
+    workflow(ctest(disabled)),
+    workflow(["test", PASSED]),
+  ])
+    assert.throws(() => testStep(output), /ran no test/);
+  assert.throws(() => testStep(workflow(ctest(PASSED), ctest(PASSED))), /more than one test step/);
+});
+
+test("the last sanitizer option of a command counts", () => {
+  const of = (command) => {
+    const { on, off } = sanitizers(command);
+    return [[...on], [...off]];
+  };
+  assert.deepEqual(of("g++ -fsanitize=address,undefined -c a.cpp"), [["address", "undefined"], []]);
+  assert.deepEqual(of("g++ -fsanitize=address -fsanitize=undefined -fno-sanitize=null -c a.cpp"), [
+    ["address", "undefined"],
+    ["null"],
+  ]);
+  assert.deepEqual(of("g++ -fsanitize=address -fno-sanitize=all -c a.cpp"), [[], ["all"]]);
+  assert.deepEqual(of("g++ -fno-sanitize-recover=undefined -c a.cpp"), [[], []]);
 });
 
 test("a finding counts in a report file and in the test log", () => {
   const reports = folder();
-  findings(reports, "all fine");
+  assert.equal(findings(reports, "ok: rejects 'runtime error: bad token'"), false);
   for (const line of [
     "x.cpp:3:5: runtime error: signed integer overflow",
     "==7==ERROR: AddressSanitizer: heap-buffer-overflow",
@@ -94,6 +121,18 @@ test("a finding counts in a report file and in the test log", () => {
     assert.throws(() => findings(reports, line), /although the tests passed/);
   writeFileSync(join(reports, "asan.7"), "");
   assert.throws(() => findings(reports, ""), /although the tests passed/);
+});
+
+test("a used suppression is no finding, but it hides none either", () => {
+  const reports = folder();
+  const used = `${"-".repeat(53)}\nSuppressions used:\n  count      bytes template\n      1         64 known\n${"-".repeat(53)}\n\n`;
+  writeFileSync(join(reports, "asan.7"), used);
+  assert.equal(findings(reports, ""), true);
+  const fault = "==7==ERROR: LeakSanitizer: detected memory leaks\n";
+  for (const text of [fault + used, used + fault]) {
+    writeFileSync(join(reports, "asan.7"), text);
+    assert.throws(() => findings(reports, ""), /detected memory leaks/);
+  }
 });
 
 test("coverage compares counts, and every source file has to be built", () => {
@@ -108,6 +147,8 @@ test("coverage compares counts, and every source file has to be built", () => {
   assert.throws(() => covered(files, new Set(files), almost), /src\/a\.cpp: 1 of 100000/);
   assert.throws(() => covered(files, new Set(), full), /not built with coverage: src\/a\.cpp/);
   assert.throws(() => covered(files, new Set(files), { files: [] }), /holds no line/);
+  const more = [...files, "src/b.cpp", "src/m.cppm"];
+  assert.throws(() => covered(more, new Set(more), full), /no measured line in src\/b\.cpp$/);
 });
 
 test("unusable inputs are refused before anything runs", () => {
@@ -147,6 +188,8 @@ test("the last job refuses failed, cancelled, skipped and missing jobs", () => {
     assert.throws(() => finish(done({ jobs: { ...done().jobs, asan } })), /the asan jobs ended as/);
   const { results } = done();
   assert.throws(() => finish(done({ results: results.slice(1) })), /asan gcc left 0 results/);
+  const silent = [{ kind: "asan", preset: "gcc" }, ...results.slice(1)];
+  assert.throws(() => finish(done({ results: silent })), /asan gcc left a result without text/);
   assert.throws(
     () => finish(done({ results: [...results, results[0]] })),
     /asan gcc left 2 results/,

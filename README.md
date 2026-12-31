@@ -275,19 +275,30 @@ preset and refuses a pass that checked nothing. It fails when
 
 - cmake, ctest, ninja, node, gcovr or gcovr's Python don't come from the mise lock,
 - the preset is missing, fails or runs no test,
-- a test program was built without its sanitizer,
+- a source file of the repository was built without the sanitizer (`asan` needs
+  both address and undefined), or no passed test starts an instrumented program,
 - a sanitizer reported a fault although the tests passed, for example in a child
   process whose exit code the test ignores,
-- a line is uncovered or a source file was not built with coverage.
+- a line is uncovered, or a source file was not built with coverage or has no
+  measured line.
 
-Markers in the source and a `gcovr.cfg` cannot exclude a line. A coverage preset
-names its gcov tool in the cache variable `COVERAGE_COMMAND`, exports
-`compile_commands.json` and sets an empty `CMAKE_CXX_COMPILER_LAUNCHER`.
-A test preset with its own `ASAN_OPTIONS` ends them with `$penv{ASAN_OPTIONS}`.
+The result names what it could not check: tests that were skipped, headers and
+module interfaces without a measured line, sanitizer checks that a preset switches
+off, files with `no_sanitize`, used suppressions and a leak check that is off.
 
-One gap remains. GCC's UBSan writes only to stderr when it is combined with ASan.
-The check misses its report when a test drops both the output and the exit code
-of the child process.
+What a preset needs:
+
+- the Ninja generator, `CMAKE_EXPORT_COMPILE_COMMANDS`, one test step and no unity
+  build,
+- for coverage, the gcov tool in the cache variable `COVERAGE_COMMAND`, a new build
+  folder and an empty `CMAKE_CXX_COMPILER_LAUNCHER`,
+- `$penv{ASAN_OPTIONS}` at the end of its own `ASAN_OPTIONS`, and the same for
+  `UBSAN_OPTIONS` and `TSAN_OPTIONS`.
+
+Markers in the source, a `gcovr.cfg`, prefix maps and `no_profile_instrument_function`
+cannot hide a line. One gap remains: GCC's UBSan writes only to stderr when it is
+combined with ASan. The check misses its report when a test drops both the output and
+the exit code of a child process.
 
 The workflow `check-faults.yml` plants such faults daily and whenever the check,
 the presets or the pinned tools change. To run it here:
