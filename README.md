@@ -277,6 +277,10 @@ and, on Linux, the leak check), `tsan` and `coverage`. The dependencies are buil
 same sanitizer. A coverage workflow leaves the raw counters in its build folder.
 `COVERAGE_COMMAND` in the CMake cache names the matching gcov tool.
 
+Two of the AppleClang workflows are for local use only. With `appleclang-tsan` the
+tests take 50 minutes on a hosted runner. With `appleclang-asan` a `git` process
+sometimes ends with SIGKILL during the tests, cause unknown (#133).
+
 ### Build metrics
 
 With CMake 4.5 or newer, run `cmake --workflow --preset gcc16-metrics` or
