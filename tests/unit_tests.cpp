@@ -467,9 +467,15 @@ suite shipkit_tests = [] {
                   "", false};
         };
         std::ostringstream land_output;
-        auto result = shipkit::GitClient(runner, repo)
-                        .worktree_remove(target, false, self_land ? &land_output : nullptr, {},
-                                         tmp.path / "archive");
+        // With a plan folder the removal checks the locks itself, before the guard does. Without one
+        // only the guard's check stands before the tab is closed.
+        std::optional<std::filesystem::path> archive;
+        if (!self_land || mode == "stale") {
+          archive = tmp.path / "archive";
+        }
+        auto result =
+          shipkit::GitClient(runner, repo)
+            .worktree_remove(target, false, self_land ? &land_output : nullptr, {}, archive);
         expect(closed == (self_land && mode == "stale")) << rel << mode;
         if (mode == "stale") {
           expect(result.has_value()) << rel << (result ? "" : result.error().message);
