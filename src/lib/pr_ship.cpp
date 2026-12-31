@@ -351,7 +351,9 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
     }
   }
 
-  bool const allow_skipped = opts.allow_skipped_checks || cfg.allow_skipped_checks;
+  // The docs-only option switches this off.
+  bool const allow_all_skips = (opts.allow_skipped_checks || cfg.allow_skipped_checks)
+                               && !opts.docs_only_skip_checks.has_value();
 
   std::string verdict;
   std::vector<std::string> failed;
@@ -425,9 +427,7 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
       if (is_skip(&newest)) {
         bool const needs_proof =
           opts.docs_only_skip_checks.has_value() && lists(*opts.docs_only_skip_checks, name);
-        bool skip_allowed = !needs_proof
-                            && (lists(cfg.allowed_skips, name)
-                                || (allow_skipped && !opts.docs_only_skip_checks.has_value()));
+        bool skip_allowed = !needs_proof && (lists(cfg.allowed_skips, name) || allow_all_skips);
         if (needs_proof && newest.conclusion == "skipped") {
           auto proof = gh.docs_only_verdict(repo_res->name_with_owner, head, newest);
           if (proof == DocsOnlyVerdict::pending) {
@@ -463,7 +463,7 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
 
     // Skips finish at once, so the first runs on a head can all be skips. The other checks may still
     // register.
-    if (req.source == RequiredChecks::Source::head_check_runs && !allow_skipped && total > 0
+    if (req.source == RequiredChecks::Source::head_check_runs && !allow_all_skips && total > 0
         && allowed.size() == total && !any_success) {
       not_started.emplace_back("any check that is not skipped");
     }

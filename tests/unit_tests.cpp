@@ -2072,6 +2072,7 @@ jobs:
       Names says;
       Names never_says;
       std::optional<Names> docs_only;
+      bool allow_skipped = false; // The command line option.
     };
     std::string const red = "RED";
     std::string const green = "GREEN";
@@ -2200,6 +2201,7 @@ jobs:
       {every, {{"ci", "success"}, {"bot", "skipped"}}, red, {"not allowed: bot"}, {}, Names{}},
       {list, {{"ci", "success"}, {"bot", "skipped"}}, green, {"allowed: bot"}, {}, Names{}},
       {list, {{"bot", "skipped"}}, red, {"not allowed: bot"}, {by_name}, Names{"bot"}},
+      {list, {{"bot", "skipped"}}, waits, {"no check run yet"}, {}, Names{}, true},
     };
     for (auto const &row : cases) {
       write_file(repo / ".shipkit.toml", "[ship]\n" + row.setting);
@@ -2243,6 +2245,7 @@ jobs:
       opts.author_email = "1+o@users.noreply.github.com";
       opts.max_waits = 1;
       opts.docs_only_skip_checks = row.docs_only;
+      opts.allow_skipped_checks = row.allow_skipped;
       std::ostringstream said;
       auto const res = shipkit::run_pr_ship(runner, opts, said, said);
       auto const text = said.str() + (res.has_value() ? "" : res.error().message);
