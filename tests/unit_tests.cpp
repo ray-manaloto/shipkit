@@ -4429,15 +4429,17 @@ jobs:
   "worktree new takes a plan name that is free where the plan is saved later"_test = [] {
     namespace fs = std::filesystem;
     TempDir tmp("shipkit-plan-name");
+    auto const base = fs::canonical(tmp.path); // The temp folder of macOS is behind a link.
     ScopedEnv git_no_sys("GIT_CONFIG_NOSYSTEM", "1");
     ScopedEnv git_no_glob("GIT_CONFIG_GLOBAL", "/dev/null");
-    ScopedEnv home("HOME", tmp.path.string());
-    ScopedEnv root("SHIPKIT_WORKTREE_ROOT", (tmp.path / "work").string());
+    ScopedEnv home("HOME", base.string());
+    ScopedEnv root("SHIPKIT_WORKTREE_ROOT", (base / "work").string());
     // Like the planning tool: it counts up, but only past the folders of the worktree.
-    auto const release = tmp.path / ".local" / "share" / "agy-pwf" / "current";
+    auto const release = base / ".local" / "share" / "agy-pwf" / "current";
     auto const scripts = release / "p" / "scripts";
     write_file(release / ".agy-pwf-release.json", R"({"skill_pkg_rel":"p"})");
     write_file(scripts / "init-session.sh", R"(set -e
+if [ -L .planning ]; then seen=$(ls .planning/); echo "refused, sees: $seen" >&2; exit 1; fi
 id="day-$1"
 n=2
 while [ -d ".planning/$id" ]; do id="day-$1-$n"; n=$((n + 1)); done
@@ -4460,10 +4462,10 @@ if [ "$1" = intruder ]; then touch .planning/day-main/file; echo "tool failed" >
       }
       return runner.real.run(spec);
     };
-    auto const repo = tmp.path / "repo";
+    auto const repo = base / "repo";
     auto const saved = repo / ".planning";
     auto const common = repo / ".git" / ".planning";
-    (void)git_cmd(runner, tmp.path, {"init", "-q", "-b", "main", repo.string()});
+    (void)git_cmd(runner, base, {"init", "-q", "-b", "main", repo.string()});
     commit_file(runner, repo, ".gitignore", ".planning\nmise.local.toml\nhook.txt\n");
     commit_file(runner, repo, ".shipkit.toml",
                 "[hooks]\nworktree_post = \"echo $SHIPKIT_PLAN_ID > hook.txt\"\n");
@@ -4482,7 +4484,7 @@ if [ "$1" = intruder ]; then touch .planning/day-main/file; echo "tool failed" >
       if (!res) {
         return;
       }
-      auto const where = tmp.path / "work" / "repo" / slug;
+      auto const where = base / "work" / "repo" / slug;
       auto const planning = where / ".planning";
       expect(res->plan_id == id) << slug << res->plan_id;
       expect(res->worktree_dir == where && res->branch == "wt/" + slug) << slug;
@@ -4512,7 +4514,21 @@ if [ "$1" = intruder ]; then touch .planning/day-main/file; echo "tool failed" >
     expect(!failed && failed.error().message.contains("tool failed; cannot remove ")
            && failed.error().message.contains("intruder/.planning/day-main: "))
       << (failed ? "created" : failed.error().message);
-    expect(!fs::exists(tmp.path / "work" / "repo" / "intruder"));
+    expect(!fs::exists(base / "work" / "repo" / "intruder"));
+
+    // A link that Git tracks leads .planning elsewhere: nothing is created there.
+    auto const elsewhere = base / "elsewhere";
+    fs::create_directory(elsewhere);
+    (void)git_cmd(runner, repo,
+                  {"worktree", "add", "-q", "-b", "wt/linked", (base / "l").string()});
+    fs::create_directory_symlink(elsewhere, base / "l" / ".planning");
+    (void)git_cmd(runner, base / "l", {"add", "-f", ".planning"});
+    (void)git_cmd(runner, base / "l", {"commit", "-q", "-m", "a link"});
+    (void)git_cmd(runner, repo, {"worktree", "remove", (base / "l").string()});
+    auto const linked = create("linked");
+    expect(!linked && linked.error().message.ends_with("refused, sees:"))
+      << (linked ? "created" : linked.error().message);
+    expect(fs::is_empty(elsewhere));
 
     // The same slug again on one day: both plans are saved.
     for (auto const *id : {"day-again", "day-again-2", "day-again-3"}) {
@@ -4525,7 +4541,7 @@ if [ "$1" = intruder ]; then touch .planning/day-main/file; echo "tool failed" >
 
     // Whether a name is free cannot be seen here, so nothing is created.
     for (auto const &place : {saved, common}) {
-      auto const aside = tmp.path / "aside";
+      auto const aside = base / "aside";
       fs::rename(place, aside);
       for (std::string_view const kind : {"file", "broken link", "loop"}) {
         if (kind == "file") {
@@ -4536,7 +4552,7 @@ if [ "$1" = intruder ]; then touch .planning/day-main/file; echo "tool failed" >
         auto const res = create("blocked");
         expect(!res && res.error().message.starts_with(place.string() + ": "))
           << kind << (res ? "created" : res.error().message);
-        expect(!fs::exists(tmp.path / "work" / "repo" / "blocked")) << kind;
+        expect(!fs::exists(base / "work" / "repo" / "blocked")) << kind;
         expect(git_cmd(runner, repo, {"branch", "--list", "wt/blocked"}).empty()) << kind;
         fs::remove(place);
       }
@@ -4548,7 +4564,7 @@ if [ "$1" = intruder ]; then touch .planning/day-main/file; echo "tool failed" >
     (void)git_cmd(runner, repo, {"add", "-f", ".planning/day-tracked/notes.md"});
     (void)git_cmd(runner, repo, {"commit", "-q", "-m", "a tracked plan"});
     expect_plan("tracked", "day-tracked-2", 3);
-    auto const tracked = tmp.path / "work" / "repo" / "tracked";
+    auto const tracked = base / "work" / "repo" / "tracked";
     expect(git_cmd(runner, tracked, {"status", "--porcelain"}).empty());
   };
 

@@ -944,7 +944,8 @@ auto current_worktree_root(std::filesystem::path const &main_root,
 }
 
 // The planning tool counts its plan name up past the folders in the worktree. Every name in `saved`
-// is an empty folder there while it runs. What the worktree has already is left alone.
+// is an empty folder there while it runs. What the worktree has already is left alone. When a link
+// leads .planning out of the worktree, nothing is created: the tool refuses that itself.
 static auto init_plan_beside(ProcessRunner &runner, std::filesystem::path const &wt_dir,
                              std::string_view slug, std::optional<IssueInfo> const &issue,
                              std::set<std::filesystem::path> const &saved)
@@ -955,7 +956,8 @@ static auto init_plan_beside(ProcessRunner &runner, std::filesystem::path const 
   if (std::filesystem::create_directory(planning, ec)) {
     std::filesystem::permissions(planning, std::filesystem::perms::owner_all, ec);
   }
-  for (auto it = saved.begin(); !ec && it != saved.end(); ++it) {
+  bool const inside = util::is_inside(planning, wt_dir);
+  for (auto it = saved.begin(); inside && !ec && it != saved.end(); ++it) {
     if (!it->native().starts_with('.') && std::filesystem::create_directory(planning / *it, ec)) {
       shown.push_back(planning / *it);
     } else if (ec == std::errc::file_exists) {
