@@ -143,7 +143,8 @@ values. A `NAME=value` argument is shown as `NAME=<hidden>` and a hook command a
 
 When the main checkout is on another branch, landing fast-forwards the local base ref directly.
 It leaves that checkout's files and index alone, skips `land:post` and saves the plan under
-`<git-common-dir>/.planning/<PLAN_ID>`. A base branch with unpushed commits or checked out
+`<git-common-dir>/.planning/<PLAN_ID>`. Saving a plan never overwrites one: an identical folder is
+skipped, and landing and `worktree audit --prune-merged` refuse and keep the worktree when it differs. A base branch with unpushed commits or checked out
 in another worktree blocks the update. On the base branch, tracked changes still block landing.
 
 Shipkit reports plain terminals using the worktree. Move their shell to another directory or close them before retrying. Before retiring agent tabs, Shipkit checks the registered worktree, Git locks, directory permissions and, for unforced Git removal, cleanliness and submodules.

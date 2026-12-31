@@ -1248,6 +1248,7 @@ auto prune_merged_worktrees(ProcessRunner &runner, std::filesystem::path const &
         continue;
       }
       bool preserve_failed = false;
+      std::vector<std::filesystem::path> plans;
       if (has_planning) {
         std::filesystem::directory_iterator it(planning, ec);
         if (ec) {
@@ -1262,25 +1263,25 @@ auto prune_merged_worktrees(ProcessRunner &runner, std::filesystem::path const &
               break;
             }
             if (is_dir) {
-              auto dst = main_root / ".planning" / p.path().filename();
-              std::filesystem::create_directories(dst.parent_path(), ec);
-              if (ec) {
-                report.failed.push_back(label + ": cannot create " + dst.parent_path().string()
-                                        + ": " + ec.message());
-                preserve_failed = true;
-                break;
-              }
-              std::filesystem::copy(p.path(), dst,
-                                    std::filesystem::copy_options::recursive
-                                      | std::filesystem::copy_options::overwrite_existing,
-                                    ec);
-              if (ec) {
-                report.failed.push_back(label + ": cannot preserve " + p.path().string() + ": "
-                                        + ec.message());
-                preserve_failed = true;
-                break;
-              }
+              plans.push_back(p.path());
             }
+          }
+        }
+      }
+      // Check every plan before the first copy, so that a refusal leaves the main checkout alone.
+      std::ranges::sort(plans);
+      for (bool const copy : {false, true}) {
+        for (auto const &plan : plans) {
+          if (preserve_failed) {
+            break;
+          }
+          auto const dst = main_root / ".planning" / plan.filename();
+          auto const saved = copy ? util::copy_plan_tree(plan, dst)
+                                  : util::check_plan_save(plan, dst, *entry.worktree);
+          if (!saved) {
+            report.failed.push_back(label + ": cannot preserve " + plan.string() + ": "
+                                    + saved.error());
+            preserve_failed = true;
           }
         }
       }

@@ -399,15 +399,15 @@ auto run_pr_land(ProcessRunner &runner, PrLandOptions const &opts, std::ostream 
     if (!plan_id.empty() && std::filesystem::is_directory(plan_src, ec) && !ec) {
       auto const archive = (on_base ? main_root : *common_dir) / ".planning";
       auto const dst_dir = archive / plan_id;
-      std::filesystem::create_directories(archive, ec);
-      if (ec) {
-        return err(ExitCode::refused,
-                   "could not create " + archive.string() + "; worktree left in place");
+      auto saved = util::check_plan_save(plan_src, dst_dir, wt_path);
+      if (saved) {
+        saved = util::copy_plan_tree(plan_src, dst_dir);
       }
-      if (auto copied = util::copy_plan_tree(plan_src, dst_dir); !copied.has_value()) {
-        return err(ExitCode::refused, "could not copy .planning/" + plan_id + " to "
-                                        + dst_dir.string() + " (" + copied.error()
-                                        + "); worktree left in place");
+      if (!saved) {
+        return err(ExitCode::refused,
+                   "#" + std::to_string(pr_number) + " is merged, but .planning/" + plan_id
+                     + " cannot be saved: " + saved.error()
+                     + "; worktree left in place. Resolve this, then run shipkit pr land again");
       }
       report.kept_plan_dir = dst_dir;
       out << "pr:land: kept plan files in " << dst_dir.string() << '\n';

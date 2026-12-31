@@ -105,6 +105,7 @@ root = "~/dev/worktrees" # optional; `--root` and `$SHIPKIT_WORKTREE_ROOT` take 
   `MISE_PROJECT_ROOT`, and `MISE_CONFIG_ROOT` unset (warn-only).
   If the main checkout is on another branch, landing updates the local base ref directly,
   skips this hook and keeps the plan under `<git-common-dir>/.planning/<PLAN_ID>`.
+  A saved plan is never overwritten: when it differs, landing refuses, keeps the worktree and names both folders.
   Local-only base commits still block landing.
 
 ## Shipping Protocol
