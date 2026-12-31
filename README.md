@@ -14,7 +14,11 @@ mise use -g "github:ray-manaloto/shipkit@0.1.10"
 - `shipkit pr land` — verify merged state and `post-task-learn` review, fast-forward base, run repo post-land hooks, save every plan folder in `.planning/`, remove worktree and branch, and tidy finished Herdr agent tabs.
 - `shipkit worktree new <slug>` — create the worktree (see [Worktree location](#worktree-location)) on `wt/<slug>`, initialize `planning-with-files`, optionally link `--issue`, and pin `mise.local.toml`.
 - `shipkit worktree rm <slug>` — remove the worktree checked out on `wt/<slug>` (wherever git lists it) and delete the branch.
-- `shipkit worktree audit` — classify local branches/worktrees (`--prune-merged`, `--doctor`).
+- `shipkit worktree audit` — classify local branches/worktrees (`--prune-merged`, `--doctor`), list the stashes and show how old
+  uncommitted changes are. In the JSON report, `stashes` holds `commit`, `subject` and `age_days` of each stash, and `dirty_age_days` of a
+  worktree counts the days since its newest changed or untracked file was written. A submodule counts with its
+  own changed and untracked files, another repository in the worktree with all its files. A missing `dirty_age_days` on a dirty worktree means unknown, for example because files were only
+  deleted. If git cannot read the stashes, the audit fails. `--doctor` reads neither and leaves both out.
 - `shipkit herdr tidy` — list or close finished Herdr agent tabs whose worktree is gone.
 
 ## Daily vcpkg updates
