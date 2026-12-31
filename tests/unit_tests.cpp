@@ -1,6 +1,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -15,6 +16,8 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <iterator>
+#include <map>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -93,6 +96,29 @@ void write_file(std::filesystem::path const &p, std::string_view content) {
   std::filesystem::create_directories(p.parent_path());
   std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
   ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+}
+
+// Every entry below `root` with its kind and its bytes or link target.
+auto snapshot(std::filesystem::path const &root) -> std::map<std::string, std::string> {
+  namespace fs = std::filesystem;
+  std::map<std::string, std::string> entries;
+  if (!fs::is_directory(fs::symlink_status(root))) {
+    return entries;
+  }
+  for (auto const &entry : fs::recursive_directory_iterator(root)) {
+    std::string text = "other";
+    if (entry.is_symlink()) {
+      text = "link " + fs::read_symlink(entry.path()).string();
+    } else if (entry.is_directory()) {
+      text = "folder";
+    } else if (entry.is_regular_file()) {
+      std::ifstream in(entry.path(), std::ios::binary);
+      text = "file "
+             + std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    }
+    entries[entry.path().lexically_relative(root).string()] = text;
+  }
+  return entries;
 }
 
 void write_script(std::filesystem::path const &p, std::string_view body) {
@@ -1637,6 +1663,9 @@ jobs:
                                    "restore collision",
                                    "link to scratch",
                                    "link to other plan",
+                                   "other plan in main",
+                                   "same plan in main",
+                                   "off base other plan",
                                    "dirty base",
                                    "base ahead",
                                    "off base",
@@ -1645,7 +1674,8 @@ jobs:
                                    "off base missing merge",
                                    "off base occupied"}) {
       bool const off_base = mode.starts_with("off base");
-      bool const success = mode == "success" || mode == "off base" || mode == "off base dirty";
+      bool const success = mode == "success" || mode == "off base" || mode == "off base dirty"
+                           || mode == "same plan in main";
       bool const concurrent_checkout = mode == "checkout at delete" || mode == "restore collision";
       bool const new_owner = mode == "recreated" || mode == "restore collision";
       auto const root = tmp.path / mode;
@@ -1668,6 +1698,15 @@ jobs:
         std::filesystem::create_symlink("../../" + linked,
                                         (topic / plan).parent_path() / "data.md");
       }
+      // A plan of the same name that is there already.
+      auto const kept_plan = (off_base ? local / ".git" : local) / plan;
+      if (mode == "same plan in main") {
+        write_file(kept_plan, "# squash plan\n");
+      } else if (mode == "other plan in main" || mode == "off base other plan") {
+        write_file(kept_plan, "# older plan\n");
+        write_file(kept_plan.parent_path() / "only-here.md", "only copy");
+      }
+      auto const kept_before = snapshot(kept_plan.parent_path().parent_path());
       if (mode == "dirty base") {
         write_file(local / "squashed.txt", "keep me\n");
       } else if (mode == "base ahead") {
@@ -1834,6 +1873,12 @@ jobs:
           expect(!landed && landed.error().message.contains("outside its plan folder")) << mode;
           expect(std::filesystem::is_regular_file(topic / linked)) << mode;
           expect(!std::filesystem::exists(local / ".planning")) << mode;
+        } else if (mode == "other plan in main" || mode == "off base other plan") {
+          expect(!landed && landed.error().message.contains("is merged, but .planning/plan-feat")
+                 && landed.error().message.contains(".planning/plan-feat with ")
+                 && landed.error().message.contains("run shipkit pr land again"))
+            << mode;
+          expect(snapshot(kept_plan.parent_path().parent_path()) == kept_before) << mode;
         } else if (mode == "dirty base") {
           expect(!landed && landed.error().message.contains("uncommitted tracked changes")) << mode;
         } else if (mode == "base ahead") {
@@ -2850,152 +2895,181 @@ jobs:
     }
   };
 
-  "copy_plan_tree keeps symlinks and merges into an existing destination"_test = [] {
+  "copy_plan_tree saves a new plan, skips the same one and never overwrites"_test = [] {
     namespace fs = std::filesystem;
     TempDir tmp("plan-copy");
     auto const src = tmp.path / "wt" / "plan";
-    auto const dst = tmp.path / "main" / "plan";
-    auto const big = tmp.path / "big-binary";
-    write_file(big, "BIG");
+    auto const main = tmp.path / "main";
+    auto const dst = main / "plan";
+    auto const outside = tmp.path / "outside";
+    write_file(outside / "victim.md", "untouched");
     write_file(src / "task_plan.md", "# plan v2\n");
     write_file(src / "nested" / "deep" / "notes.md", "notes\n");
-    fs::create_directories(src / "ci-tools" / "shims");
-    fs::create_symlink(big, src / "ci-tools" / "shims" / "betterleaks");
+    write_file(src / std::string(255, 'n'), "longest name");
+    write_file(src / "big.bin", std::string(16384 * 2, 'b'));
+    fs::create_directories(src / "empty");
+    fs::create_symlink(outside, src / "folder-link");
     fs::create_symlink("task_plan.md", src / "alias.md");
+    fs::create_symlink("gone.md", src / "dangling.md");
+    auto const wanted = snapshot(src);
 
-    {
-      auto res = shipkit::util::copy_plan_tree(src, dst);
-      expect(res.has_value());
-      auto const link = dst / "ci-tools" / "shims" / "betterleaks";
-      expect(fs::is_symlink(link));
-      expect(fs::is_symlink(dst / "alias.md"));
-      expect(fs::read_symlink(link) == big);
-      expect(fs::read_symlink(dst / "alias.md") == fs::path("task_plan.md"));
-      expect(fs::is_regular_file(dst / "nested" / "deep" / "notes.md"));
-    }
-    {
-      // Idempotent: a second copy over the finished destination succeeds.
-      auto res = shipkit::util::copy_plan_tree(src, dst);
-      expect(res.has_value());
-      expect(fs::is_symlink(dst / "ci-tools" / "shims" / "betterleaks"));
-    }
-    {
-      // The #510 state: a regular file where the source has a symlink, a stale
-      // symlink where the source has a regular file, and a directory where the
-      // source has a file. The link target outside the tree must stay untouched.
-      auto const link = dst / "ci-tools" / "shims" / "betterleaks";
-      fs::remove(link);
-      write_file(link, "dereferenced copy");
-      auto const outside = tmp.path / "outside-target";
-      write_file(outside, "keep");
-      fs::remove(dst / "task_plan.md");
-      fs::create_symlink(outside, dst / "task_plan.md");
-      fs::remove(dst / "nested" / "deep" / "notes.md");
-      fs::create_directories(dst / "nested" / "deep" / "notes.md" / "sub");
-      write_file(dst / "extra-only.md", "kept: merge, not mirror");
+    // A new plan. Links stay links and are not followed, and a private folder stays private.
+    fs::permissions(src / "nested", fs::perms::owner_all);
+    expect(shipkit::util::copy_plan_tree(src, dst).has_value());
+    expect(snapshot(dst) == wanted);
+    expect(fs::status(dst / "nested").permissions() == fs::perms::owner_all);
+    expect(std::distance(fs::directory_iterator(main), fs::directory_iterator()) == 1);
 
-      auto res = shipkit::util::copy_plan_tree(src, dst);
-      expect(res.has_value());
-      expect(fs::is_symlink(link));
-      expect(fs::read_symlink(link) == big);
-      expect(!fs::is_symlink(dst / "task_plan.md"));
-      expect(fs::is_regular_file(dst / "task_plan.md"));
-      std::ifstream in(dst / "task_plan.md");
-      std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-      expect(body == "# plan v2\n");
-      std::ifstream out_in(outside);
-      std::string outside_body((std::istreambuf_iterator<char>(out_in)),
-                               std::istreambuf_iterator<char>());
-      expect(outside_body == "keep");
-      expect(fs::is_regular_file(dst / "nested" / "deep" / "notes.md"));
-      expect(fs::is_regular_file(dst / "extra-only.md"));
-    }
-    {
-      // A destination symlink to a directory elsewhere is replaced, never written through,
-      // and a source symlink to a directory is copied as a link, not descended into.
-      auto const outside_dir = tmp.path / "outside-dir";
-      write_file(outside_dir / "victim.md", "untouched");
-      TempDir t2("plan-copy-escape");
-      auto const s2 = t2.path / "src";
-      auto const d2 = t2.path / "dst";
-      write_file(s2 / "nested" / "a.md", "a");
-      fs::create_symlink(outside_dir, s2 / "dirlink");
-      fs::create_directories(d2);
-      fs::create_symlink(outside_dir, d2 / "nested");
-      auto res = shipkit::util::copy_plan_tree(s2, d2);
-      expect(res.has_value());
-      expect(!fs::is_symlink(d2 / "nested"));
-      expect(fs::is_regular_file(d2 / "nested" / "a.md"));
-      expect(fs::is_symlink(d2 / "dirlink"));
-      expect(!fs::exists(outside_dir / "a.md"));
-      expect(fs::is_regular_file(outside_dir / "victim.md"));
-      // A symlinked source root is refused.
-      auto const root_link = t2.path / "rootlink";
-      fs::create_symlink(s2, root_link);
-      expect(!shipkit::util::copy_plan_tree(root_link, t2.path / "dst2").has_value());
-    }
-    {
-      // The same folder reached by another way is refused and keeps its files. A destination that
-      // is only a link to the source becomes a real copy.
-      TempDir same("plan-copy-same");
-      auto const plan = same.path / "real" / "plan";
-      write_file(plan / "task_plan.md", "keep");
-      fs::create_symlink(same.path / "real", same.path / "alias");
-      expect(!shipkit::util::copy_plan_tree(plan, same.path / "alias" / "plan").has_value());
-      expect(fs::is_regular_file(plan / "task_plan.md"));
-      auto const link = same.path / "link";
-      fs::create_symlink(plan, link);
-      expect(shipkit::util::copy_plan_tree(plan, link).has_value());
-      expect(!fs::is_symlink(link) && fs::is_regular_file(link / "task_plan.md"));
-      expect(fs::is_regular_file(plan / "task_plan.md"));
-    }
-    {
-      // An entry that cannot be copied leaves the older copy alone, and no temporary file behind.
-      TempDir part("plan-copy-part");
-      auto const plan = part.path / "wt";
-      auto const kept = part.path / "main";
-      fs::create_directories(plan);
-      expect(::mkfifo((plan / "notes.md").c_str(), 0600) == 0);
-      write_file(kept / "notes.md", "older copy");
-      expect(!shipkit::util::copy_plan_tree(plan, kept).has_value());
-      expect(fs::is_regular_file(kept / "notes.md"));
-      if (::geteuid() != 0) {
-        fs::remove(plan / "notes.md");
-        write_file(plan / "notes.md", "new");
-        fs::permissions(plan / "notes.md", fs::perms::none);
-        expect(!shipkit::util::copy_plan_tree(plan, kept).has_value());
-        expect(fs::is_regular_file(kept / "notes.md"));
+    // The same plan again: nothing is written, and times and permissions do not count.
+    auto const old_time = fs::file_time_type::clock::now() - std::chrono::hours{48};
+    fs::last_write_time(dst / "task_plan.md", old_time);
+    auto const kept_time = fs::last_write_time(dst / "task_plan.md");
+    fs::permissions(dst / "task_plan.md", fs::perms::owner_read);
+    expect(shipkit::util::copy_plan_tree(src, dst).has_value());
+    expect(snapshot(dst) == wanted);
+    expect(fs::last_write_time(dst / "task_plan.md") == kept_time);
+
+    // Everything else is refused, names the entry and changes nothing on either side.
+    struct Case {
+      std::string entry;
+      std::function<void()> change;
+    };
+    auto const task = dst / "task_plan.md";
+    auto const notes = dst / "nested" / "deep" / "notes.md";
+    for (auto const &row : std::vector<Case>{
+           {"task_plan.md", [&] { write_file(task, "# plan v1\n"); }},
+           {"task_plan.md", [&] { write_file(task, "# plan v2\nand more\n"); }},
+           {"big.bin", [&] { write_file(dst / "big.bin", std::string(16384 * 2 - 1, 'b') + "c"); }},
+           {"only-in-main.md", [&] { write_file(dst / "nested" / "only-in-main.md", "old"); }},
+           {"empty/folder", [&] { fs::create_directories(dst / "empty" / "folder"); }},
+           {"notes.md", [&] { fs::remove(notes); }},
+           {"empty", [&] { fs::remove(dst / "empty"); }},
+           {"task_plan.md",
+            [&] {
+              fs::remove(task);
+              write_file(task / "old.md", "only copy");
+            }},
+           {"nested",
+            [&] {
+              fs::remove_all(dst / "nested");
+              write_file(dst / "nested", "a file");
+            }},
+           {"task_plan.md",
+            [&] {
+              fs::remove(task);
+              fs::create_symlink(outside / "victim.md", task);
+            }},
+           {"task_plan.md",
+            [&] {
+              fs::remove(task);
+              fs::create_symlink("gone.md", task);
+            }},
+           {"nested",
+            [&] {
+              fs::remove_all(dst / "nested");
+              fs::create_symlink(src / "nested", dst / "nested");
+            }},
+           {"alias.md",
+            [&] {
+              fs::remove(dst / "alias.md");
+              write_file(dst / "alias.md", "# plan v2\n");
+            }},
+           {"alias.md",
+            [&] {
+              fs::remove(dst / "alias.md");
+              fs::create_symlink("./task_plan.md", dst / "alias.md");
+            }},
+           {"task_plan.md",
+            [&] {
+              fs::remove(task);
+              expect(::mkfifo(task.c_str(), 0600) == 0);
+            }},
+           // The whole folder: empty, a file, a link to a folder, to the source and to nothing.
+           {"plan", [&] { fs::create_directories(dst); }},
+           {"plan", [&] { write_file(dst, "a file"); }},
+           {"plan", [&] { fs::create_symlink(outside, dst); }},
+           {"plan", [&] { fs::create_symlink(src, dst); }},
+           {"plan", [&] { fs::create_symlink("gone", dst); }},
+         }) {
+      fs::remove_all(main);
+      if (row.entry != "plan") {
+        expect(shipkit::util::copy_plan_tree(src, dst).has_value());
+      } else {
+        fs::create_directories(main);
       }
-      expect(std::distance(fs::directory_iterator(kept), fs::directory_iterator()) == 1);
-      // Names that look like temporary files belong to someone else, also when the copy fails.
-      for (auto const *name : {".notes.md.shipkit-tmp", ".notes.md.shipkit-tmp-0"}) {
-        write_file(kept / name, "not ours");
-      }
-      expect(::geteuid() == 0 || !shipkit::util::copy_plan_tree(plan, kept).has_value());
-      expect(std::distance(fs::directory_iterator(kept), fs::directory_iterator()) == 3);
-      fs::remove(plan / "notes.md");
-      write_file(plan / "notes.md", "new");
-      expect(shipkit::util::copy_plan_tree(plan, kept).has_value());
-      expect(std::distance(fs::directory_iterator(kept), fs::directory_iterator()) == 3);
+      row.change();
+      auto const before = snapshot(main);
+      auto const res = shipkit::util::copy_plan_tree(src, dst);
+      expect(!res.has_value()) << row.entry;
+      expect(!res.has_value() && res.error().contains(row.entry)) << row.entry;
+      expect(!res.has_value() && res.error().contains("Compare " + src.string())) << row.entry;
+      expect(snapshot(main) == before) << row.entry;
+      expect(snapshot(src) == wanted) << row.entry;
+      expect(snapshot(outside).size() == 1u) << row.entry;
     }
-    {
-      // A genuine error names the conflicting path.
-      TempDir t3("plan-copy-ro");
-      auto const s3 = t3.path / "src";
-      write_file(s3 / "task_plan.md", "new");
-      auto const blocked = t3.path / "ro";
-      write_file(blocked / "task_plan.md", "old");
-      fs::permissions(blocked, fs::perms::owner_read | fs::perms::owner_exec);
-      auto res = shipkit::util::copy_plan_tree(s3, blocked);
-      fs::permissions(blocked, fs::perms::owner_all);
-      if (::geteuid() != 0) {
-        expect(!res.has_value());
-        expect(!res.has_value() && res.error().find("task_plan.md") != std::string::npos);
-      }
-    }
+
+    // The source folder itself, reached by another way, and a source that is a link.
+    fs::remove_all(main);
+    fs::create_symlink(tmp.path / "wt", tmp.path / "alias");
+    expect(!shipkit::util::copy_plan_tree(src, tmp.path / "alias" / "plan").has_value());
+    fs::create_symlink(src, tmp.path / "rootlink");
+    expect(!shipkit::util::copy_plan_tree(tmp.path / "rootlink", dst).has_value());
+    expect(snapshot(src) == wanted);
+    expect(!fs::exists(main));
+
+    // A copy that breaks off leaves nothing, and what others left there stays and does not disturb.
+    auto const odd = src / "zz-last";
+    expect(::mkfifo(odd.c_str(), 0600) == 0);
+    expect(!shipkit::util::copy_plan_tree(src, dst).has_value());
+    expect(!fs::exists(main));
+    write_file(main / ".shipkit-save-killed" / "plan" / "task_plan.md", "half");
+    write_file(main / "other" / "notes.md", "other plan");
+    auto const others = snapshot(main);
+    expect(!shipkit::util::copy_plan_tree(src, dst).has_value());
+    expect(snapshot(main) == others);
+    fs::remove(odd);
+    expect(shipkit::util::copy_plan_tree(src, dst).has_value());
+    expect(snapshot(dst) == wanted);
+    expect(snapshot(main).size() == others.size() + wanted.size() + 1);
   };
 
-  "check_plan_links accepts only links that stay inside their own plan"_test = [] {
+  "check_plan_save refuses what cannot be saved before anything is copied"_test = [] {
+    namespace fs = std::filesystem;
+    TempDir tmp("plan-check");
+    auto const worktree = tmp.path / "wt";
+    auto const plan = worktree / ".planning" / "plan";
+    auto const main = tmp.path / "main";
+    auto const dst = main / ".planning" / "plan";
+    write_file(plan / "task_plan.md", "plan");
+    fs::create_directories(main);
+    auto check = [&] { return shipkit::util::check_plan_save(plan, dst, worktree); };
+
+    expect(check().has_value());
+    expect(!fs::exists(main / ".planning"));
+    // The copy would be deleted with the worktree, also when it is there already.
+    write_file(worktree / "kept" / "notes.md", "in the worktree");
+    fs::create_directory_symlink(worktree / "kept", main / ".planning");
+    expect(!check().has_value());
+    write_file(worktree / "kept" / "plan" / "task_plan.md", "plan");
+    expect(!check().has_value());
+    fs::remove(main / ".planning");
+    // Entries that cannot be copied.
+    expect(::mkfifo((plan / "pipe").c_str(), 0600) == 0);
+    expect(!check().has_value());
+    fs::remove(plan / "pipe");
+    if (::geteuid() != 0) {
+      fs::permissions(plan / "task_plan.md", fs::perms::none);
+      expect(!check().has_value());
+      fs::permissions(plan / "task_plan.md", fs::perms::owner_all);
+    }
+    // The same plan is there, then another one.
+    write_file(dst / "task_plan.md", "plan");
+    expect(check().has_value());
+    write_file(dst / "task_plan.md", "older");
+    expect(!check().has_value());
+  };
+
+  "check_plan_entries accepts only links that stay inside their own plan"_test = [] {
     namespace fs = std::filesystem;
     TempDir tmp("plan-links");
     auto const planning = tmp.path / "wt" / ".planning";
@@ -3037,7 +3111,7 @@ jobs:
            {"../a/b/up/../plan/task_plan.md", false},
          }) {
       fs::create_symlink(row.target, link);
-      auto const res = shipkit::util::check_plan_links(plan);
+      auto const res = shipkit::util::check_plan_entries(plan);
       expect(res.has_value() == row.safe) << row.target.string();
       expect(res.has_value() || res.error().contains(link.string() + ": links to "))
         << row.target.string();
@@ -3045,11 +3119,11 @@ jobs:
     }
     // A plan folder that is itself a link.
     fs::create_directory_symlink("plan", planning / "linked");
-    expect(!shipkit::util::check_plan_links(planning / "linked").has_value());
+    expect(!shipkit::util::check_plan_entries(planning / "linked").has_value());
     if (::geteuid() != 0) {
       // What cannot be inspected may lead anywhere.
       fs::permissions(plan / "a", fs::perms::none);
-      auto const unknown = shipkit::util::check_plan_links(plan);
+      auto const unknown = shipkit::util::check_plan_entries(plan);
       fs::permissions(plan / "a", fs::perms::owner_all);
       expect(!unknown.has_value());
     }
@@ -3289,12 +3363,20 @@ jobs:
     write_file(sibling / ".planning" / "plan-other" / "notes.md", "other");
     auto const scratch = add_link("scratch", "../../scratch/data.md");
     write_file(scratch / "scratch" / "data.md", "only copy");
-    // A file where the main checkout has a folder, and the reverse.
+    // A file where the main checkout has a folder, and the reverse. The first plan is new.
     auto const types = add_merged("types");
+    write_file(types / ".planning" / "plan-new" / "notes.md", "new");
     write_file(types / ".planning" / "plan-types" / "was_folder", "file now");
     write_file(types / ".planning" / "plan-types" / "was_file" / "notes.md", "folder now");
     write_file(plans / "plan-types" / "was_folder" / "old.md", "old");
     write_file(plans / "plan-types" / "was_file", "old");
+    // The same plan is saved already, and a dangling link has the plan's name.
+    auto const same = add_merged("same");
+    write_file(same / ".planning" / "plan-same" / "notes.md", "same");
+    write_file(plans / "plan-same" / "notes.md", "same");
+    auto const taken = add_merged("taken");
+    write_file(taken / ".planning" / "plan-taken" / "notes.md", "notes");
+    fs::create_symlink("gone", plans / "plan-taken");
     // The plan folder itself is a link: refused, and the worktree stays.
     auto const linked = add_merged("linked");
     fs::create_directories(linked / ".planning");
@@ -3302,6 +3384,7 @@ jobs:
     (void)git_cmd(runner, main_repo, {"push", "-q", "origin", "main"});
     write_file(tmp.path / "state" / "agy-learn" / "reviews.jsonl", reviews);
 
+    auto const plans_before = snapshot(plans);
     std::ostringstream out;
     std::ostringstream err_out;
     auto const res = shipkit::run_worktree_audit(
@@ -3324,9 +3407,16 @@ jobs:
     expect(read(plans / "plan-inner" / "folder" / "notes.md") == "notes");
     expect(fs::is_symlink(plans / "plan-inner" / "sub" / "gone.md"));
 
-    expect(!fs::exists(types) && !failed("wt/types"));
-    expect(read(plans / "plan-types" / "was_folder") == "file now");
-    expect(read(plans / "plan-types" / "was_file" / "notes.md") == "folder now");
+    expect(!fs::exists(same) && !failed("wt/same"));
+    for (auto const &where : {types, taken}) {
+      auto const slug = where.filename().string();
+      expect(fs::exists(where) && failed("wt/" + slug)) << slug;
+    }
+    // Only the new plan came in. Nothing of a refused worktree did, and nothing was changed.
+    auto plans_after = snapshot(plans);
+    std::erase_if(plans_after,
+                  [](auto const &item) { return item.first.starts_with("plan-inner"); });
+    expect(plans_after == plans_before);
 
     expect(fs::exists(linked) && failed("wt/linked"));
     expect(!fs::exists(plans / "plan-linked"));
@@ -3342,21 +3432,56 @@ jobs:
     expect(read(scratch / "scratch" / "data.md") == "only copy");
     expect(read(outside / "private.md") == "private");
 
+    // The second copy breaks off at a file size limit. The next run saves the rest.
+    auto const half = add_merged("half");
+    write_file(half / ".planning" / "plan-half-a" / "notes.md", "first");
+    write_file(half / ".planning" / "plan-half-b" / "big.bin", std::string(3 << 20, 'b'));
+    auto const half_wanted = snapshot(half / ".planning");
+    (void)git_cmd(runner, main_repo, {"push", "-q", "origin", "main"});
+    write_file(tmp.path / "state" / "agy-learn" / "reviews.jsonl", reviews);
+    auto prune = [&] {
+      out.str("");
+      (void)shipkit::run_worktree_audit(runner, {main_repo, std::nullopt, true, false, 3.0}, out,
+                                        err_out);
+    };
+    auto const before_half = snapshot(plans);
+    struct rlimit old_limit{};
+    expect(::getrlimit(RLIMIT_FSIZE, &old_limit) == 0);
+    auto limit = old_limit;
+    limit.rlim_cur = 1 << 20;
+    auto *const old_handler = ::signal(SIGXFSZ, SIG_IGN);
+    expect(::setrlimit(RLIMIT_FSIZE, &limit) == 0);
+    prune();
+    expect(::setrlimit(RLIMIT_FSIZE, &old_limit) == 0);
+    (void)::signal(SIGXFSZ, old_handler);
+    expect(fs::exists(half) && failed("wt/half")) << out.str();
+    expect(snapshot(half / ".planning") == half_wanted);
+    auto after_half = snapshot(plans);
+    expect(after_half.contains("plan-half-a/notes.md"));
+    std::erase_if(after_half,
+                  [](auto const &item) { return item.first.starts_with("plan-half-a"); });
+    expect(after_half == before_half);
+    prune();
+    expect(!fs::exists(half) && !failed("wt/half")) << out.str();
+    after_half = snapshot(plans);
+    for (auto const &[name, text] : half_wanted) {
+      expect(after_half[name] == text) << name;
+    }
+
     // A worktree that shares the main checkout's plans: refused, and no plan entry is lost.
+    // A file instead of the dangling link, which would stop the shared folder's listing earlier.
+    fs::remove(plans / "plan-taken");
+    write_file(plans / "plan-taken", "a file");
     auto const shared = add_merged("shared");
     fs::create_directory_symlink(plans, shared / ".planning");
     (void)git_cmd(runner, main_repo, {"push", "-q", "origin", "main"});
     write_file(tmp.path / "state" / "agy-learn" / "reviews.jsonl", reviews);
-    auto entries = [&] {
-      return std::distance(fs::recursive_directory_iterator(plans),
-                           fs::recursive_directory_iterator());
-    };
-    auto const before = entries();
+    auto const shared_before = snapshot(plans);
     out.str("");
     auto const again = shipkit::run_worktree_audit(
       runner, {main_repo, std::nullopt, true, false, 3.0}, out, err_out);
     expect(!again.has_value() && fs::exists(shared) && failed("wt/shared"));
-    expect(entries() == before);
+    expect(snapshot(plans) == shared_before);
   };
 
   "worktree rm and prune recognise legacy layouts with a root set"_test = [] {

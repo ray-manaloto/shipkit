@@ -1249,10 +1249,6 @@ auto prune_merged_worktrees(ProcessRunner &runner, std::filesystem::path const &
       }
       bool preserve_failed = false;
       std::vector<std::filesystem::path> plans;
-      auto cannot_preserve = [&](std::filesystem::path const &plan, std::string const &why) {
-        report.failed.push_back(label + ": cannot preserve " + plan.string() + ": " + why);
-        preserve_failed = true;
-      };
       if (has_planning) {
         std::filesystem::directory_iterator it(planning, ec);
         if (ec) {
@@ -1267,28 +1263,26 @@ auto prune_merged_worktrees(ProcessRunner &runner, std::filesystem::path const &
               break;
             }
             if (is_dir) {
-              if (auto safe = util::check_plan_links(p.path()); !safe.has_value()) {
-                cannot_preserve(p.path(), safe.error());
-                break;
-              }
               plans.push_back(p.path());
             }
           }
         }
       }
-      // Copy only when every plan can be saved, so that a refusal leaves the main checkout alone.
-      for (auto const &plan : plans) {
-        if (preserve_failed) {
-          break;
-        }
-        auto const dst = main_root / ".planning" / plan.filename();
-        std::filesystem::create_directories(dst.parent_path(), ec);
-        if (ec) {
-          report.failed.push_back(label + ": cannot create " + dst.parent_path().string() + ": "
-                                  + ec.message());
-          preserve_failed = true;
-        } else if (auto copied = util::copy_plan_tree(plan, dst); !copied.has_value()) {
-          cannot_preserve(plan, copied.error());
+      // Check every plan before the first copy, so that a refusal leaves the main checkout alone.
+      std::ranges::sort(plans);
+      for (bool const copy : {false, true}) {
+        for (auto const &plan : plans) {
+          if (preserve_failed) {
+            break;
+          }
+          auto const dst = main_root / ".planning" / plan.filename();
+          auto const saved = copy ? util::copy_plan_tree(plan, dst)
+                                  : util::check_plan_save(plan, dst, *entry.worktree);
+          if (!saved) {
+            report.failed.push_back(label + ": cannot preserve " + plan.string() + ": "
+                                    + saved.error());
+            preserve_failed = true;
+          }
         }
       }
       if (preserve_failed) {

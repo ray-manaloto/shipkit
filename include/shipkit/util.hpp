@@ -1,13 +1,21 @@
 #pragma once
 
+#include <stdlib.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <cerrno>
 #include <expected>
 #include <filesystem>
+#include <fstream>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace shipkit::util {
@@ -244,135 +252,257 @@ namespace shipkit::util {
 
 namespace detail {
 
-[[nodiscard]] inline auto copy_entry_merge(std::filesystem::path const &src,
-                                           std::filesystem::path const &dst)
+[[nodiscard]] inline auto plan_error(std::filesystem::path const &where, std::string_view what,
+                                     std::error_code const &ec) -> std::unexpected<std::string> {
+  return std::unexpected(where.string() + ": " + std::string(what) + ": " + ec.message());
+}
+
+[[nodiscard]] inline auto list_plan_names(std::filesystem::path const &dir)
+  -> std::expected<std::set<std::filesystem::path>, std::string> {
+  std::set<std::filesystem::path> names;
+  std::error_code ec;
+  for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+    names.insert(it->path().filename());
+  }
+  if (ec) {
+    return plan_error(dir, "cannot list", ec);
+  }
+  return names;
+}
+
+[[nodiscard]] inline auto same_file_bytes(std::filesystem::path const &a,
+                                          std::filesystem::path const &b)
+  -> std::expected<bool, std::string> {
+  std::ifstream in_a(a, std::ios::binary);
+  std::ifstream in_b(b, std::ios::binary);
+  if (!in_a.is_open() || !in_b.is_open()) {
+    return std::unexpected((in_a.is_open() ? b : a).string() + ": cannot read");
+  }
+  std::array<char, 16384> part_a{};
+  std::array<char, 16384> part_b{};
+  while (in_a && in_b) {
+    in_a.read(part_a.data(), part_a.size());
+    in_b.read(part_b.data(), part_b.size());
+    if (in_a.bad() || in_b.bad()) {
+      return std::unexpected((in_a.bad() ? a : b).string() + ": cannot read");
+    }
+    if (in_a.gcount() != in_b.gcount()
+        || !std::equal(part_a.begin(), part_a.begin() + in_a.gcount(), part_b.begin())) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// The same names, kinds, bytes and link targets on both sides, and nothing more on either. Times
+// and permissions do not count. The error names the first entry that differs.
+[[nodiscard]] inline auto compare_plan_entry(std::filesystem::path const &src,
+                                             std::filesystem::path const &dst)
   -> std::expected<void, std::string> {
   namespace fs = std::filesystem;
-  auto fail = [](fs::path const &where, std::string_view what, std::error_code const &ec) {
-    return std::unexpected(where.string() + ": " + std::string(what) + ": " + ec.message());
-  };
   std::error_code ec;
-  auto const src_st = fs::symlink_status(src, ec);
+  auto const type = fs::symlink_status(src, ec).type();
   if (ec) {
-    return fail(src, "cannot inspect", ec);
+    return plan_error(src, "cannot inspect", ec);
   }
-  auto const dst_st = fs::symlink_status(dst, ec);
-  if (ec && ec != std::errc::no_such_file_or_directory) {
-    return fail(dst, "cannot inspect", ec);
+  auto const dst_type = fs::symlink_status(dst, ec).type();
+  if (ec) {
+    return plan_error(dst, "cannot inspect", ec);
   }
-  ec.clear();
-  bool const dst_exists = fs::exists(dst_st);
-
-  if (fs::is_directory(src_st)) {
-    // A non-directory (file or symlink, even one pointing at a directory) is replaced.
-    // remove() unlinks a symlink without following it.
-    if (dst_exists && !fs::is_directory(dst_st)) {
-      fs::remove(dst, ec);
-      if (ec) {
-        return fail(dst, "cannot replace non-directory", ec);
-      }
-    }
-    fs::create_directories(dst, ec);
+  auto const differs = std::unexpected(dst.string() + ": differs from " + src.string());
+  if (type != dst_type) {
+    return differs;
+  }
+  if (type == fs::file_type::symlink) {
+    auto const target = fs::read_symlink(src, ec);
     if (ec) {
-      return fail(dst, "cannot create directory", ec);
+      return plan_error(src, "cannot read symlink", ec);
     }
-    for (fs::directory_iterator it(src, ec), end; !ec && it != end; it.increment(ec)) {
-      if (auto sub = copy_entry_merge(it->path(), dst / it->path().filename()); !sub) {
-        return sub;
-      }
-    }
+    auto const dst_target = fs::read_symlink(dst, ec);
     if (ec) {
-      return fail(src, "cannot list", ec);
+      return plan_error(dst, "cannot read symlink", ec);
+    }
+    if (target.native() != dst_target.native()) {
+      return differs;
     }
     return {};
   }
-
-  // Anything that is not a directory replaces whatever the destination holds. It is written beside
-  // the destination first, so that a failed copy leaves the older entry alone.
-  if (!fs::is_symlink(src_st) && !fs::is_regular_file(src_st)) {
+  if (type == fs::file_type::regular) {
+    auto const same = same_file_bytes(src, dst);
+    if (!same) {
+      return std::unexpected(same.error());
+    }
+    if (!*same) {
+      return differs;
+    }
+    return {};
+  }
+  if (type != fs::file_type::directory) {
     return std::unexpected(src.string() + ": unsupported file type");
   }
-  fs::path link_target;
-  if (fs::is_symlink(src_st)) {
-    link_target = fs::read_symlink(src, ec);
-    if (ec) {
-      return fail(src, "cannot read symlink", ec);
+  auto const names = list_plan_names(src);
+  if (!names) {
+    return std::unexpected(names.error());
+  }
+  auto const dst_names = list_plan_names(dst);
+  if (!dst_names) {
+    return std::unexpected(dst_names.error());
+  }
+  for (auto const &name : *dst_names) {
+    if (!names->contains(name)) {
+      return std::unexpected((dst / name).string() + ": is missing in " + src.string());
     }
   }
-  // A name that is taken belongs to someone else, so look for a free one.
-  fs::path tmp;
-  auto tmp_type = fs::file_type::unknown;
-  for (int n = 0; n < 100 && tmp_type != fs::file_type::not_found; ++n) {
-    tmp = dst.parent_path() / ("." + dst.filename().string() + ".shipkit-tmp-" + std::to_string(n));
-    tmp_type = fs::symlink_status(tmp, ec).type();
-  }
-  if (tmp_type != fs::file_type::not_found) {
-    return std::unexpected(tmp.string() + ": no free temporary name");
-  }
-  auto give_up = [&](std::string_view what, std::error_code const &why) {
-    std::error_code ignored;
-    fs::remove(tmp, ignored);
-    return fail(dst, what, why);
-  };
-  if (fs::is_symlink(src_st)) {
-    fs::create_symlink(link_target, tmp, ec);
-  } else {
-    fs::copy_file(src, tmp, ec);
-  }
-  if (ec == std::errc::file_exists) {
-    return fail(tmp, "temporary name was taken meanwhile", ec);
-  }
-  if (ec) {
-    return give_up("cannot copy entry", ec);
-  }
-  if (fs::is_directory(dst_st)) {
-    fs::remove_all(dst, ec);
-    if (ec) {
-      return give_up("cannot replace existing entry", ec);
+  for (auto const &name : *names) {
+    if (!dst_names->contains(name)) {
+      return std::unexpected((src / name).string() + ": is missing in " + dst.string());
     }
-  }
-  // rename() replaces a symlink itself, never its target.
-  fs::rename(tmp, dst, ec);
-  if (ec) {
-    return give_up("cannot replace existing entry", ec);
+    if (auto same = compare_plan_entry(src / name, dst / name); !same) {
+      return same;
+    }
   }
   return {};
 }
 
-} // namespace detail
-
-// Merge the plan tree `src` into `dst`: symlinks are recreated as symlinks (never
-// dereferenced or followed out of the tree), existing destination entries are
-// overwritten, and an entry whose type differs from the source is replaced. Files
-// that exist only in `dst` are kept (unless a directory there is replaced by a non-directory).
-// Symlink targets are copied verbatim. The error names the offending path.
-// The same folder reached by two paths is refused, because replacing entries would delete it. Call
-// check_plan_links first when `src` is removed afterwards.
-[[nodiscard]] inline auto copy_plan_tree(std::filesystem::path const &src,
-                                         std::filesystem::path const &dst)
+// `dst` must not exist. Links are copied as links and never followed.
+[[nodiscard]] inline auto copy_plan_entry(std::filesystem::path const &src,
+                                          std::filesystem::path const &dst)
   -> std::expected<void, std::string> {
+  namespace fs = std::filesystem;
   std::error_code ec;
-  auto const st = std::filesystem::symlink_status(src, ec);
-  if (ec || !std::filesystem::is_directory(st)) {
+  auto const status = fs::symlink_status(src, ec);
+  auto const type = status.type();
+  if (ec) {
+    return plan_error(src, "cannot inspect", ec);
+  }
+  if (type == fs::file_type::directory) {
+    fs::create_directory(dst, ec);
+    if (!ec) {
+      // A private folder stays private. The owner has to be able to fill it.
+      fs::permissions(dst, status.permissions() | fs::perms::owner_all, ec);
+    }
+    if (ec) {
+      return plan_error(dst, "cannot create directory", ec);
+    }
+    auto const names = list_plan_names(src);
+    if (!names) {
+      return std::unexpected(names.error());
+    }
+    for (auto const &name : *names) {
+      if (auto copied = copy_plan_entry(src / name, dst / name); !copied) {
+        return copied;
+      }
+    }
+    return {};
+  }
+  if (type == fs::file_type::symlink) {
+    auto const target = fs::read_symlink(src, ec);
+    if (ec) {
+      return plan_error(src, "cannot read symlink", ec);
+    }
+    fs::create_symlink(target, dst, ec);
+  } else if (type == fs::file_type::regular) {
+    fs::copy_file(src, dst, ec);
+  } else {
+    return std::unexpected(src.string() + ": unsupported file type");
+  }
+  if (ec) {
+    return plan_error(src, "cannot copy", ec);
+  }
+  return {};
+}
+
+// False when nothing has the name `dst`, true when it holds the same plan already. Anything else is
+// an error, because a saved plan is never changed.
+[[nodiscard]] inline auto plan_is_saved(std::filesystem::path const &src,
+                                        std::filesystem::path const &dst)
+  -> std::expected<bool, std::string> {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  if (!fs::is_directory(fs::symlink_status(src, ec))) {
     return std::unexpected(src.string() + ": not a plain directory");
   }
-  auto const dst_st = std::filesystem::symlink_status(dst, ec);
-  if (std::filesystem::is_directory(dst_st)) {
-    bool const same = std::filesystem::equivalent(src, dst, ec);
+  auto const there = fs::symlink_status(dst, ec);
+  if (there.type() == fs::file_type::not_found) {
+    return false;
+  }
+  if (ec) {
+    return plan_error(dst, "cannot inspect", ec);
+  }
+  if (fs::is_directory(there)) {
+    bool const same_folder = fs::equivalent(src, dst, ec);
     if (ec) {
-      return std::unexpected(dst.string() + ": cannot compare with the source: " + ec.message());
+      return plan_error(dst, "cannot compare with the source", ec);
     }
-    if (same) {
+    if (same_folder) {
       return std::unexpected(dst.string() + ": is the source folder itself");
     }
   }
-  return detail::copy_entry_merge(src, dst);
+  if (auto same = compare_plan_entry(src, dst); !same) {
+    return std::unexpected(
+      same.error() + ". Nothing was overwritten. Compare " + src.string() + " with " + dst.string()
+      + ", keep what you need, then make both the same or move the second away");
+  }
+  return true;
 }
 
-// Links are saved as links, so a plan can be saved only if every link in it works from inside its own
-// folder alone: it is relative, never climbs above that folder and leads nowhere else, also not on
-// the way through another link. A link that leads nowhere may stay.
-[[nodiscard]] inline auto check_plan_links(std::filesystem::path const &plan)
+} // namespace detail
+
+// Save the plan folder `src` as `dst`. Nothing that exists is ever changed: a missing `dst` is
+// created, an identical one is left alone and anything else is refused. The copy is made in a
+// folder of its own beside `dst` and renamed when it is complete, so that a copy that breaks off
+// never looks like a saved plan. A killed run can leave such a `.shipkit-save-*` folder behind. It
+// does not disturb a later run. Call check_plan_save first when `src` is removed afterwards.
+[[nodiscard]] inline auto copy_plan_tree(std::filesystem::path const &src,
+                                         std::filesystem::path const &dst)
+  -> std::expected<void, std::string> {
+  namespace fs = std::filesystem;
+  auto const saved = detail::plan_is_saved(src, dst);
+  if (!saved) {
+    return std::unexpected(saved.error());
+  }
+  if (*saved) {
+    return {};
+  }
+  std::error_code ec;
+  std::error_code ignored;
+  auto const parent = dst.parent_path();
+  bool const new_parent = fs::create_directory(parent, ec);
+  if (ec) {
+    return detail::plan_error(parent, "cannot create directory", ec);
+  }
+  std::string stage = (parent / ".shipkit-save-XXXXXX").string();
+  std::expected<void, std::string> result;
+  if (::mkdtemp(stage.data()) == nullptr) {
+    result = detail::plan_error(parent, "cannot create a folder in it",
+                                std::error_code(errno, std::generic_category()));
+  } else {
+    auto const copy = fs::path(stage) / "plan";
+    result = detail::copy_plan_entry(src, copy);
+    if (result) {
+      result = detail::compare_plan_entry(src, copy);
+    }
+    if (result) {
+      // A destination that appeared meanwhile stays: rename() refuses a file, a link and a folder
+      // that holds anything.
+      fs::rename(copy, dst, ec);
+      if (ec) {
+        result = detail::plan_error(dst, "cannot save the copy", ec);
+      }
+    }
+    fs::remove_all(stage, ignored);
+  }
+  if (!result && new_parent) {
+    fs::remove(parent, ignored); // Only when it is empty.
+  }
+  return result;
+}
+
+// Whether every entry of a plan can be saved: files that can be read, folders and links. Links are
+// saved as links, so every link must work from inside its own plan folder alone: it is relative,
+// never climbs above that folder and leads nowhere else, also not on the way through another link.
+// A link that leads nowhere may stay.
+[[nodiscard]] inline auto check_plan_entries(std::filesystem::path const &plan)
   -> std::expected<void, std::string> {
   namespace fs = std::filesystem;
   std::error_code ec;
@@ -385,12 +515,21 @@ namespace detail {
   }
   for (fs::recursive_directory_iterator it(plan, ec), end; !ec && it != end; it.increment(ec)) {
     std::error_code link_ec;
-    bool const is_link = it->is_symlink(link_ec);
+    auto const type = it->symlink_status(link_ec).type();
     if (link_ec) {
       return std::unexpected(it->path().string() + ": cannot inspect: " + link_ec.message());
     }
-    if (!is_link) {
+    if (type == fs::file_type::directory) {
       continue;
+    }
+    if (type == fs::file_type::regular) {
+      if (!std::ifstream(it->path()).is_open()) {
+        return std::unexpected(it->path().string() + ": cannot read");
+      }
+      continue;
+    }
+    if (type != fs::file_type::symlink) {
+      return std::unexpected(it->path().string() + ": unsupported file type");
     }
     auto const link = fs::read_symlink(it->path(), link_ec);
     if (link_ec) {
@@ -434,6 +573,33 @@ namespace detail {
   }
   if (ec) {
     return std::unexpected(plan.string() + ": cannot list: " + ec.message());
+  }
+  return {};
+}
+
+// Whether `plan` can be saved as `dst` before its worktree is removed. Changes nothing, so check
+// every plan of a worktree before the first one is copied.
+[[nodiscard]] inline auto check_plan_save(std::filesystem::path const &plan,
+                                          std::filesystem::path const &dst,
+                                          std::filesystem::path const &worktree)
+  -> std::expected<void, std::string> {
+  if (auto entries = check_plan_entries(plan); !entries) {
+    return entries;
+  }
+  std::error_code ec;
+  auto const removed = std::filesystem::canonical(worktree, ec);
+  if (ec) {
+    return detail::plan_error(worktree, "cannot resolve", ec);
+  }
+  auto const target = std::filesystem::weakly_canonical(dst.parent_path(), ec);
+  if (ec) {
+    return detail::plan_error(dst.parent_path(), "cannot resolve", ec);
+  }
+  if (is_inside(target, removed)) {
+    return std::unexpected(dst.string() + ": lies in the worktree that would be removed");
+  }
+  if (auto saved = detail::plan_is_saved(plan, dst); !saved) {
+    return std::unexpected(saved.error());
   }
   return {};
 }
