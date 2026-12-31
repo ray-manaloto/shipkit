@@ -830,9 +830,21 @@ auto preflight_retirement(GitClient const &git, ProcessRunner &runner,
   auto match = std::ranges::find_if(*entries, [&](auto const &entry) {
     return util::normalize_path(entry.path) == util::normalize_path(root);
   });
-  if (match == entries->end() || match == entries->begin() || match->bare || match->prunable
-      || match->locked) {
-    return err(ExitCode::refused, "target must be a registered, unlocked linked worktree");
+  std::string const must =
+    "target must be a registered, unlocked linked worktree: " + root.string();
+  if (match == entries->end() || match == entries->begin() || match->bare) {
+    return err(ExitCode::refused, must + " is not registered as one");
+  }
+  if (match->locked) {
+    return err(ExitCode::refused, must
+                                    + " is locked. When nobody needs it, run git worktree unlock "
+                                    + root.string() + " and try again");
+  }
+  if (match->prunable) {
+    return err(ExitCode::refused,
+               must
+                 + " has no valid .git file. Keep what you need from the folder, "
+                   "delete it and try again");
   }
   auto admin = git.git({"rev-parse", "--absolute-git-dir"}, {}, root);
   auto common = git.common_dir();
@@ -919,36 +931,50 @@ auto preflight_retirement(GitClient const &git, ProcessRunner &runner,
   return {};
 }
 
-// The files in `.planning` that are the same as in the commit of the worktree. `ls-files -v` marks
-// files that Git tracks and compares with H. A file with another mark, such as assume-unchanged, can
-// hold an edit that no other command shows. A forced removal accepts changes in the tree, so files
-// that differ from the commit are left out here.
-auto tracked_planning_files(GitClient const &git, std::filesystem::path const &root)
-  -> Result<std::set<std::string>> {
+// The files that Git tracks in `.planning`, and which of them are the same as in the commit of the
+// worktree. With `branch_may_go`, that commit may go too, so they are compared with the last common
+// commit with the HEAD of this checkout. `ls-files -v` marks files that Git compares with H. A file
+// with another mark, such as assume-unchanged, can hold an edit that no other command shows.
+auto tracked_planning_files(GitClient const &git, std::filesystem::path const &root,
+                            bool branch_may_go) -> Result<util::TrackedPlanningFiles> {
   auto const index = git.git({"ls-files", "-v", "-z", "--", ".planning"}, {}, root);
   if (!index) {
     return err(ExitCode::refused,
                "cannot ask which files in .planning Git tracks: " + index.error().message);
   }
-  std::set<std::string> files;
+  util::TrackedPlanningFiles files;
   for (auto bytes : std::views::split(*index, '\0')) {
     std::string_view const entry(bytes.begin(), bytes.end());
     if (entry.starts_with("H ")) {
-      files.emplace(entry.substr(2));
+      files.unchanged.emplace(entry.substr(2));
     }
   }
-  if (files.empty()) {
-    return files; // Nothing to compare, and a worktree without a commit has no HEAD.
+  if (files.unchanged.empty()) {
+    return files;
   }
-  auto const changed = git.git(
-    {"diff", "--name-only", "--no-renames", "--no-ext-diff", "-z", "HEAD", "--", ".planning"}, {},
-    root);
+  std::string commit = "HEAD";
+  if (branch_may_go) {
+    auto common = git.git({"rev-parse", "--verify", "HEAD"});
+    if (common) {
+      common = git.git({"merge-base", *common, "HEAD"}, {}, root);
+    }
+    if (!common) {
+      std::swap(files.unchanged, files.others);
+      return files;
+    }
+    commit = *common;
+  }
+  auto const changed = git.git({"-c", "diff.autoRefreshIndex=true", "diff", "--name-only",
+                                "--no-renames", "--no-ext-diff", "-z", commit, "--", ".planning"},
+                               {}, root);
   if (!changed) {
     return err(ExitCode::refused,
                "cannot ask which files in .planning changed: " + changed.error().message);
   }
   for (auto bytes : std::views::split(*changed, '\0')) {
-    files.erase(std::string(bytes.begin(), bytes.end()));
+    if (auto file = files.unchanged.extract(std::string(bytes.begin(), bytes.end())); file) {
+      files.others.insert(std::move(file));
+    }
   }
   return files;
 }
@@ -958,7 +984,8 @@ auto tracked_planning_files(GitClient const &git, std::filesystem::path const &r
 auto GitClient::worktree_remove(std::filesystem::path const &wt_dir, bool force,
                                 std::ostream *land_output, bool force_live_tabs,
                                 std::function<Result<void>()> const &verify,
-                                std::optional<std::filesystem::path> const &plan_archive) const
+                                std::optional<std::filesystem::path> const &plan_archive,
+                                bool branch_may_go) const
   -> Result<std::vector<std::filesystem::path>> {
   std::vector<std::filesystem::path> saved_plans;
   // A saved plan is never deleted, so an error has to say where it is.
@@ -980,7 +1007,7 @@ auto GitClient::worktree_remove(std::filesystem::path const &wt_dir, bool force,
       return ready;
     }
     if (plan_archive) {
-      auto const tracked = tracked_planning_files(*this, wt_dir);
+      auto const tracked = tracked_planning_files(*this, wt_dir, branch_may_go);
       if (!tracked) {
         return std::unexpected(tracked.error());
       }
@@ -1008,7 +1035,7 @@ auto GitClient::worktree_remove(std::filesystem::path const &wt_dir, bool force,
     }
   }
   if (plan_archive) {
-    auto const tracked = tracked_planning_files(*this, wt_dir);
+    auto const tracked = tracked_planning_files(*this, wt_dir, branch_may_go);
     if (!tracked) {
       return std::unexpected(tracked.error());
     }
@@ -1021,7 +1048,7 @@ auto GitClient::worktree_remove(std::filesystem::path const &wt_dir, bool force,
         return refuse(ready.error());
       }
     }
-    auto const still_tracked = tracked_planning_files(*this, wt_dir);
+    auto const still_tracked = tracked_planning_files(*this, wt_dir, branch_may_go);
     if (!still_tracked) {
       return refuse(still_tracked.error());
     }

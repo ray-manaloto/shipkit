@@ -154,6 +154,10 @@ dropped, and unchanged files that Git tracks. A `.planning` that is itself a lin
 names the entry and keeps the worktree. When a later step fails, the message names the plans that are
 already saved.
 
+`worktree rm` can delete a branch that is not merged. A file directly in `.planning/` that Git tracks may
+therefore only go if it is the same as in the last common commit with the main checkout's `HEAD`. If not,
+move it into a plan folder or remove it, and go on with `--force`, because the tree has a change then.
+
 Shipkit reports plain terminals using the worktree. Move their shell to another directory or close them before retrying. Before retiring agent tabs or saving plans, Shipkit checks the registered worktree, Git locks, directory permissions and, for unforced Git removal, cleanliness and submodules.
 
 `--force-live-tabs` saves the named tabs' resume IDs in the Shipkit state directory before interrupting and closing them.

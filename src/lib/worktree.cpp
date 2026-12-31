@@ -968,7 +968,7 @@ auto run_worktree_rm(ProcessRunner &runner, WorktreeRmOptions const &opts)
   if (std::filesystem::is_directory(wt_dir, wt_ec) && !wt_ec) {
     // `force` gives up changes in the tree. It says nothing about plans, so they are saved anyway.
     auto rm_res = main_git.worktree_remove(wt_dir, opts.force, nullptr, opts.force_live_tabs, {},
-                                           main_root / ".planning");
+                                           main_root / ".planning", true);
     if (!rm_res.has_value()) {
       return std::unexpected(rm_res.error());
     }

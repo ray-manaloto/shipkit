@@ -3916,6 +3916,14 @@ jobs:
     write_file(plans / "README.md", "tracked");
     (void)git_cmd(runner, main_repo, {"add", "-f", ".gitignore", ".planning/README.md"});
     (void)git_cmd(runner, main_repo, {"commit", "-q", "-m", "base"});
+    // Without a refresh, a new timestamp alone makes a file look changed.
+    (void)git_cmd(runner, main_repo, {"config", "diff.autoRefreshIndex", "false"});
+    auto commit_planning = [&](fs::path const &where, std::string const &file,
+                               std::string_view text) {
+      write_file(where / ".planning" / file, text);
+      (void)git_cmd(runner, where, {"add", "-f", ".planning/" + file});
+      (void)git_cmd(runner, where, {"commit", "-q", "-m", "commit " + file});
+    };
 
     struct Case {
       std::string_view mode;
@@ -3935,12 +3943,28 @@ jobs:
                               : "staged has modified or untracked files"},
              {"late", "late/.planning/README.md: is not a plan folder"},
              {"unmerged", ""},
+             // Loose files in commits that go with the branch or with a detached HEAD.
+             {"committed", "committed/.planning/notes.md: is not a plan folder"},
+             {"changed", "changed/.planning/README.md: is not a plan folder"},
+             {"detached", "detached/.planning/notes.md: is not a plan folder"},
+             {"moved", force ? "" : "moved has modified or untracked files"},
+             {"merged", ""},
+             {"touched", ""},
+             {"unborn", force ? "unborn/.planning/README.md: is not a plan folder"
+                              : "unborn has modified or untracked files"},
+             {"locked", "locked is locked. When nobody needs it, run git worktree unlock "},
+             {"broken", "broken has no valid .git file"},
            }) {
         auto const label = std::string(mode) + (force ? " with --force" : "");
         std::string const slug(mode);
-        auto const where = tmp.path / "work" / (force ? "forced" : "plain") / slug;
-        (void)git_cmd(runner, main_repo,
-                      {"worktree", "add", "-q", "-b", "wt/" + slug, where.string()});
+        // Without its branch, a worktree is only found at the computed path.
+        auto const where =
+          tmp.path / "work" / (mode == "detached" ? "repo" : (force ? "forced" : "plain")) / slug;
+        std::vector<std::string> add{"worktree", "add", "-q", "-b", "wt/" + slug, where.string()};
+        if (mode == "unborn") {
+          add.insert(add.begin() + 2, "--orphan");
+        }
+        (void)git_cmd(runner, main_repo, add);
         auto const name = "plan-" + slug;
         auto const saved = plans / name;
         fs::remove_all(saved);
@@ -3963,6 +3987,30 @@ jobs:
           late_after = saved;
         } else if (mode == "unmerged") {
           commit_file(runner, where, "work.txt");
+        } else if (mode == "committed" || mode == "moved") {
+          commit_planning(where, "notes.md", "only copy");
+          if (mode == "moved") {
+            // What the message asks for.
+            fs::rename(where / ".planning" / "notes.md", where / ".planning" / name / "kept.md");
+          }
+        } else if (mode == "changed") {
+          commit_planning(where, "README.md", "only copy");
+        } else if (mode == "detached") {
+          (void)git_cmd(runner, where, {"switch", "-q", "--detach"});
+          commit_planning(where, "notes.md", "only copy");
+        } else if (mode == "merged") {
+          commit_planning(where, "merged.md", label);
+          (void)git_cmd(runner, main_repo, {"merge", "-q", "--no-ff", "-m", "merge", "wt/merged"});
+        } else if (mode == "touched") {
+          fs::last_write_time(where / ".planning" / "README.md",
+                              fs::file_time_type::clock::now() - std::chrono::hours(1));
+        } else if (mode == "unborn") {
+          write_file(where / ".planning" / "README.md", "only copy");
+          (void)git_cmd(runner, where, {"add", "-f", ".planning/README.md"});
+        } else if (mode == "locked") {
+          (void)git_cmd(runner, main_repo, {"worktree", "lock", where.string()});
+        } else if (mode == "broken") {
+          fs::remove(where / ".git");
         }
         auto const before = snapshot(plans);
         auto const kept = snapshot(where / ".planning");
@@ -3973,6 +4021,9 @@ jobs:
         if (!refusal.empty()) {
           expect(!result && message.contains(refusal)) << label << message;
           expect(fs::exists(where)) << label;
+          if (mode == "committed" || mode == "changed" || mode == "detached") {
+            expect(message.contains("go on with shipkit worktree rm --force")) << label << message;
+          }
           if (mode == "late") {
             expect(message.contains("Already saved: " + target.string())) << label << message;
           } else {
@@ -3982,6 +4033,7 @@ jobs:
           expect(!fs::exists(where)) << label << message;
           expect(mode == "none" ? snapshot(plans) == before : snapshot(saved).contains("notes.md"))
             << label;
+          expect(mode != "moved" || snapshot(saved)["kept.md"] == "file only copy") << label;
           if (mode == "unmerged" && !force) {
             // Git keeps a branch that is not merged. The message says where the plan went.
             expect(!result && message.contains("The worktree is removed")
@@ -3995,10 +4047,16 @@ jobs:
           }
         }
         late.clear();
-        if (fs::exists(where)) {
+        if (mode == "locked") {
+          (void)git_cmd(runner, main_repo, {"worktree", "unlock", where.string()});
+        }
+        if (mode == "broken") {
+          fs::remove_all(where);
+          (void)git_cmd(runner, main_repo, {"worktree", "prune"});
+        } else if (fs::exists(where)) {
           (void)git_cmd(runner, main_repo, {"worktree", "remove", "--force", where.string()});
         }
-        if (!result) {
+        if (!git_cmd(runner, main_repo, {"for-each-ref", "refs/heads/wt/" + slug}).empty()) {
           (void)git_cmd(runner, main_repo, {"branch", "-D", "wt/" + slug});
         }
       }

@@ -631,12 +631,18 @@ private:
   return {};
 }
 
+// Files in `.planning` that Git tracks, relative to the worktree. The `unchanged` ones may go with
+// it, because a commit that stays holds them. The `others` only need another hint.
+struct TrackedPlanningFiles {
+  std::set<std::string> unchanged;
+  std::set<std::string> others;
+};
+
 // The plan folders of a worktree, sorted. Nothing else in `.planning` would be saved, so any other
 // entry is an error, with two exceptions: `.active_plan`, which the planning tool writes as a
-// pointer to a plan, and what is in `tracked`, the unchanged files that Git holds, relative to the
-// worktree.
+// pointer to a plan, and the unchanged files in `tracked`.
 [[nodiscard]] inline auto list_plans(std::filesystem::path const &worktree,
-                                     std::set<std::string> const &tracked)
+                                     TrackedPlanningFiles const &tracked)
   -> std::expected<std::vector<std::filesystem::path>, std::string> {
   namespace fs = std::filesystem;
   std::vector<fs::path> plans;
@@ -649,18 +655,26 @@ private:
   if (ec) {
     return detail::plan_error(planning, "cannot inspect", ec);
   }
+  // Moving or removing a tracked file changes the tree, and then only a forced removal goes on.
+  auto refuse = [&](std::string const &name, std::string const &reason) {
+    std::string text = (worktree / name).string() + reason;
+    if (tracked.others.contains(name)) {
+      text += ". Git tracks it, but no commit that stays has this content. Moving or removing it "
+              "changes the tree, so go on with shipkit worktree rm --force after that";
+    }
+    return std::unexpected(text);
+  };
   if (type == fs::file_type::symlink) {
-    return std::unexpected(planning.string()
-                           + ": is a link. Remove it, or replace it with a folder that holds the "
-                             "plans of this worktree");
+    return refuse(".planning", ": is a link. Remove it, or replace it with a folder that holds the "
+                               "plans of this worktree");
   }
   std::string const hint =
     " and would be deleted with the worktree. Move it into a plan folder or remove it";
   if (type != fs::file_type::directory) {
-    if (tracked.contains(".planning")) {
+    if (tracked.unchanged.contains(".planning")) {
       return plans;
     }
-    return std::unexpected(planning.string() + ": is not a folder" + hint);
+    return refuse(".planning", ": is not a folder" + hint);
   }
   for (fs::directory_iterator it(planning, ec), end; !ec && it != end; it.increment(ec)) {
     std::error_code entry_ec;
@@ -671,8 +685,8 @@ private:
     auto const name = it->path().filename().string();
     if (entry == fs::file_type::directory) {
       plans.push_back(it->path());
-    } else if (name != ".active_plan" && !tracked.contains(".planning/" + name)) {
-      return std::unexpected(it->path().string() + ": is not a plan folder" + hint);
+    } else if (name != ".active_plan" && !tracked.unchanged.contains(".planning/" + name)) {
+      return refuse(".planning/" + name, ": is not a plan folder" + hint);
     }
   }
   if (ec) {
@@ -686,7 +700,7 @@ private:
 // plan has to be copied, it tries whether `archive` can be written.
 [[nodiscard]] inline auto check_plans(std::filesystem::path const &worktree,
                                       std::filesystem::path const &archive,
-                                      std::set<std::string> const &tracked)
+                                      TrackedPlanningFiles const &tracked)
   -> std::expected<std::vector<std::filesystem::path>, std::string> {
   auto plans = list_plans(worktree, tracked);
   if (!plans) {
@@ -716,7 +730,7 @@ private:
 // folder that `archive` holds then, also when a later one fails.
 [[nodiscard]] inline auto
 save_plans(std::filesystem::path const &worktree, std::filesystem::path const &archive,
-           std::set<std::string> const &tracked, std::vector<std::filesystem::path> &saved)
+           TrackedPlanningFiles const &tracked, std::vector<std::filesystem::path> &saved)
   -> std::expected<void, std::string> {
   auto const plans = check_plans(worktree, archive, tracked);
   if (!plans) {
@@ -735,7 +749,7 @@ save_plans(std::filesystem::path const &worktree, std::filesystem::path const &a
 // Whether `archive` holds every plan of `worktree` as it is now.
 [[nodiscard]] inline auto plans_are_saved(std::filesystem::path const &worktree,
                                           std::filesystem::path const &archive,
-                                          std::set<std::string> const &tracked)
+                                          TrackedPlanningFiles const &tracked)
   -> std::expected<void, std::string> {
   auto const plans = list_plans(worktree, tracked);
   if (!plans) {
