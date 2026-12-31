@@ -1,5 +1,6 @@
 // Runs one workflow preset and refuses every way in which it can pass without having checked anything.
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import {
   accessSync,
   constants,
@@ -8,6 +9,7 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -29,7 +31,17 @@ const HEADER = /\.(?:h|hh|hpp|hxx|h\+\+|inl|ipp|tpp|txx|tcc)$/i;
 const HIDING_FLAG =
   /(?<=[ "'])-f(?:profile-(?:list|exclude-files|filter-files|prefix-map)|file-prefix-map|coverage-prefix-map)=\S*/;
 const HIDING_ATTRIBUTE = /no_profile_instrument_function|skipprofile/;
-const SANITIZER_ATTRIBUTE = /no_sanitize|disable_sanitizer_instrumentation/;
+// Only named in the result: both have honest uses, and a diff shows them.
+const HIDING_HINT = /no_profile_instrument_function|skipprofile|\bnodebug\b|^[ \t]*#[ \t]*line\b/m;
+const SANITIZER_ATTRIBUTE =
+  /no_sanitize|disable_sanitizer_instrumentation|__(?:asan|lsan|tsan|ubsan)_(?:default_options|default_suppressions|disable|is_turned_off)/;
+// Options that change how a sanitizer reports, and those that only make it less strict. Any other could hide a finding.
+const HARMLESS =
+  /^(?:log_path|log_exe_name|suppressions|exitcode|(?:halt|abort)_on_error|print_(?:stacktrace|summary)|second_deadlock_stack|symbolize|external_symbolizer_path|color|verbosity|stack_trace_format|strip_path_prefix|malloc_context_size|fast_unwind_on_(?:malloc|fatal)|history_size)$/;
+const WEAKER =
+  /^(?:(?:detect|check|strict)_\w+|allocator_may_return_null|quarantine_size_mb|(?:new_delete_type|alloc_dealloc)_mismatch)$/;
+// A unity build compiles generated files that include the sources.
+const UNITY = /(?:^|\/)Unity\/unity_\d+_\w+\.\w+$/;
 // Files that nm can read: ELF, Mach-O and a universal Mach-O.
 const BINARY = ["7f454c46", "cffaedfe", "cafebabe"];
 
@@ -37,6 +49,31 @@ export class Refused extends Error {}
 const refuse = (message) => {
   throw new Refused(message);
 };
+
+// Scratch folders are gone after a pass, a refusal and an interrupt.
+const folders = new Set();
+let running;
+const remove = (folder) => rmSync(folder, { recursive: true, force: true, maxRetries: 5 });
+function stop(signal) {
+  try {
+    if (running) process.kill(-running.pid, signal);
+  } catch {}
+  for (const folder of folders) remove(folder);
+  process.exit(signal === "SIGINT" ? 130 : 143);
+}
+export async function withFolder(base, prefix, use) {
+  const folder = mkdtempSync(join(base || tmpdir(), prefix));
+  if (!folders.size) for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, stop);
+  folders.add(folder);
+  try {
+    return await use(folder);
+  } finally {
+    remove(folder);
+    folders.delete(folder);
+    if (!folders.size) for (const signal of ["SIGINT", "SIGTERM"]) process.off(signal, stop);
+  }
+}
+
 const inside = (folder, path) => path === folder || path.startsWith(folder + sep);
 
 function read(command, args, options = {}) {
@@ -95,9 +132,11 @@ export function testStep(output) {
     ),
   ];
   const passed = new Set(tests.filter(([, , state]) => state === "Passed").map(([, name]) => name));
-  const others = new Set(tests.map(([, name]) => name).filter((name) => !passed.has(name)));
-  if (!build || !passed.size) refuse("the preset ran no test");
-  return { preset, build, passed, others: [...others] };
+  // Two tests can have the same name, so every line counts.
+  const others = tests.filter(([, , state]) => state !== "Passed").map(([, name]) => name);
+  if (!build || !passed.size)
+    refuse("the preset ran no test (or hides it with output.quiet or output.debug)");
+  return { preset, build, passed, others, names: tests.map(([, name]) => name) };
 }
 
 // Sanitizers that a compiler command switches on, and those it leaves out.
@@ -119,23 +158,25 @@ const trackedSources = () =>
     .split("\0")
     .filter((file) => (UNIT.test(file) || HEADER.test(file)) && existsSync(file));
 
-// Which source files of this repository did the build compile, and how? CMake also lists targets that it didn't build.
+export const counts = (name, tracked) => UNITY.test(name) || (UNIT.test(name) && tracked.has(name));
+
+// Which source files of this repository did the build compile, and how? Ninja knows every target, also one that
+// CMake leaves out of compile_commands.json. Some of them were not built.
 function compiled(build, root) {
-  const file = join(build, "compile_commands.json");
-  if (!existsSync(file)) refuse("the preset does not set CMAKE_EXPORT_COMPILE_COMMANDS");
   const tracked = new Set(read("git", ["ls-files", "-z"]).split("\0"));
-  const own = JSON.parse(readFileSync(file, "utf8"))
+  const own = JSON.parse(read("ninja", ["-C", build, "-t", "compdb", "-x"]))
     .filter(
-      ({ directory, file: source, output }) =>
-        output && existsSync(resolve(directory, output)) && existsSync(resolve(directory, source)),
+      ({ directory, file, output }) =>
+        /\.(?:o|obj)$/.test(output) &&
+        existsSync(resolve(directory, output)) &&
+        existsSync(resolve(directory, file)),
     )
     .map((entry) => ({
       ...entry,
       name: relative(root, realpathSync(resolve(entry.directory, entry.file))),
     }))
-    .filter(({ name }) => tracked.has(name));
-  if (!own.length)
-    refuse("the preset built no source file of this repository (a unity build hides them)");
+    .filter(({ name }) => counts(name, tracked));
+  if (!own.length) refuse("the preset built no source file of this repository");
   return own;
 }
 
@@ -199,7 +240,7 @@ function isOwnProgram(build, file) {
 
 // Would this setting of one test send the reports elsewhere? Adding to the options is fine.
 export function replacesReports(word) {
-  if (/^\w*SAN_OPTIONS=.*log_path=/.test(word)) return true;
+  if (/^\w*SAN_OPTIONS=.*log_path=|^--unset=\w*SAN_OPTIONS$/.test(word)) return true;
   const adds = /^\w+=(?:string|path_list|cmake_list)_(?:append|prepend):/;
   return /^(?:ASAN|UBSAN|TSAN)_OPTIONS=/.test(word) && !adds.test(word);
 }
@@ -221,7 +262,7 @@ function reportPaths(preset, options, scratch, env) {
     if (last !== options[name])
       refuse(`the test preset ${preset} replaces ${name}: end it with $penv{${name}}`);
   });
-  return values;
+  return names.map((name, index) => `${name}=${values[index]}`);
 }
 
 // Apple's AddressSanitizer looks for leaks only when it is told to.
@@ -229,6 +270,28 @@ export function leakCheckOff(settings, platform = process.platform) {
   const values = settings.flatMap((text) => [...text.matchAll(/detect_leaks=(\w+)/g)]);
   const isOff = ([, value]) => ["0", "false", "no"].includes(value);
   return values.some(isOff) || (platform === "darwin" && !values.length);
+}
+
+// What the options leave out, for the result. An option that nobody checked could hide a finding, so it is refused.
+export function weaker(settings) {
+  const notes = new Set();
+  const start =
+    /^(\w*)SAN_OPTIONS=(?:(?:set|(?:string|path_list|cmake_list)_(?:append|prepend)):)?/;
+  for (const text of settings)
+    for (const [, name, value] of text
+      .replace(start, "")
+      .matchAll(/([^\s:,=]+)=("[^"]*"|'[^']*'|[^\s:,]*)/g)) {
+      if (name === "print_suppressions" && /^(?:1|true|yes)$/.test(value)) continue;
+      if (!HARMLESS.test(name) && !WEAKER.test(name))
+        refuse(`the sanitizer option ${name}=${value} could hide a finding`);
+      const isStricter = /^(?:detect|check|strict)_/.test(name) && /^(?:1|true|yes)$/.test(value);
+      if (WEAKER.test(name) && name !== "detect_leaks" && !isStricter)
+        notes.add(`${name}=${value}`);
+      // UBSan never says which suppressions it used.
+      if (name === "suppressions" && start.exec(text)?.[1] === "UB")
+        notes.add("UBSan suppressions");
+    }
+  return [...notes];
 }
 
 // Returns whether a suppression was used. Anything else in a report file counts as a fault.
@@ -283,20 +346,23 @@ function coverage(build, sources, scratch, tool, started) {
   if (!files.length) refuse(`no C++ file below ${folders.join(" ")}`);
   const hiding = files.filter((file) => HIDING_ATTRIBUTE.test(readFileSync(file, "utf8")));
   if (hiding.length) refuse(`code taken out of the coverage in ${hiding.join(", ")}`);
-  const macros = trackedSources().filter((file) =>
-    HIDING_ATTRIBUTE.test(readFileSync(file, "utf8")),
-  );
+  const macros = trackedSources().filter((file) => HIDING_HINT.test(readFileSync(file, "utf8")));
   const gcov = cached(build, "COVERAGE_COMMAND");
   if (!gcov || gcov.endsWith("NOTFOUND")) refuse("the preset sets no COVERAGE_COMMAND");
   // The counters of an earlier run would add to those of this one.
-  const old = readdirSync(build, { recursive: true }).find(
-    (name) => name.endsWith(".gcda") && statSync(join(build, name)).birthtimeMs < started,
-  );
+  const born = readdirSync(build, { recursive: true })
+    .filter((name) => name.endsWith(".gcda"))
+    .map((name) => [name, statSync(join(build, name)).birthtimeMs]);
+  const old = born.find(([, time]) => time < started)?.[0];
   if (old) refuse(`${old} is older than this run: use a new build folder`);
+  // CTest starts its log with the first test.
+  const early = born.filter(([, time]) => time < statSync(logPath(build)).birthtimeMs);
   const own = compiled(build, root);
   for (const { name, command } of own) {
     const flag = (HIDING_FLAG.exec(command) ?? HIDING_ATTRIBUTE.exec(command))?.[0];
     if (flag) refuse(`${name} is built with ${flag}, which hides code from the coverage`);
+    const debug = / "?(-fdebug-prefix-map=[^ "]*)/.exec(command)?.[1];
+    if (debug && !macros.includes(debug)) macros.push(debug);
   }
   const units = new Set(
     own
@@ -317,10 +383,50 @@ function coverage(build, sources, scratch, tool, started) {
     .concat([build]);
   const run = spawnSync(tool, args, { stdio: "inherit" });
   if (run.status !== 0) refuse(`gcovr failed with exit code ${run.status}`);
-  return { ...covered(files, units, JSON.parse(readFileSync(summary, "utf8"))), macros };
+  return {
+    ...covered(files, units, JSON.parse(readFileSync(summary, "utf8"))),
+    macros,
+    early: early.map(([name]) => basename(name, ".gcda")),
+  };
 }
 
-export function check(env) {
+const logPath = (build) => join(build, "Testing", "Temporary", "LastTest.log");
+
+// Only the log of this run counts.
+export function logOf(build, started) {
+  const file = statSync(logPath(build), { throwIfNoEntry: false });
+  if (!file || file.mtimeMs < Math.floor(started / 1000) * 1000)
+    refuse("CTest left no log of this run");
+  return readFileSync(logPath(build), "utf8");
+}
+
+export function checkNinja(build, env, which = whichIn(env)) {
+  const generator = cached(build, "CMAKE_GENERATOR");
+  if (generator !== "Ninja") refuse(`the preset builds with ${generator}, not with Ninja`);
+  toolPath("ninja", env, which, cached(build, "CMAKE_MAKE_PROGRAM"));
+}
+
+async function workflow(preset, env) {
+  // Its own process group: a signal then ends the build and the tests as well.
+  running = spawn("cmake", ["--workflow", "--preset", preset], {
+    env,
+    detached: true,
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  const chunks = [];
+  running.stdout.on("data", (chunk) => {
+    chunks.push(chunk);
+    process.stdout.write(chunk);
+  });
+  const [status] = await once(running, "close");
+  running = undefined;
+  return { status, output: Buffer.concat(chunks).toString() };
+}
+
+export const check = async (env) =>
+  await withFolder(env.RUNNER_TEMP, "cpp-check-", (scratch) => checkIn(scratch, env));
+
+async function checkIn(scratch, env) {
   const { KIND: kind, PRESET: preset, SOURCES: sources = "" } = env;
   if (!KINDS.includes(kind)) refuse(`unknown check "${kind}"`);
   if (!/^\w[\w.+-]*$/.test(preset ?? "")) refuse(`"${preset}" is no preset name`);
@@ -340,56 +446,56 @@ export function check(env) {
   if (realpathSync(process.execPath) !== realpathSync(tools.node))
     refuse(`this script runs in ${process.execPath}`);
 
-  const scratch = mkdtempSync(join(env.RUNNER_TEMP || tmpdir(), "cpp-check-"));
   const reports = mkdtempSync(join(scratch, "reports-"));
   const paths = Object.fromEntries(
     ["ASAN", "UBSAN", "TSAN"].map((name) => [`${name}_OPTIONS`, join(reports, name.toLowerCase())]),
   );
-  // The caller's own options stay, the report path comes last.
+  // The caller's own options stay, the report path comes last. TSan names used suppressions only on request.
   const options = Object.entries(paths).map(([name, path]) => [
     name,
-    `${env[name] ? `${env[name]}:` : ""}log_path=${path}`,
+    `${env[name] ? `${env[name]}:` : ""}print_suppressions=1:log_path=${path}`,
   ]);
   const own = { ...env, ...Object.fromEntries(options) };
   const started = Date.now();
-  const run = spawnSync("cmake", ["--workflow", "--preset", preset], {
-    env: own,
-    encoding: "utf8",
-    maxBuffer: 1 << 28,
-    stdio: ["ignore", "pipe", "inherit"],
-  });
-  const output = run.stdout ?? "";
-  process.stdout.write(output);
-  const logOf = (build) => join(build, "Testing", "Temporary", "LastTest.log");
-  if (run.status !== 0) {
+  const { status, output } = await workflow(preset, own);
+  if (status !== 0) {
     const texts = readdirSync(reports).map((name) => readFileSync(join(reports, name), "utf8"));
     console.log(texts.join("\n"));
     const build = [...output.matchAll(/^Test project (.+)$/gm)].at(-1)?.[1];
-    if (build && existsSync(logOf(build))) texts.push(readFileSync(logOf(build), "utf8"));
+    if (build && existsSync(logPath(build))) texts.push(readFileSync(logPath(build), "utf8"));
     const finding = FINDING.exec(texts.join("\n"))?.[0].trim();
     refuse(`the workflow preset ${preset} failed${finding ? `: ${finding}` : ""}`);
   }
   const step = testStep(output);
-  const { build, passed, others } = step;
-  const file = statSync(logOf(build), { throwIfNoEntry: false });
-  if (!file || file.mtimeMs < Math.floor(started / 1000) * 1000)
-    refuse("CTest left no log of this run");
-  // Read it now: the later ctest calls write a new one.
-  const log = readFileSync(logOf(build), "utf8");
-  const generator = cached(build, "CMAKE_GENERATOR");
-  if (!generator.startsWith("Ninja")) refuse(`the preset builds with ${generator}, not with Ninja`);
-  toolPath("ninja", env, whichIn(env), cached(build, "CMAKE_MAKE_PROGRAM"));
+  const { build, passed, others, names } = step;
+  // Read it now: the later ctest calls write a new one. They wait for the coverage, which looks at its age.
+  const log = logOf(build, started);
+  checkNinja(build, env);
 
   const notes = others.length ? [`Not run: ${others.join(", ")}`] : [];
+  const leftOut = () => {
+    const all = JSON.parse(
+      read("ctest", ["--test-dir", build, "--show-only=json-v1"], { env: own }),
+    );
+    const rest = all.tests.map((test) => test.name);
+    for (const name of names) if (rest.includes(name)) rest.splice(rest.indexOf(name), 1);
+    if (rest.length) notes.push(`Left out by the preset: ${rest.join(", ")}`);
+  };
   if (kind === "coverage") {
-    const { lines, unmeasured, macros } = coverage(build, sources, scratch, tools.gcovr, started);
+    const result = coverage(build, sources, scratch, tools.gcovr, started);
+    const { lines, unmeasured, macros, early } = result;
+    leftOut();
+    if (early.length) notes.push(`Also counted while building: ${early.join(", ")}`);
     if (macros.length) notes.push(`Can hide code from the coverage: ${macros.join(", ")}`);
     if (unmeasured.length) notes.push(`Without a measured line: ${unmeasured.join(", ")}`);
     return [`${lines} lines, all covered by ${passed.size} test(s)`, ...notes].join(". ");
   }
   const { programs, left, spared, elsewhere, settings } = instrumented(kind, step, own);
   settings.push(...reportPaths(step.preset, paths, scratch, own));
+  leftOut();
   if (kind === "asan" && leakCheckOff(settings)) notes.push("Leak check off");
+  const less = weaker(settings);
+  if (less.length) notes.push(`Weaker options: ${less.join(", ")}`);
   if (elsewhere.length) notes.push(`Starts no program of this build: ${elsewhere.join(", ")}`);
   if (findings(reports, log)) notes.push("Suppressions were used");
   if (spared.length) notes.push(`Switched off in the source: ${spared.join(", ")}`);
@@ -425,7 +531,7 @@ export function finish({ lists, reasons, jobs, results }) {
         refuse(`${kind} ${preset} left a result without text`);
       lines.push(`- ${kind} \`${preset}\`: ${found[0].result}`);
     }
-    if (reason) lines.push(`- ${kind}, not checked: ${reason}`);
+    if (reason) lines.push(`- ${kind}, ${presets.length ? "left out" : "not checked"}: ${reason}`);
     expected += presets.length;
   }
   if (results.length !== expected) refuse(`${results.length} results for ${expected} jobs`);

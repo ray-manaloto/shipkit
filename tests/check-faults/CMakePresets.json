@@ -64,8 +64,27 @@
       }
     },
     {
+      "name": "asan-less",
+      "configurePreset": "asan",
+      "environment": {
+        "ASAN_OPTIONS": "detect_stack_use_after_return=0:$penv{ASAN_OPTIONS}"
+      },
+      "filter": {
+        "exclude": {
+          "name": "smoke"
+        }
+      }
+    },
+    {
       "name": "tsan",
       "configurePreset": "tsan"
+    },
+    {
+      "name": "tsan-silent",
+      "configurePreset": "tsan",
+      "environment": {
+        "TSAN_OPTIONS": "report_bugs=0:$penv{TSAN_OPTIONS}"
+      }
     },
     {
       "name": "coverage",
@@ -172,6 +191,40 @@
         {
           "type": "test",
           "name": "coverage"
+        }
+      ]
+    },
+    {
+      "name": "asan-less",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "asan"
+        },
+        {
+          "type": "build",
+          "name": "asan"
+        },
+        {
+          "type": "test",
+          "name": "asan-less"
+        }
+      ]
+    },
+    {
+      "name": "tsan-silent",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "tsan"
+        },
+        {
+          "type": "build",
+          "name": "tsan"
+        },
+        {
+          "type": "test",
+          "name": "tsan-silent"
         }
       ]
     }

@@ -1,17 +1,47 @@
 // Runs the C++ check on each planted fault: node tests/check-faults/faults.mjs [asan] [tsan] [coverage]
 // CXX names the compiler, GCOV its gcov tool. Each fault has to be refused with its own message.
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readdirSync } from "node:fs";
 import { join } from "node:path";
-import { check, KINDS, Refused } from "../../.github/actions/cpp-check/check.mjs";
+import { check, KINDS, Refused, withFolder } from "../../.github/actions/cpp-check/check.mjs";
 
-// [check, fault, workflow preset, expected message or null, does plain CMake let it pass?, source folders]
+// [check, fault, workflow preset, expected refusal or passes(expected result), does plain CMake let it pass?, source folders]
+const passes = (result) => ({ result });
 const FAULT = /a sanitizer reported a fault although the tests passed/;
 const failed = (finding) => new RegExp(`the workflow preset \\S+ failed: .*${finding}`);
 const cases = [
-  ["asan", "none", "asan", null, true],
-  ["asan", "known-leak", "asan", null, true],
+  [
+    "asan",
+    "none",
+    "asan",
+    passes(/^1 test\(s\) with 1 .* no finding\. .*in the source: sanitized\/library\.cpp$/),
+    true,
+  ],
+  ["asan", "no-null", "asan", passes(/Switched off: null$/), true],
+  [
+    "asan",
+    "more-tests",
+    "asan",
+    passes(/Not run: idle\. .*Starts no program of this build: smoke/),
+    true,
+  ],
+  [
+    "asan",
+    "more-tests",
+    "asan-less",
+    passes(/Left out by the preset: smoke\. .*Weaker options: detect_stack_use_after_return=0/),
+    true,
+  ],
+  [
+    "asan",
+    "unity",
+    "asan",
+    /Unity\/unity_0_cxx\.cxx was built without address and undefined/,
+    true,
+  ],
+  ["asan", "other-program", "asan", /^other was linked without asan/, true],
+  ["asan", "test-unset", "asan", /the test faults replaces the sanitizer options/, true],
+  ["asan", "known-leak", "asan", passes(/Suppressions were used/), true],
   ["asan", "heap", "asan", failed("heap-buffer-overflow"), false],
   ["asan", "leak", "asan", failed("detected memory leaks"), false],
   ["asan", "overflow", "asan", failed("signed integer overflow"), false],
@@ -28,11 +58,31 @@ const cases = [
   ["asan", "skipped", "asan", /no passed test starts a program/, true],
   ["asan", "none", "asan-two-test-steps", /more than one test step/, true],
   ["asan", "none", "missing", /the workflow preset missing failed$/, false],
-  ["tsan", "none", "tsan", null, true],
-  ["tsan", "known-race", "tsan", null, true],
+  ["tsan", "none", "tsan", passes(/^1 test\(s\) with 1 .* no finding/), true],
+  ["tsan", "race", "tsan-silent", /option report_bugs=0 could hide a finding/, true],
+  ["tsan", "known-race", "tsan", passes(/Suppressions were used/), true],
   ["tsan", "race", "tsan", failed("data race"), false],
   ["tsan", "uninstrumented", "tsan", /was built without thread/, true],
-  ["coverage", "none", "coverage", null, true, "covered"],
+  [
+    "coverage",
+    "none",
+    "coverage",
+    passes(
+      /^\d+ lines, all covered by 1 test\(s\)\. Can hide .*: hidden\/hidden\.cpp, hidden\/moved\.cpp, hidden\/nodebug\.cpp\. Without a measured line: covered\/types\.hpp$/,
+    ),
+    true,
+    "covered",
+  ],
+  ["coverage", "debug-map", "coverage", passes(/-fdebug-prefix-map=/), true, "covered"],
+  [
+    "coverage",
+    "runs-in-build",
+    "coverage",
+    passes(/Also counted while building: covered/),
+    true,
+    "covered",
+  ],
+  ["coverage", "no-gcov", "coverage", /the preset sets no COVERAGE_COMMAND/, true, "covered"],
   [
     "coverage",
     "uncovered",
@@ -92,27 +142,28 @@ for (const [kind, fault, preset, expected, passesPlain, sources] of cases) {
   if (kinds.length && !kinds.includes(kind)) continue;
   // Apple's AddressSanitizer has no leak check.
   if (/leak/.test(fault) && process.platform === "darwin") continue;
-  const folder = mkdtempSync(join(process.env.RUNNER_TEMP || tmpdir(), "check-faults-"));
-  const env = { ...process.env, FAULT: fault, KIND: kind, PRESET: preset, SOURCES: sources };
-  try {
+  await withFolder(process.env.RUNNER_TEMP, "check-faults-", async (folder) => {
+    const env = { ...process.env, FAULT: fault, KIND: kind, PRESET: preset, SOURCES: sources };
     const plain = spawnSync("cmake", ["--workflow", "--preset", preset], {
       env: { ...env, FAULTS_BUILD: join(folder, "plain") },
     });
-    let message = null;
+    env.FAULTS_BUILD = join(folder, fault === "old-counters" ? "plain" : "checked");
+    let result = "";
+    let refusal = "";
     try {
-      check({ ...env, FAULTS_BUILD: join(folder, fault === "old-counters" ? "plain" : "checked") });
+      result = await check({ ...env, RUNNER_TEMP: folder });
     } catch (error) {
       if (!(error instanceof Refused)) throw error;
-      message = error.message;
+      refusal = error.message;
     }
-    const caught = expected ? expected.test(message ?? "") : message === null;
-    const ok = caught && (plain.status === 0) === passesPlain;
+    const caught = expected.result ? expected.result.test(result) : expected.test(refusal);
+    const left = readdirSync(folder).filter((name) => name.startsWith("cpp-check-"));
+    const ok = caught && !left.length && (plain.status === 0) === passesPlain;
     wrong += ok ? 0 : 1;
+    const text = refusal ? `refused: ${refusal.split("\n")[0]}` : `passed: ${result}`;
     console.log(
-      `::${ok ? "notice" : "error"}::${ok ? "ok" : "WRONG"} ${preset} with ${fault}${sources ? ` in ${sources}` : ""}: CMake alone exit ${plain.status}, check: ${message?.split("\n")[0] ?? "passed"}`,
+      `::${ok ? "notice" : "error"}::${ok ? "ok" : "WRONG"} ${preset} with ${fault}${sources ? ` in ${sources}` : ""}: CMake alone exit ${plain.status}, check ${text}${left.length ? `, left ${left}` : ""}`,
     );
-  } finally {
-    rmSync(folder, { recursive: true, force: true });
-  }
+  });
 }
 process.exitCode = wrong ? 1 : 0;

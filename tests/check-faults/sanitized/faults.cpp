@@ -1,6 +1,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cstdlib>
 #include <limits>
 #include <string_view>
@@ -36,8 +37,15 @@ int child(char const *program) {
 
 int shared = 0;
 
+// A relaxed flag orders both writes in time, but does not synchronise them: TSan finds the race in every run.
 int race() {
-  std::thread other([] { ++shared; });
+  std::atomic<bool> written{false};
+  std::thread other([&written] {
+    ++shared;
+    written.store(true, std::memory_order_relaxed);
+  });
+  while (!written.load(std::memory_order_relaxed))
+    std::this_thread::yield();
   ++shared;
   other.join();
   return 0;

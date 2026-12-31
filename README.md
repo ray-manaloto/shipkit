@@ -271,7 +271,10 @@ Git subprocess time affect this workload. Keep raw traces local.
 ### C++ check
 
 The action `.github/actions/cpp-check` runs one sanitizer or coverage workflow
-preset and refuses a pass that checked nothing. It fails when
+preset and refuses a pass that checked nothing. It protects against mistakes: a
+wrong preset, a switched-off option, skipped tests, files that were not built. It
+does not protect against somebody who hides code on purpose. That is visible in the
+diff, and the result names the known ways. The check fails when
 
 - cmake, ctest, ninja, node, gcovr or gcovr's Python don't come from the mise lock,
 - the preset is missing, fails or runs no test,
@@ -280,31 +283,41 @@ preset and refuses a pass that checked nothing. It fails when
   itself, a script around it does not count,
 - a sanitizer reported a fault although the tests passed, for example in a child
   process whose exit code the test ignores,
+- a sanitizer gets an option that could hide a finding, such as `report_bugs=0`.
+  Known harmless options pass, and those that make it less strict are named in the result,
 - a line is uncovered, or a source file was not built with coverage or has no
   measured line.
 
-The result names what it could not check: tests that were skipped, headers and
-module interfaces without a measured line, sanitizer checks that a preset
-or an ignore list leaves out, files with `no_sanitize`, used suppressions, a leak
-check that is off and tests that start no program of the build.
+The result names what it could not check:
+
+- tests that were skipped, that a filter of the preset leaves out, or that start no
+  program of the build,
+- sanitizer checks that a preset or an ignore list leaves out, options that make a
+  sanitizer less strict, suppressions, and a leak check that is off,
+- files with `no_sanitize` or with sanitizer options of their own,
+- headers and module interfaces without a measured line, files with `#line`, `nodebug`
+  or `no_profile_instrument_function`, `-fdebug-prefix-map`, and files whose lines
+  already ran while building, which counts as covered.
 
 What a preset needs:
 
-- the Ninja generator, `CMAKE_EXPORT_COMPILE_COMMANDS`, one test step and no unity
-  build,
+- the generator `Ninja`, one test step whose output is not hidden by `quiet` or
+  `debug`, and for coverage no unity build,
 - for coverage, the gcov tool in the cache variable `COVERAGE_COMMAND`, a new build
   folder and an empty `CMAKE_CXX_COMPILER_LAUNCHER`,
 - `$penv{ASAN_OPTIONS}` at the end of its own `ASAN_OPTIONS`, and the same for
   `UBSAN_OPTIONS` and `TSAN_OPTIONS`.
 
-Markers in the source, a `gcovr.cfg`, prefix maps and `no_profile_instrument_function`
-in the checked folders cannot hide a line. Gaps that remain:
+Markers in the source, a `gcovr.cfg`, `-ffile-prefix-map`, `-fprofile-prefix-map`,
+`-fcoverage-prefix-map` and `no_profile_instrument_function` in the checked folders
+cannot hide a line. Gaps that remain:
 
 - Coverage measures only code that the compiler emits. An inline function or template
   in a header that nobody uses has no line in the report.
 - A macro from outside the repository can still hide a function from the coverage.
-- GCC's UBSan writes only to stderr when it is combined with ASan. The check misses
-  its report when a test drops both the output and the exit code of a child process.
+- The check misses a report from a child process when the test drops its output and
+  its exit code, and either gives it an empty environment or uses GCC's UBSan together
+  with ASan, which writes only to stderr.
 
 The workflow `check-faults.yml` plants such faults daily and whenever the check,
 the presets or the pinned tools change. To run it here:

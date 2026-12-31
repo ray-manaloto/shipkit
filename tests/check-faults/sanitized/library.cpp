@@ -13,3 +13,7 @@ int known_leak() {
   lost = nullptr;
   return lost == nullptr ? 0 : 1;
 }
+
+#ifdef PLANT_OPTIONS
+extern "C" char const *__asan_default_options() { return "detect_leaks=0"; }
+#endif

@@ -1,26 +1,45 @@
 // The parts that need no compiler. tests/check-faults plants real faults for the rest.
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import {
   check,
+  checkNinja,
+  counts,
   covered,
   findings,
   finish,
   interpreter,
   leakCheckOff,
+  logOf,
   replacesReports,
   sanitizers,
   startedBy,
   testStep,
   toolPath,
+  weaker,
 } from "./check.mjs";
 
-const folder = () => mkdtempSync(join(tmpdir(), "cpp-check-test-"));
-function program(path) {
-  writeFileSync(path, "#!/bin/sh\n");
+const all = mkdtempSync(join(tmpdir(), "cpp-check-test-"));
+after(() => rmSync(all, { recursive: true, force: true }));
+const folder = () => mkdtempSync(join(all, "x-"));
+function program(path, text = "") {
+  writeFileSync(path, `#!/bin/sh\n${text}\n`);
   chmodSync(path, 0o755);
   return path;
 }
@@ -75,7 +94,10 @@ test("the test step names the build folder and the tests that passed", () => {
     build: "/b/x y",
     passed: new Set(["a b"]),
     others: ["c"],
+    names: ["a b", "c"],
   });
+  const twin = "2/2 Test #2: a b ...........***Skipped   0.00 sec";
+  assert.deepEqual(testStep(workflow(ctest(PASSED, twin))).others, ["a b"]);
   // A test that passes on its second try counts as passed, a nested project in the build step does not count.
   const again = "    Test #1: a b ...........***Failed    0.01 sec\n";
   const nested = [
@@ -169,6 +191,7 @@ test("a test may add to the sanitizer options, not replace them", () => {
     "TSAN_OPTIONS=set:halt_on_error=1",
     "UBSAN_OPTIONS=unset:",
     "LSAN_OPTIONS=log_path=/x",
+    "--unset=ASAN_OPTIONS",
     "ASAN_OPTIONS=string_append::log_path=/x",
   ])
     assert.equal(replacesReports(word), true, word);
@@ -179,6 +202,59 @@ test("a test may add to the sanitizer options, not replace them", () => {
     "/b/t",
   ])
     assert.equal(replacesReports(word), false, word);
+});
+
+test("an unknown sanitizer option is refused, a weaker one is named", () => {
+  for (const text of [
+    "TSAN_OPTIONS=report_bugs=0:log_path=/x",
+    "LSAN_OPTIONS=print_suppressions=0",
+    "ASAN_OPTIONS=string_append::include=/x",
+  ])
+    assert.throws(() => weaker([text]), /could hide a finding/, text);
+  assert.deepEqual(
+    weaker([
+      "ASAN_OPTIONS=halt_on_error=1:detect_leaks=0:strict_string_checks=1 check_initialization_order=0,log_path='/a b:c'",
+      "TSAN_OPTIONS=path_list_prepend:suppressions=/x",
+      "UBSAN_OPTIONS=print_stacktrace=1:suppressions=/x",
+      "LSAN_OPTIONS=",
+      "TSAN_OPTIONS=print_suppressions=1",
+    ]),
+    ["check_initialization_order=0", "UBSan suppressions"],
+  );
+});
+
+test("a unity file counts, an assembly file and a file from elsewhere do not", () => {
+  const tracked = new Set(["a.cpp", "a.s", "m.cppm"]);
+  const names = ["a.cpp", "a.s", "m.cppm", "b.cpp", "b/CMakeFiles/x.dir/Unity/unity_0_cxx.cxx"];
+  assert.deepEqual(
+    names.filter((name) => counts(name, tracked)),
+    [names[0], names[2], names[4]],
+  );
+});
+
+test("only Ninja from the lock and the log of this run count", () => {
+  const build = folder();
+  const ninja = program(join(folder(), "ninja"));
+  const cache = (generator, path) =>
+    writeFileSync(
+      join(build, "CMakeCache.txt"),
+      `CMAKE_GENERATOR:INTERNAL=${generator}\nCMAKE_MAKE_PROGRAM:FILEPATH=${path}\n`,
+    );
+  const pinned = () => ninja;
+  cache("Ninja", ninja);
+  checkNinja(build, { PATH: "" }, pinned);
+  cache("Ninja Multi-Config", ninja);
+  assert.throws(() => checkNinja(build, {}, pinned), /builds with Ninja Multi-Config, not/);
+  cache("Ninja", program(join(folder(), "ninja")));
+  assert.throws(() => checkNinja(build, {}, pinned), /ninja comes from .*, not from the mise lock/);
+
+  assert.throws(() => logOf(build, 0), /left no log of this run/);
+  mkdirSync(join(build, "Testing", "Temporary"), { recursive: true });
+  const log = join(build, "Testing", "Temporary", "LastTest.log");
+  writeFileSync(log, "text");
+  utimesSync(log, 1000, 1000);
+  assert.equal(logOf(build, 1_000_900), "text");
+  assert.throws(() => logOf(build, 1_001_000), /left no log of this run/);
 });
 
 test("the result says when no leak check ran", () => {
@@ -206,10 +282,10 @@ test("coverage compares counts, and every source file has to be built", () => {
   assert.throws(() => covered(more, new Set(more), full), /no measured line in src\/b\.cpp$/);
 });
 
-test("unusable inputs are refused before anything runs", () => {
-  assert.throws(() => check({ KIND: "msan", PRESET: "a" }), /unknown check "msan"/);
+test("unusable inputs are refused before anything runs", async () => {
+  await assert.rejects(check({ KIND: "msan", PRESET: "a" }), /unknown check "msan"/);
   for (const PRESET of ["", undefined, "--fresh", "../a", "a b"])
-    assert.throws(() => check({ KIND: "asan", PRESET }), /is no preset name/);
+    await assert.rejects(check({ KIND: "asan", PRESET }), /is no preset name/);
 });
 
 const done = (over = {}) => ({
@@ -231,6 +307,11 @@ test("the last job shows every result and every reason", () => {
     "- tsan, not checked: no threads",
     "- coverage `gcc`: 12 lines, all covered",
   ]);
+});
+
+test("a reason beside a list explains what is left out", () => {
+  const lines = finish(done({ reasons: { tsan: "no threads", asan: "no AppleClang" } }));
+  assert.equal(lines[2], "- asan, left out: no AppleClang");
 });
 
 test("the last job refuses an empty list without a reason", () => {
@@ -261,4 +342,99 @@ test("the last job refuses a list that is no list of names", () => {
     );
   const twice = { ...done().lists, asan: '["gcc","gcc"]' };
   assert.throws(() => finish(done({ lists: twice })), /asan names a preset twice/);
+});
+
+const index = join(import.meta.dirname, "index.mjs");
+const start = (args, env) =>
+  spawnSync(process.execPath, [index, ...args], { env, encoding: "utf8", timeout: 20_000 });
+
+// Tools that only say their name. Text for one of them replaces it.
+function stubs(texts = {}) {
+  const bin = folder();
+  for (const name of ["cmake", "ctest", "ninja", "gcovr"])
+    program(join(bin, name), texts[name] ?? `echo ${name}`);
+  if (texts.node) program(join(bin, "node"), texts.node);
+  else symlinkSync(process.execPath, join(bin, "node"));
+  program(join(bin, "mise"), `[ "$1" = where ] && echo "${bin}/python" || echo "${bin}/$2"`);
+  return { PATH: `${bin}:/usr/bin:/bin`, RUNNER_TEMP: folder(), KIND: "asan", PRESET: "a" };
+}
+
+test("a refusal ends with exit code 1, one annotation and no folder", () => {
+  const cases = [
+    [{ ...stubs(), KIND: "msan" }, 'unknown check "msan"'],
+    [stubs({ cmake: "[ $1 = --version ] || exit 3" }), "the workflow preset a failed"],
+    [stubs({ node: "echo v1" }), "this script runs in "],
+    [{ ...stubs(), KIND: "coverage" }, "gcovr runs in "],
+  ];
+  for (const [env, text] of cases) {
+    const run = start([], env);
+    assert.equal(run.status, 1, run.stdout + run.stderr);
+    const annotations = run.stdout.split("\n").filter((line) => line.startsWith("::error"));
+    assert.equal(annotations.length, 1, run.stdout);
+    assert.ok(annotations[0].startsWith(`::error title=C++ check::${text}`), annotations[0]);
+    assert.deepEqual(readdirSync(env.RUNNER_TEMP), []);
+  }
+});
+
+test("an interrupt ends the workflow and leaves no folder", async () => {
+  for (const [signal, code] of [
+    ["SIGINT", 130],
+    ["SIGTERM", 143],
+  ]) {
+    const env = stubs({ cmake: "[ $1 = --version ] || { echo pid $$ && exec sleep 60; }" });
+    const child = spawn(process.execPath, [index], { env, stdio: ["ignore", "pipe", "inherit"] });
+    let output = "";
+    for await (const chunk of child.stdout) {
+      output += chunk;
+      if (/^pid \d+$/m.test(output)) break;
+    }
+    assert.equal(readdirSync(env.RUNNER_TEMP).length, 1);
+    child.kill(signal);
+    assert.deepEqual(child.exitCode === null ? await once(child, "exit") : [code, null], [
+      code,
+      null,
+    ]);
+    assert.deepEqual(readdirSync(env.RUNNER_TEMP), []);
+    const pid = Number(/^pid (\d+)$/m.exec(output)[1]);
+    let isAlive = true;
+    for (let i = 0; i < 50 && isAlive; ++i) {
+      const state = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], {
+        encoding: "utf8",
+      }).stdout;
+      isAlive = state.trim() !== "" && !state.startsWith("Z");
+      if (isAlive) await new Promise((done) => setTimeout(done, 100));
+    }
+    assert.equal(isAlive, false);
+  }
+});
+
+test("the last job reads lists, reasons, jobs and results from its environment", () => {
+  const results = folder();
+  const summary = join(folder(), "summary.md");
+  const env = {
+    PATH: process.env.PATH,
+    RESULTS: results,
+    GITHUB_STEP_SUMMARY: summary,
+    LIST_ASAN: '["gcc"]',
+    LIST_TSAN: "[]",
+    LIST_COVERAGE: "[]",
+    NONE_TSAN: "no threads",
+    NONE_COVERAGE: "see #1",
+    JOB_ASAN: "success",
+    JOB_TSAN: "skipped",
+    JOB_COVERAGE: "skipped",
+  };
+  const file = join(results, "asan-gcc.json");
+  writeFileSync(file, JSON.stringify({ kind: "asan", preset: "gcc", result: "ok" }));
+  const run = start(["finish"], env);
+  const text =
+    "- asan `gcc`: ok\n- tsan, not checked: no threads\n- coverage, not checked: see #1\n";
+  assert.deepEqual([run.status, run.stdout, readFileSync(summary, "utf8")], [0, text, text]);
+  assert.equal(start(["finish"], { ...env, JOB_ASAN: "failure" }).status, 1);
+  for (const broken of ['{"kind":', "null"]) {
+    writeFileSync(file, broken);
+    const bad = start(["finish"], env);
+    assert.equal(bad.status, 1);
+    assert.match(bad.stdout, /^::error title=C\+\+ check::asan-gcc\.json holds no result$/m);
+  }
 });

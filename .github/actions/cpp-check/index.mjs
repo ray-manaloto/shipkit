@@ -21,7 +21,14 @@ try {
     const names = existsSync(env.RESULTS) ? readdirSync(env.RESULTS, { recursive: true }) : [];
     const results = names
       .filter((name) => name.endsWith(".json"))
-      .map((name) => JSON.parse(readFileSync(join(env.RESULTS, name), "utf8")));
+      .map((name) => {
+        let result;
+        try {
+          result = JSON.parse(readFileSync(join(env.RESULTS, name), "utf8"));
+        } catch {}
+        if (!result) throw new Refused(`${name} holds no result`);
+        return result;
+      });
     summary = finish({
       lists: byKind("LIST"),
       reasons: byKind("NONE"),
@@ -30,7 +37,7 @@ try {
     });
   } else {
     const { KIND: kind, PRESET: preset } = env;
-    const result = check(env);
+    const result = await check(env);
     // One folder per check: a job can run several. The path is the one inside a container job.
     const folder = join(env.RUNNER_TEMP, "cpp-check-result", `${kind}-${preset}`);
     mkdirSync(folder, { recursive: true });

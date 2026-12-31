@@ -12,6 +12,10 @@ inputs:
     description: Folders whose C++ files must be fully covered
     required: false
     default: src include
+  working-directory:
+    description: The folder with CMakePresets.json
+    required: false
+    default: .
 outputs:
   result:
     description: Folder with the result of this check, written only when it passed
@@ -26,6 +30,7 @@ runs:
     - name: Run the check
       id: check
       shell: bash
+      working-directory: ${{ inputs.working-directory }}
       env:
         KIND: ${{ inputs.kind }}
         PRESET: ${{ inputs.preset }}

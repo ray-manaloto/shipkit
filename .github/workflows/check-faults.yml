@@ -84,6 +84,39 @@ jobs:
           CXX: ${{ matrix.cxx }}
           GCOV: ${{ matrix.gcov }}
         run: node tests/check-faults/faults.mjs
+      # The same once through the action: a good project passes, a data race makes the step red.
+      - name: Let the action check a good project
+        id: good
+        uses: $/.github/actions/cpp-check
+        env:
+          CXX: ${{ matrix.cxx }}
+          FAULT: none
+          FAULTS_BUILD: ${{ runner.temp }}/action-good
+        with:
+          kind: tsan
+          preset: tsan
+          working-directory: tests/check-faults
+      - name: Let the action refuse a data race
+        id: race
+        continue-on-error: true
+        uses: $/.github/actions/cpp-check
+        env:
+          CXX: ${{ matrix.cxx }}
+          FAULT: race
+          FAULTS_BUILD: ${{ runner.temp }}/action-race
+        with:
+          kind: tsan
+          preset: tsan
+          working-directory: tests/check-faults
+      - name: Compare both endings
+        env:
+          GOOD: ${{ steps.good.outputs.result }}
+          RACE: ${{ steps.race.outcome }}
+          RACE_RESULT: ${{ steps.race.outputs.result }}
+        run: |
+          cat "${GOOD}/tsan-tsan.json"
+          echo "The step with the data race ended as ${RACE}"
+          [[ "${RACE}" == failure && -z "${RACE_RESULT}" ]]
 
   macos:
     name: Planted faults (AppleClang)
@@ -109,3 +142,36 @@ jobs:
           CXX: /usr/bin/clang++
           GCOV: xcrun llvm-cov gcov
         run: node tests/check-faults/faults.mjs
+      # The same once through the action: a good project passes, a data race makes the step red.
+      - name: Let the action check a good project
+        id: good
+        uses: $/.github/actions/cpp-check
+        env:
+          CXX: /usr/bin/clang++
+          FAULT: none
+          FAULTS_BUILD: ${{ runner.temp }}/action-good
+        with:
+          kind: tsan
+          preset: tsan
+          working-directory: tests/check-faults
+      - name: Let the action refuse a data race
+        id: race
+        continue-on-error: true
+        uses: $/.github/actions/cpp-check
+        env:
+          CXX: /usr/bin/clang++
+          FAULT: race
+          FAULTS_BUILD: ${{ runner.temp }}/action-race
+        with:
+          kind: tsan
+          preset: tsan
+          working-directory: tests/check-faults
+      - name: Compare both endings
+        env:
+          GOOD: ${{ steps.good.outputs.result }}
+          RACE: ${{ steps.race.outcome }}
+          RACE_RESULT: ${{ steps.race.outputs.result }}
+        run: |
+          cat "${GOOD}/tsan-tsan.json"
+          echo "The step with the data race ended as ${RACE}"
+          [[ "${RACE}" == failure && -z "${RACE_RESULT}" ]]
