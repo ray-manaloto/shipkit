@@ -894,6 +894,19 @@ auto preflight_retirement(GitClient const &git, ProcessRunner &runner,
     }
   }
   if (!force) {
+    // Git keeps the stash and the start of such an operation only in this folder.
+    for (std::string const state :
+         {"MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD",
+          "sequencer", "BISECT_LOG", "MERGE_AUTOSTASH"}) {
+      if (std::filesystem::exists(std::filesystem::path(*admin) / state, ec) || ec
+          || (state == "MERGE_AUTOSTASH" // With reftable, it is not a file.
+              && git.run_raw({"rev-parse", "-q", "--verify", state}, {}, root).exit_code != 1)) {
+        return err(ExitCode::refused, root.string() + " is in the middle of a Git operation ("
+                                        + state
+                                        + "). Finish or abort it, see git status there. git merge "
+                                          "--abort ends a merge, --quit one with --squash");
+      }
+    }
     auto dirty = git.git(
       {"status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"}, {}, root);
     if (!dirty) {
@@ -954,7 +967,7 @@ auto tracked_planning_files(GitClient const &git, std::filesystem::path const &r
 } // namespace
 
 auto GitClient::worktree_remove(std::filesystem::path const &wt_dir, bool force,
-                                std::ostream *land_output, bool force_live_tabs,
+                                std::ostream *land_output,
                                 std::function<Result<void>()> const &verify,
                                 std::optional<std::filesystem::path> const &plan_archive,
                                 bool refuse_tracked,
@@ -997,14 +1010,14 @@ auto GitClient::worktree_remove(std::filesystem::path const &wt_dir, bool force,
     return verify ? verify() : Result<void>{};
   };
   if (plan_archive) {
-    // The guard runs these checks only before it closes tabs. Run them here in any case, because a
-    // refusal must not leave a saved plan, and before the scan, because they can take a while.
+    // The guard runs these checks only before it closes the landing tab. Run them here in any
+    // case, because a refusal must not leave a saved plan, and before the scan, because they can
+    // take a while.
     if (auto ready = preflight(); !ready) {
       return std::unexpected(ready.error());
     }
   }
-  if (auto guard = guard_worktree_removal(runner_, wt_dir, land_output, force_live_tabs, preflight);
-      !guard) {
+  if (auto guard = guard_worktree_removal(runner_, wt_dir, land_output, preflight); !guard) {
     return std::unexpected(guard.error());
   }
   // A branch can move while we scan or retire tabs.
@@ -1021,11 +1034,11 @@ auto GitClient::worktree_remove(std::filesystem::path const &wt_dir, bool force,
     if (auto saved = util::save_plans(wt_dir, *plan_archive, *tracked, saved_plans); !saved) {
       return refuse_plans(saved.error());
     }
-    // The branch and the plans can also change while we save.
-    if (verify) {
-      if (auto ready = verify(); !ready) {
-        return refuse(ready.error());
-      }
+    // The worktree, the branch and the plans can also change while we save.
+    auto ready = preflight_retirement(*this, runner_, wt_dir, force);
+    ready = ready && verify ? verify() : ready;
+    if (!ready) {
+      return refuse(ready.error());
     }
     if (auto same = util::plans_are_saved(wt_dir, *plan_archive, *tracked); !same) {
       return refuse_plans(same.error());

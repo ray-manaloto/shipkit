@@ -2,12 +2,7 @@
 
 #include <glaze/glaze.hpp>
 #include <optional>
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#include <cerrno>
-#include <sstream>
-#include <iostream>
+#include <ostream>
 #include <algorithm>
 #include <string>
 #include <unordered_set>
@@ -116,29 +111,6 @@ auto list_terminals(ProcessRunner &runner) -> Result<std::vector<HerdrTerminal>>
     out.push_back(std::move(row));
   }
   return out;
-}
-
-auto append_retirement_log(std::filesystem::path const &path, std::string_view data) -> bool {
-  int fd =
-    open(path.c_str(), O_APPEND | O_CREAT | O_WRONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
-  if (fd < 0) {
-    return false;
-  }
-  struct stat info{};
-  bool ok = fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_uid == geteuid()
-            && info.st_nlink == 1 && fchmod(fd, 0600) == 0;
-  while (ok && !data.empty()) {
-    auto count = write(fd, data.data(), data.size());
-    if (count < 0 && errno == EINTR) {
-      continue;
-    }
-    ok = count > 0;
-    if (ok) {
-      data.remove_prefix(static_cast<std::size_t>(count));
-    }
-  }
-  ok = ok && fsync(fd) == 0;
-  return close(fd) == 0 && ok;
 }
 
 auto close_terminal(ProcessRunner &runner, std::string_view address) -> std::optional<std::string> {
@@ -283,14 +255,14 @@ auto scan_live_agents(ProcessRunner &runner, std::filesystem::path const &root, 
 }
 
 auto guard_worktree_removal(ProcessRunner &runner, std::filesystem::path const &root,
-                            std::ostream *land_output, bool force_live_tabs,
+                            std::ostream *land_output,
                             std::function<Result<void>()> const &preflight) -> Result<void> {
   auto scan = scan_live_agents(runner, root, land_output != nullptr);
-  auto rescan_after_close = [&](bool allow_self) {
+  auto rescan_after_close = [&] {
     // Herdr can finish removing a terminal before the OS reaps its agent.
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{3};
     for (;;) {
-      auto next = scan_live_agents(runner, root, allow_self);
+      auto next = scan_live_agents(runner, root, false);
       if (next.problems.size() != next.native_occupants
           || (next.native_occupants == 0 && next.occupied.empty())
           || std::chrono::steady_clock::now() >= deadline) {
@@ -299,75 +271,6 @@ auto guard_worktree_removal(ProcessRunner &runner, std::filesystem::path const &
       std::this_thread::sleep_for(std::chrono::milliseconds{100});
     }
   };
-  if (force_live_tabs && !scan.occupied.empty() && scan.problems.empty()) {
-    auto caller =
-      util::getenv_opt("HC_TERMINAL_ID").value_or(util::getenv_opt("HERDR_TERMINAL").value_or(""));
-    if (std::ranges::any_of(scan.occupied,
-                            [&](auto const &tab) { return tab.address == caller; })) {
-      return err(
-        ExitCode::refused,
-        "cannot force removal from an occupied calling tab; land it or run from another terminal");
-    }
-    auto state = util::getenv_opt("XDG_STATE_HOME");
-    auto home = util::getenv_opt("HOME");
-    if (!state && !home) {
-      return err(ExitCode::refused, "cannot locate landing log directory");
-    }
-    auto dir =
-      (state ? std::filesystem::path(*state) : std::filesystem::path(*home) / ".local/state")
-      / "shipkit/land";
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    if (ec) {
-      return err(ExitCode::refused, "cannot create landing log directory");
-    }
-    std::ostringstream log;
-    for (const auto &tab : scan.occupied) {
-      if (!home) {
-        return err(ExitCode::refused, "cannot resolve resume ID for " + tab.label);
-      }
-      ProcessSpec resolve;
-      resolve.cwd = *home;
-      resolve.unset_env = {"VIRTUAL_ENV", "DOTFILES_DOCTOR_SCOPE", "MISE_PROJECT_ROOT",
-                           "MISE_CONFIG_ROOT"};
-      resolve.argv = {"mise", "-C", *home, "run", "-q", "roll:session", tab.address};
-      resolve.timeout = std::chrono::seconds{30};
-      auto result = runner.run(resolve);
-      auto const resume_id = util::trim(result.stdout_str);
-      if (result.exit_code != 0 || result.timed_out || resume_id.empty() || resume_id.front() == '-'
-          || resume_id.size() > 128
-          || resume_id.find_first_not_of(
-               "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-")
-               != std::string::npos) {
-        return err(ExitCode::refused, "cannot capture resume ID for " + tab.label);
-      }
-      log << root.string() << " " << tab.label << " resume " << resume_id << '\n';
-    }
-    if (preflight) {
-      if (auto ready = preflight(); !ready) {
-        return ready;
-      }
-    }
-    auto log_path = dir / "retired-tabs.log";
-    if (!append_retirement_log(log_path, log.str())) {
-      return err(ExitCode::refused, "cannot persist tab resume IDs; worktree retained");
-    }
-    std::cerr << "Resume IDs saved in " << log_path << '\n';
-    for (const auto &tab : scan.occupied) {
-      std::cerr << "WARNING: stopping " << tab.label << '\n';
-      ProcessSpec interrupt;
-      interrupt.argv = {"hc", "interrupt", tab.address};
-      interrupt.timeout = std::chrono::seconds{30};
-      auto result = runner.run(interrupt);
-      if (result.exit_code != 0 || result.timed_out) {
-        return err(ExitCode::refused, "could not interrupt " + tab.label);
-      }
-      if (auto error = close_terminal(runner, tab.address)) {
-        return err(ExitCode::refused, *error);
-      }
-    }
-    scan = rescan_after_close(land_output != nullptr);
-  }
   for (const auto &tab : scan.occupied) {
     scan.problems.push_back(tab.label);
   }
@@ -388,14 +291,17 @@ auto guard_worktree_removal(ProcessRunner &runner, std::filesystem::path const &
       return err(ExitCode::refused, *failure + "; worktree retained");
     }
     // A successful terminal command does not establish that its agent exited.
-    scan = rescan_after_close(false);
+    scan = rescan_after_close();
     for (const auto &tab : scan.occupied) {
       scan.problems.push_back(tab.label);
     }
   }
   if (!scan.problems.empty()) {
     return err(ExitCode::refused,
-               "live-agent scan: " + util::join(scan.problems, ", ") + "; worktree retained");
+               "live-agent scan: " + util::join(scan.problems, ", ") + "; worktree retained"
+                 + (scan.occupied.empty()
+                      ? ""
+                      : ". End each named agent in its tab, then run the command again"));
   }
   return {};
 }
