@@ -986,9 +986,11 @@ auto GitHubClient::find_disabled_workflow_blockers(std::string_view repo, GitCli
 
 auto GitHubClient::fetch_check_runs(std::string_view repo, std::string_view head_sha) const
   -> Result<std::vector<CheckRun>> {
+  // By default GitHub leaves out a run that a rerun replaced, so a skipped rerun would hide a
+  // failure.
   auto out = gh_retry({"api", "--paginate", "--slurp",
                        "repos/" + std::string(repo) + "/commits/" + std::string(head_sha)
-                         + "/check-runs?per_page=100"});
+                         + "/check-runs?per_page=100&filter=all"});
   if (!out.has_value()) {
     return std::unexpected(out.error());
   }

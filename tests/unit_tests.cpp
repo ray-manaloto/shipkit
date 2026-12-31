@@ -2206,11 +2206,18 @@ jobs:
     for (auto const &row : cases) {
       write_file(repo / ".shipkit.toml", "[ship]\n" + row.setting);
       std::string runs;
+      std::string latest; // GitHub leaves out replaced runs unless it is asked for all.
+      Names seen;
       for (auto const &run : row.runs) {
-        runs +=
-          std::format(R"({}{{"name":"{}","status":"{}","conclusion":{}}})", runs.empty() ? "" : ",",
-                      run.name, run.conclusion.empty() ? "in_progress" : "completed",
+        auto const json =
+          std::format(R"({{"name":"{}","status":"{}","conclusion":{}}})", run.name,
+                      run.conclusion.empty() ? "in_progress" : "completed",
                       run.conclusion.empty() ? "null" : "\"" + run.conclusion + "\"");
+        runs += (runs.empty() ? "" : ",") + json;
+        if (!std::ranges::contains(seen, run.name)) {
+          seen.push_back(run.name);
+          latest += (latest.empty() ? "" : ",") + json;
+        }
       }
       MockRunner runner;
       runner.fake_now = std::chrono::steady_clock::time_point{};
@@ -2236,7 +2243,8 @@ jobs:
             "", false};
         }
         if (args.contains("/check-runs")) {
-          return {0, R"({"check_runs":[)" + runs + "]}", "", false};
+          return {0, R"({"check_runs":[)" + (args.contains("filter=all") ? runs : latest) + "]}",
+                  "", false};
         }
         return {0, "[]", "", false};
       };
