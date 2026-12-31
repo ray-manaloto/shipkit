@@ -196,7 +196,7 @@
     },
     {
       "name": "appleclang-tsan",
-      "$comment": "The tests take 50 minutes on a hosted runner. CTest stops them after 25 by default.",
+      "$comment": "The tests take 50 minutes on a hosted runner. The limit only ends a run that hangs.",
       "configurePreset": "appleclang-tsan",
       "inherits": "checks-tsan",
       "execution": {

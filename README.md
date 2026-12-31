@@ -278,8 +278,8 @@ same sanitizer. A coverage workflow leaves the raw counters in its build folder.
 `COVERAGE_COMMAND` in the CMake cache names the matching gcov tool.
 
 Two of the AppleClang workflows are for local use only. With `appleclang-tsan` the
-tests take 50 minutes on a hosted runner. With `appleclang-asan` a `git` process
-sometimes ends with SIGKILL during the tests, cause unknown (#133).
+tests take 50 minutes on a hosted runner. With `appleclang-asan` the
+tests fail in some runs, cause unknown (#133).
 
 ### Build metrics
 
