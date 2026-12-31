@@ -191,6 +191,12 @@ auto parse_toml_string_array(std::string_view raw) -> std::optional<std::vector<
       items.push_back(std::move(*parsed));
     }
     ++i;
+    while (i < inner.size() && std::isspace(static_cast<unsigned char>(inner[i])) != 0) {
+      ++i;
+    }
+    if (i < inner.size() && inner[i] != ',') {
+      return std::nullopt;
+    }
   }
   return items;
 }
@@ -280,7 +286,9 @@ auto load_repo_config(std::filesystem::path const &repo_root) -> Result<ShipConf
       if (key == "required_checks") {
         auto arr = parse_toml_string_array(val_buf);
         if (!arr.has_value()) {
-          return err(ExitCode::refused, path.string() + ": invalid required_checks array");
+          return err(ExitCode::refused,
+                     path.string()
+                       + ": required_checks must be an array of check names, separated by commas");
         }
         cfg.required_checks = std::move(*arr);
       } else if (key == "allow_skipped_checks") {
@@ -288,7 +296,8 @@ auto load_repo_config(std::filesystem::path const &repo_root) -> Result<ShipConf
         if (!names.has_value() && val_buf != "true" && val_buf != "false") {
           return err(ExitCode::refused,
                      path.string()
-                       + ": allow_skipped_checks must be true, false or an array of check names");
+                       + ": allow_skipped_checks must be true, false or an array of check names, "
+                         "separated by commas");
         }
         cfg.allow_skipped_checks = val_buf == "true";
         cfg.allowed_skips = std::move(names).value_or(std::vector<std::string>{});

@@ -993,6 +993,18 @@ required_checks = [
       write_file(tmp.path / ".shipkit.toml", "[ship]\nallow_skipped_checks = " + wrong + "\n");
       expect(!shipkit::load_repo_config(tmp.path).has_value()) << wrong;
     }
+    // A missing comma is no valid TOML, on one line, over several lines and without a space.
+    for (std::string const key : {"required_checks", "allow_skipped_checks"}) {
+      for (std::string const wrong :
+           {"['ci' \"deploy\"]", "[\n  'ci',\n  'deploy' # comment\n  'bot',\n]",
+            "['ci''deploy']"}) {
+        write_file(tmp.path / ".shipkit.toml", "[ship]\n" + key + " = " + wrong + "\n");
+        auto const refused = shipkit::load_repo_config(tmp.path);
+        expect(!refused.has_value() && refused.error().message.contains(key)
+               && refused.error().message.contains("separated by commas"))
+          << key << wrong;
+      }
+    }
 
     write_file(tmp.path / ".shipkit.toml", "[ship]\nunknown_key = true\n");
     auto bad_key = shipkit::load_repo_config(tmp.path);
@@ -2284,6 +2296,13 @@ jobs:
        {{"build", ""}, {"tests", "success", true}, {"build", "failure", true}},
        waits,
        {"required 0/1 complete, no check run yet: tests\n"},
+       {}},
+      // The same beside a skip, which makes shipkit read the replaced attempts.
+      {"required_checks = [\"lint\", \"tests\"]\nallow_skipped_checks = [\"lint\"]\n",
+       {{"lint", "skipped"}, {"tests", "success", true}},
+       waits,
+       {"required 1/2 complete, skipped or neutral, allowed: lint (skipped)"
+        ", no check run yet: tests\n"},
        {}},
       {"required_checks = [\"tests\"]\n",
        {{"build", ""}, {"tests", "failure", true}},
@@ -4492,6 +4511,15 @@ jobs:
       auto const slug = where.filename().string();
       expect(fs::exists(where) && failed("wt/" + slug)) << slug;
     }
+    expect(!res.has_value() && !res.error().message.contains("stashes"));
+    // The next run fails at the same worktrees. Unreadable stashes are named beside that.
+    write_file(main_repo / ".git" / "refs" / "stash", "garbage\n");
+    auto const both = shipkit::run_worktree_audit(
+      runner, {main_repo, std::nullopt, true, false, 3.0}, out, err_out);
+    fs::remove(main_repo / ".git" / "refs" / "stash");
+    expect(!both.has_value() && both.error().code == shipkit::ExitCode::check_failed
+           && both.error().message.contains("one or more removals failed")
+           && both.error().message.contains("cannot read the stashes"));
     // Only the new plan came in. Nothing of a refused worktree did, and nothing was changed.
     auto plans_after = snapshot(plans);
     std::erase_if(plans_after,
