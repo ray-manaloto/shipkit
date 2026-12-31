@@ -680,10 +680,12 @@ auto list_lost_commits(GitClient const &git, Tips const &tips, bool force, Workt
     return {};
   }
   range.emplace_back("--not");
-  for (auto const *others : {"--branches", "--remotes"}) {
-    range.insert(range.end(), gone.begin(), gone.end());
-    range.emplace_back(others);
+  range.insert(range.end(), gone.begin(), gone.end());
+  range.emplace_back("--branches");
+  if (!gone.empty()) {
+    range.insert(range.end(), gone.begin() + 1, gone.end()); // A remote can have the same name.
   }
+  range.emplace_back("--remotes");
   auto const count = git.rev_list_count(range);
   if (!count) {
     return std::unexpected(count.error());
@@ -737,9 +739,10 @@ auto no_worktree(GitClient const &git, std::string const &branch,
       }
     }
   }
-  message += tip->empty() ? ". There is no branch " + branch
-                          : ". The branch and its commits are still there: git log " + branch
-                              + ". When it is merged, delete it with git branch -d " + branch;
+  message += tip->empty()
+               ? ". There is no branch " + branch
+               : ". The branch and its commits are still there: git log refs/heads/" + branch
+                   + ". When it is merged, delete it with git branch -d " + branch;
   return err(ExitCode::refused, message);
 }
 
@@ -1353,8 +1356,9 @@ auto run_worktree_rm(ProcessRunner &runner, WorktreeRmOptions const &opts, std::
   // root, the legacy sibling or `<repo>.worktrees/`). A worktree with a detached HEAD, also during a
   // rebase, has no branch, so it counts when it sits at the computed path.
   auto const trees = main_git.list_worktrees();
-  if (!trees) {
-    return std::unexpected(trees.error());
+  auto const common = main_git.common_dir();
+  if (!trees || !common) {
+    return std::unexpected(!trees ? trees.error() : common.error());
   }
   auto find_tree = [&](auto const &matches) -> WorktreeEntry const * {
     auto const linked = *trees | std::views::drop(1); // The first one is the main checkout.
@@ -1441,12 +1445,11 @@ auto run_worktree_rm(ProcessRunner &runner, WorktreeRmOptions const &opts, std::
   report.removed_worktree = true;
   report.saved_plans = std::move(*rm_res);
   if (!tips.branch.empty()) {
-    // update-ref does not see that another worktree is rebasing or bisecting the branch. Setting the
-    // branch to itself changes nothing, and Git refuses it then. The short name could be a tag.
+    // update-ref does not see that another worktree uses the branch.
     auto const unused =
-      opts.force ? main_git.git({"branch", "--no-track", "-f", branch, "refs/heads/" + branch})
-                 : std::string{};
-    auto const del_res = !unused ? std::unexpected(unused.error())
+      opts.force ? check_land_worktrees(main_git, *common, branch, tips.branch, std::nullopt)
+                 : Result<void>{};
+    auto const del_res = !unused ? unused
                          : opts.force
                            ? main_git.update_ref_delete("refs/heads/" + branch, tips.branch)
                            : main_git.branch_delete(branch, false);

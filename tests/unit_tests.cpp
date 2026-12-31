@@ -4781,8 +4781,16 @@ jobs:
       if (before_log && std::ranges::contains(spec.argv, std::string("--max-count=10"))) {
         std::exchange(before_log, {})();
       }
-      if (before_delete && std::ranges::contains(spec.argv, std::string("update-ref"))) {
+      // A command that writes the branch back has read it before the other process moves it.
+      bool const writes_back = std::ranges::contains(spec.argv, std::string("-f"));
+      if (before_delete
+          && (writes_back || std::ranges::contains(spec.argv, std::string("update-ref")))) {
+        auto command = spec;
+        if (writes_back) {
+          command.argv.back() = git_cmd(runner.real, repo, {"rev-parse", spec.argv.back()});
+        }
         std::exchange(before_delete, {})();
+        return runner.real.run(command);
       }
       return runner.real.run(spec);
     };
@@ -4852,11 +4860,17 @@ jobs:
     refuses("followed", false, {"not fully merged", "The worktree is removed"});
     for (bool const force : {false, true}) {
       refuses("followed", force,
-              {"no worktree of wt/followed found", "git log wt/followed",
+              {"no worktree of wt/followed found", "git log refs/heads/wt/followed",
                "When it is merged, delete it with git branch -d wt/followed"});
     }
     expect(!fs::exists(followed) && has_branch("followed"));
     (void)git(repo, {"config", "--unset", "color.ui"});
+    // A remote called wt has a branch of the same name, so nothing is lost.
+    (void)git(add("held"), {"update-ref", "refs/remotes/wt/held", "wt/held"});
+    {
+      auto const res = remove("held", true);
+      expect(res && res->lost_commit_count == 0) << (res ? out.str() : res.error().message);
+    }
     // A detached worktree whose branch is gone. A longer name is another branch.
     auto const bare_head = add("nobranch");
     auto const last = detach(bare_head, "only.txt");
@@ -4888,7 +4902,7 @@ jobs:
     write_file(ref_file, "");
     for (bool const force : {false, true}) {
       refuses("stray", force,
-              {"no worktree of wt/stray found", stray.string(), "git log wt/stray"});
+              {"no worktree of wt/stray found", stray.string(), "git log refs/heads/wt/stray"});
       refuses("moved", force,
               {moved.string() + " is missing", "git worktree repair <new path>",
                "run git worktree prune", "git branch -d wt/moved"});
@@ -4959,7 +4973,8 @@ jobs:
     (void)git(repo, {"worktree", "add", "-q", "--detach", folder("bisected").string(), "main"});
     {
       auto const res = remove("bisected", true);
-      expect(!res && res.error().message.contains(bisecting.string()))
+      expect(!res
+             && res.error().message.contains("worktrees/bisecting/BISECT_START. The worktree is"))
         << (res ? "removed" : res.error().message);
       expect(has_branch("bisected"));
     }
@@ -4981,7 +4996,8 @@ jobs:
       (void)git(repo, {"update-ref", "refs/heads/wt/late", late});
     };
     auto const res = shipkit::run_worktree_rm(runner, {"late", true, false, repo}, flushed);
-    expect(!res && res.error().message.contains("The worktree is removed"))
+    expect(!res && res.error().message.contains("The worktree is removed")
+           && res.error().message.contains(late))
       << (res ? "removed" : res.error().message);
     expect(seen.contains("deleting wt/late") && seen.contains("late.txt")) << seen;
     expect(git(repo, {"rev-parse", "wt/late"}) == late);

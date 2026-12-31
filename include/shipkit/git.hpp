@@ -137,4 +137,11 @@ private:
   std::optional<std::chrono::steady_clock::time_point> deadline_;
 };
 
+// Refuse when a worktree other than `target` has `branch`, or a rebase or bisect uses it. `target`
+// has to be on `branch` at `head`. Only reads, so it can run directly before `update_ref_delete`.
+[[nodiscard]] auto check_land_worktrees(GitClient const &git, std::filesystem::path const &common,
+                                        std::string const &branch, std::string const &head,
+                                        std::optional<std::filesystem::path> const &target)
+  -> Result<void>;
+
 } // namespace shipkit
