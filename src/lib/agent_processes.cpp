@@ -7,9 +7,12 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
+#include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <sstream>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -20,33 +23,38 @@ namespace shipkit {
 #ifndef __APPLE__
 namespace {
 
-// The kernel sets PF_EXITING (4) before a thread loses its links in /proc.
-auto is_ending(std::filesystem::path const &task) -> bool {
-  std::ifstream file(task / "stat");
-  std::string stat(std::istreambuf_iterator<char>(file), {});
-  std::istringstream fields(stat.substr(stat.rfind(')') + 1));
-  unsigned long flags = 0;
-  fields >> stat >> stat >> stat >> stat >> stat >> stat >> flags;
+// A process is over once its only thread left is exiting (PF_EXITING, 4). Both come from one read,
+// so a thread that starts another one or calls exec meanwhile is not missed.
+auto is_over(std::filesystem::path const &proc) -> bool {
+  std::ifstream file(proc / "stat");
+  std::string stat;
+  std::getline(file, stat, '\0'); // Does not throw when the process is reaped during the read.
+  std::istringstream rest(stat.substr(stat.rfind(')') + 1));
+  std::vector<std::string> const fields(std::istream_iterator<std::string>(rest), {});
   std::error_code ec;
-  return fields ? (flags & 4U) != 0 : !std::filesystem::exists(task, ec) && !ec;
+  return fields.size() > 17
+           ? (std::strtoul(fields[6].c_str(), nullptr, 10) & 4U) != 0 && fields[17] == "1"
+           : !std::filesystem::exists(proc, ec) && !ec;
 }
 
-// Reads a link such as cwd from the first thread that still has it. The main thread may have ended
-// while others go on. Empty when every thread is ending or gone.
+// Reads a link such as cwd from the first thread that has it, because the main thread may have
+// ended before the others. Empty when the process is over.
 auto read_process_link(int pid, std::string const &link) -> Result<std::filesystem::path> {
   auto const proc = std::filesystem::path("/proc") / std::to_string(pid);
-  std::error_code ec, gone;
-  bool ended = true;
-  for (std::filesystem::directory_iterator it(proc / "task", ec), end; ended && !ec && it != end;
-       it.increment(ec)) {
-    auto path = std::filesystem::read_symlink(it->path() / link, gone);
-    if (!gone) {
-      return path;
+  // The threads of an ending process leave one by one. 100 of them took 55 ms at most.
+  for (int tries = 0; tries < 200; ++tries) {
+    std::error_code ec, unread;
+    for (std::filesystem::directory_iterator it(proc / "task", ec), end; !ec && it != end;
+         it.increment(ec)) {
+      auto path = std::filesystem::read_symlink(it->path() / link, unread);
+      if (!unread) {
+        return path;
+      }
     }
-    ended = is_ending(it->path());
-  }
-  if (ended && (!ec || (!std::filesystem::exists(proc, gone) && !gone))) {
-    return std::filesystem::path{};
+    if (is_over(proc)) {
+      return std::filesystem::path{};
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds{5});
   }
   return err(ExitCode::refused, "cannot inspect " + link + " for PID " + std::to_string(pid));
 }

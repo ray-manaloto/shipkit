@@ -6,6 +6,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #ifdef __linux__
+#include <pthread.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #endif
@@ -15,6 +16,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
@@ -694,6 +696,69 @@ suite shipkit_tests = [] {
     std::error_code denied;
     (void)std::filesystem::read_symlink("/proc/1/cwd", denied);
     expect(shipkit::process_cwd(1).has_value() == !denied);
+  };
+
+  "an agent process can end or change its threads while it is read"_test = [] {
+    // Reaped at any moment of the read: its folder or none, never an exception.
+    for (int i = 0; i < 300; ++i) {
+      pid_t const child = ::fork();
+      if (child == 0) {
+        ::_exit(0);
+      }
+      expect(child > 0);
+      if (child < 0) {
+        return;
+      }
+      std::jthread const reaper([child] { (void)::waitpid(child, nullptr, 0); });
+      bool ended = false;
+      while (!ended) {
+        auto const cwd = shipkit::process_cwd(child);
+        expect(cwd.has_value());
+        ended = !cwd || cwd->empty();
+      }
+    }
+
+    // The main thread has ended, and each thread starts the next one and ends. The process never
+    // leaves its folder, so it is found there or refused.
+    TempDir tmp("shipkit-relay");
+    auto const root = std::filesystem::canonical(tmp.path);
+    pid_t const child = ::fork();
+    if (child == 0) {
+      static void *(*relay)(void *) = [](void *left) -> void * {
+        ::usleep(300);
+        auto const next = reinterpret_cast<std::intptr_t>(left) - 1;
+        pthread_t thread{};
+        if (next == 0
+            || ::pthread_create(&thread, nullptr, relay, reinterpret_cast<void *>(next)) != 0) {
+          ::_exit(0);
+        }
+        (void)::pthread_detach(thread);
+        return nullptr;
+      };
+      pthread_t thread{};
+      if (::chdir(root.c_str()) != 0
+          || ::pthread_create(&thread, nullptr, relay, reinterpret_cast<void *>(100'000)) != 0) {
+        ::_exit(1);
+      }
+      (void)::pthread_detach(thread);
+      ::syscall(SYS_exit, 0);
+    }
+    expect(child > 0);
+    if (child < 0) {
+      return;
+    }
+    ::usleep(200'000);
+    int found = 0;
+    int missed = 0;
+    for (int i = 0; i < 3000; ++i) {
+      auto const cwd = shipkit::process_cwd(child);
+      found += cwd && *cwd == root ? 1 : 0;
+      missed += cwd && *cwd != root ? 1 : 0;
+    }
+    expect(found > 0 && missed == 0) << found << "found," << missed << "missed";
+    expect(::waitpid(child, nullptr, WNOHANG) == 0) << "the relay has ended too early";
+    ::kill(child, SIGKILL);
+    (void)::waitpid(child, nullptr, 0);
   };
 #endif
 
