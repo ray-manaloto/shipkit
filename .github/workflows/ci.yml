@@ -184,6 +184,9 @@ jobs:
           export VCPKG_ROOT
           cmake --preset "appleclang-${CHECK}"
           cmake --build --preset "appleclang-${CHECK}"
+          for _ in 1 2 3 4 5 6 7 8 9 10; do
+            UT_RUN="worktree rm and prune recognise legacy layouts with a root set" "build/appleclang-${CHECK}/tests/shipkit-tests" 2>&1 | grep -E "^asserts|failed: " || true
+          done
           ctest --preset "appleclang-${CHECK}" --timeout 4500
       - name: Look at the result
         if: ${{ always() }}

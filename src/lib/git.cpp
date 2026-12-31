@@ -825,7 +825,8 @@ auto preflight_retirement(GitClient const &git, ProcessRunner &runner,
                           std::filesystem::path const &root, bool force) -> Result<void> {
   auto entries = git.list_worktrees();
   if (!entries || entries->empty()) {
-    return err(ExitCode::refused, "cannot list the registered worktrees");
+    return err(ExitCode::refused, "cannot list the registered worktrees: "
+                                    + (entries ? "git names none" : entries.error().message));
   }
   auto match = std::ranges::find_if(*entries, [&](auto const &entry) {
     return util::normalize_path(entry.path) == util::normalize_path(root);
