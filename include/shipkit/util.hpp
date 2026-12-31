@@ -604,4 +604,96 @@ namespace detail {
   return {};
 }
 
+// The plan folders of a worktree, sorted. Nothing else in `.planning` would be saved, so any other
+// entry is an error. Only `.active_plan` may go: the planning tool writes it as a pointer to a plan.
+[[nodiscard]] inline auto list_plans(std::filesystem::path const &worktree)
+  -> std::expected<std::vector<std::filesystem::path>, std::string> {
+  namespace fs = std::filesystem;
+  std::vector<fs::path> plans;
+  auto const planning = worktree / ".planning";
+  std::error_code ec;
+  if (fs::symlink_status(planning, ec).type() == fs::file_type::not_found) {
+    return plans;
+  }
+  std::string const hint =
+    " and would be deleted with the worktree. Move it into a plan folder or remove it";
+  if (!ec && !fs::is_directory(planning, ec) && !ec) {
+    return std::unexpected(planning.string() + ": is not a folder" + hint);
+  }
+  fs::directory_iterator it;
+  if (!ec) {
+    it = fs::directory_iterator(planning, ec);
+  }
+  for (; !ec && it != fs::directory_iterator(); it.increment(ec)) {
+    std::error_code entry_ec;
+    auto const type = it->symlink_status(entry_ec).type();
+    if (entry_ec) {
+      return detail::plan_error(it->path(), "cannot inspect", entry_ec);
+    }
+    if (type == fs::file_type::directory) {
+      plans.push_back(it->path());
+    } else if (it->path().filename() != ".active_plan") {
+      return std::unexpected(it->path().string() + ": is not a plan folder" + hint);
+    }
+  }
+  if (ec) {
+    return detail::plan_error(planning, "cannot list", ec);
+  }
+  std::ranges::sort(plans);
+  return plans;
+}
+
+// Whether every plan of `worktree` can be saved in `archive`. Changes nothing.
+[[nodiscard]] inline auto check_plans(std::filesystem::path const &worktree,
+                                      std::filesystem::path const &archive)
+  -> std::expected<std::vector<std::filesystem::path>, std::string> {
+  auto plans = list_plans(worktree);
+  if (plans) {
+    for (auto const &plan : *plans) {
+      if (auto check = check_plan_save(plan, archive / plan.filename(), worktree); !check) {
+        return std::unexpected(check.error());
+      }
+    }
+  }
+  return plans;
+}
+
+// Save every plan of `worktree` in `archive`, after all of them were checked. Returns the saved
+// folders.
+[[nodiscard]] inline auto save_plans(std::filesystem::path const &worktree,
+                                     std::filesystem::path const &archive)
+  -> std::expected<std::vector<std::filesystem::path>, std::string> {
+  auto plans = check_plans(worktree, archive);
+  if (plans) {
+    for (auto &plan : *plans) {
+      auto dst = archive / plan.filename();
+      if (auto copied = copy_plan_tree(plan, dst); !copied) {
+        return std::unexpected(copied.error());
+      }
+      plan = std::move(dst);
+    }
+  }
+  return plans;
+}
+
+// Whether `archive` holds every plan of `worktree` as it is now.
+[[nodiscard]] inline auto plans_are_saved(std::filesystem::path const &worktree,
+                                          std::filesystem::path const &archive)
+  -> std::expected<void, std::string> {
+  auto const plans = list_plans(worktree);
+  if (!plans) {
+    return std::unexpected(plans.error());
+  }
+  for (auto const &plan : *plans) {
+    auto const saved = detail::plan_is_saved(plan, archive / plan.filename());
+    if (!saved) {
+      return std::unexpected(saved.error());
+    }
+    if (!*saved) {
+      return std::unexpected(plan.string() + ": appeared while the plans were saved");
+    }
+  }
+  return {};
+}
+
 } // namespace shipkit::util

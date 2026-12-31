@@ -1743,7 +1743,7 @@ jobs:
     auto const upstream = tmp.path / "upstream";
     auto const source = tmp.path / "source";
     (void)git_cmd(real, tmp.path, {"init", "-q", "-b", "main", upstream.string()});
-    commit_file(real, upstream, ".gitignore", ".planning/\nmise.local.toml\nscratch/\n");
+    commit_file(real, upstream, ".gitignore", ".planning\nmise.local.toml\nscratch/\n");
     auto const base = git_cmd(real, upstream, {"rev-parse", "HEAD"});
     (void)git_cmd(real, upstream, {"worktree", "add", "-q", "-b", "source", source.string()});
     commit_file(real, source, "squashed.txt");
@@ -1782,6 +1782,16 @@ jobs:
                                    "other plan in main",
                                    "same plan in main",
                                    "off base other plan",
+                                   "loose file",
+                                   "loose link",
+                                   "planning is a file",
+                                   "active plan only",
+                                   "second plan",
+                                   "off base second plan",
+                                   "second plan differs",
+                                   "lock file",
+                                   "edit after the copy",
+                                   "new plan after the copy",
                                    "dirty base",
                                    "base ahead",
                                    "off base",
@@ -1791,7 +1801,8 @@ jobs:
                                    "off base occupied"}) {
       bool const off_base = mode.starts_with("off base");
       bool const success = mode == "success" || mode == "off base" || mode == "off base dirty"
-                           || mode == "same plan in main";
+                           || mode == "same plan in main" || mode == "active plan only"
+                           || mode.ends_with("second plan");
       bool const concurrent_checkout = mode == "checkout at delete" || mode == "restore collision";
       bool const new_owner = mode == "recreated" || mode == "restore collision";
       auto const root = tmp.path / mode;
@@ -1821,6 +1832,27 @@ jobs:
       } else if (mode == "other plan in main" || mode == "off base other plan") {
         write_file(kept_plan, "# older plan\n");
         write_file(kept_plan.parent_path() / "only-here.md", "only copy");
+      }
+      // What else can lie in `.planning`.
+      auto const planning = topic / ".planning";
+      if (mode == "loose file") {
+        write_file(planning / "notes.md", "only copy");
+      } else if (mode == "loose link") {
+        std::filesystem::create_symlink("plan-feat/task_plan.md", planning / "current.md");
+      } else if (mode == "planning is a file") {
+        std::filesystem::rename(planning, topic / "scratch");
+        write_file(planning, "only copy");
+      } else if (mode == "active plan only") {
+        write_file(planning / ".active_plan", "plan-feat\n");
+      } else if (mode.contains("second plan")) {
+        write_file(planning / "plan-second/notes.md", "second");
+        if (mode == "second plan differs") {
+          write_file(local / ".planning/plan-second/notes.md", "older");
+        }
+      } else if (mode == "lock file") {
+        std::filesystem::path const admin =
+          git_cmd(real, topic, {"rev-parse", "--absolute-git-dir"});
+        write_file(admin / "index.lock", "");
       }
       auto const kept_before = snapshot(kept_plan.parent_path().parent_path());
       if (mode == "dirty base") {
@@ -1896,6 +1928,13 @@ jobs:
         if (args[0] == "git" && args.size() >= 5 && args[1] == "-C") {
           // The pull carries a per-command Git configuration override.
           bool const pulling = std::find(args.begin(), args.end(), "pull") != args.end();
+          // Somebody works on the plan between the copy and the removal.
+          if (mode.ends_with("after the copy") && !removed && std::filesystem::exists(kept_plan)) {
+            write_file(topic
+                         / (mode.starts_with("edit") ? ".planning/plan-feat/late.md"
+                                                     : ".planning/plan-late/late.md"),
+                       "late");
+          }
           if (pulling && mode == "moved during pull") {
             advance();
           } else if (pulling && mode == "switched") {
@@ -1942,8 +1981,15 @@ jobs:
       expect(std::filesystem::exists(topic) == !removed) << mode;
       std::string saved;
       auto const archive = off_base ? local / ".git" : local;
-      std::getline(std::ifstream((removed ? archive : topic) / plan), saved);
+      std::getline(std::ifstream(mode == "planning is a file"
+                                   ? topic / "scratch/plan-feat/task_plan.md"
+                                   : (removed ? archive : topic) / plan),
+                   saved);
       expect(saved == "# squash plan") << mode;
+      // A landing that refuses leaves no saved plan behind, unless the plan changed after the copy.
+      if (!removed && !mode.ends_with("after the copy")) {
+        expect(snapshot(kept_plan.parent_path().parent_path()) == kept_before) << mode;
+      }
       if (off_base) {
         expect(git_cmd(real, local, {"branch", "--show-current"}) == "in-progress") << mode;
         expect(git_cmd(real, local, {"rev-parse", "HEAD"})
@@ -1972,6 +2018,12 @@ jobs:
         expect(landed && landed->merge_commit == merged) << (landed ? "" : landed.error().message);
         expect(git_cmd(real, local, {"rev-parse", "refs/heads/main"}) == later);
         expect(tip.empty());
+        if (mode.ends_with("second plan")) {
+          expect(snapshot(archive / ".planning")["plan-second/notes.md"].contains("second"))
+            << mode;
+          expect(out.str().contains("plan-second")) << mode;
+        }
+        expect(!std::filesystem::exists(archive / ".planning/.active_plan")) << mode;
         shipkit::GitClient git(real, local);
         expect(!git.ok({"config", "--get", "branch.wt/feat.description"}));
       } else {
@@ -1990,11 +2042,7 @@ jobs:
           expect(std::filesystem::is_regular_file(topic / linked)) << mode;
           expect(!std::filesystem::exists(local / ".planning")) << mode;
         } else if (mode == "other plan in main" || mode == "off base other plan") {
-          expect(!landed && landed.error().message.contains("is merged, but .planning/plan-feat")
-                 && landed.error().message.contains(".planning/plan-feat with ")
-                 && landed.error().message.contains("run shipkit pr land again"))
-            << mode;
-          expect(snapshot(kept_plan.parent_path().parent_path()) == kept_before) << mode;
+          expect(!landed && landed.error().message.contains(".planning/plan-feat with ")) << mode;
         } else if (mode == "dirty base") {
           expect(!landed && landed.error().message.contains("uncommitted tracked changes")) << mode;
         } else if (mode == "base ahead") {
@@ -2008,6 +2056,30 @@ jobs:
           expect(!landed && landed.error().message.contains("no longer on wt/feat")) << mode;
         } else if (mode == "rebase" || mode == "bisect" || mode == "update-refs") {
           expect(!landed && landed.error().message.contains("is in use by")) << mode;
+        }
+        // The refusals about plans name the entry and the way on, because the merge is done.
+        auto const named = mode == "loose file"                ? ".planning/notes.md"
+                           : mode == "loose link"              ? ".planning/current.md"
+                           : mode == "planning is a file"      ? "topic/.planning"
+                           : mode == "second plan differs"     ? ".planning/plan-second/notes.md"
+                           : mode == "lock file"               ? "index.lock"
+                           : mode == "edit after the copy"     ? ".planning/plan-feat/late.md"
+                           : mode == "new plan after the copy" ? ".planning/plan-late"
+                           : mode.ends_with("other plan")      ? ".planning/plan-feat"
+                           : mode.starts_with("link to")       ? ".planning/plan-feat/data.md"
+                                                               : "";
+        if (std::string_view(named) != "") {
+          expect(!landed && landed.error().message.contains(named)
+                 && landed.error().message.contains("#7 is merged, but")
+                 && landed.error().message.contains("run shipkit pr land again"))
+            << mode << (landed ? "" : landed.error().message);
+        }
+        if (mode == "edit after the copy") {
+          expect(std::filesystem::exists(topic / ".planning/plan-feat/late.md"));
+        } else if (mode == "new plan after the copy") {
+          expect(std::filesystem::exists(topic / ".planning/plan-late/late.md"));
+        } else if (mode.starts_with("loose")) {
+          expect(std::filesystem::exists(planning / std::filesystem::path(named).filename()));
         }
         expect(tip == expected_tip) << mode;
         expect(git_cmd(real, local, {"config", "--get", "branch.wt/feat.description"})
@@ -3493,6 +3565,19 @@ jobs:
     auto const taken = add_merged("taken");
     write_file(taken / ".planning" / "plan-taken" / "notes.md", "notes");
     fs::create_symlink("gone", plans / "plan-taken");
+    // Entries that are no plan folder, the pointer of the planning tool, and a Git lock.
+    auto const loose = add_merged("loose");
+    write_file(loose / ".planning" / "plan-loose" / "task_plan.md", "# plan\n");
+    write_file(loose / ".planning" / "notes.md", "only copy");
+    auto const pointer = add_merged("pointer");
+    write_file(pointer / ".planning" / ".active_plan", "plan-pointer\n");
+    auto const looselink = add_merged("looselink");
+    write_file(looselink / ".planning" / "plan-looselink" / "task_plan.md", "# plan\n");
+    fs::create_symlink("plan-looselink/task_plan.md", looselink / ".planning" / "current.md");
+    auto const gitlock = add_merged("gitlock");
+    write_file(gitlock / ".planning" / "plan-gitlock" / "task_plan.md", "# plan\n");
+    write_file(
+      fs::path(git_cmd(runner, gitlock, {"rev-parse", "--absolute-git-dir"})) / "index.lock", "");
     // The plan folder itself is a link: refused, and the worktree stays.
     auto const linked = add_merged("linked");
     fs::create_directories(linked / ".planning");
@@ -3509,8 +3594,12 @@ jobs:
     auto failed = [&](std::string const &branch) {
       std::istringstream lines(out.str());
       for (std::string line; std::getline(lines, line);) {
-        if (line.starts_with("failed: ") && line.contains(branch)) {
-          expect(line.contains("cannot preserve")) << line;
+        if (line.starts_with("failed: ") && line.contains(branch + ":")) {
+          auto const loose_name = branch == "wt/loose"       ? ".planning/notes.md"
+                                  : branch == "wt/looselink" ? ".planning/current.md"
+                                  : branch == "wt/gitlock"   ? "index.lock"
+                                                             : "cannot preserve";
+          expect(line.contains(loose_name)) << line;
           return true;
         }
       }
@@ -3524,7 +3613,9 @@ jobs:
     expect(fs::is_symlink(plans / "plan-inner" / "sub" / "gone.md"));
 
     expect(!fs::exists(same) && !failed("wt/same"));
-    for (auto const &where : {types, taken}) {
+    expect(!fs::exists(pointer) && !failed("wt/pointer"));
+    expect(read(loose / ".planning" / "notes.md") == "only copy");
+    for (auto const &where : {types, taken, loose, looselink, gitlock}) {
       auto const slug = where.filename().string();
       expect(fs::exists(where) && failed("wt/" + slug)) << slug;
     }

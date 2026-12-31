@@ -919,21 +919,55 @@ auto preflight_retirement(GitClient const &git, ProcessRunner &runner,
 
 auto GitClient::worktree_remove(std::filesystem::path const &wt_dir, bool force,
                                 std::ostream *land_output, bool force_live_tabs,
-                                std::function<Result<void>()> const &verify) const -> Result<void> {
+                                std::function<Result<void>()> const &verify,
+                                std::optional<std::filesystem::path> const &plan_archive) const
+  -> Result<std::vector<std::filesystem::path>> {
+  auto refuse_plans = [](std::string const &reason) {
+    return err(ExitCode::refused, "cannot preserve the plans: " + reason);
+  };
   auto preflight = [&]() -> Result<void> {
     if (auto ready = preflight_retirement(*this, runner_, wt_dir, force); !ready) {
       return ready;
     }
+    if (plan_archive) {
+      if (auto plans = util::check_plans(wt_dir, *plan_archive); !plans) {
+        return refuse_plans(plans.error());
+      }
+    }
     return verify ? verify() : Result<void>{};
   };
+  if (plan_archive) {
+    // The guard runs these checks only before it closes tabs. Run them here in any case, because a
+    // refusal must not leave a saved plan, and before the scan, because they can take a while.
+    if (auto ready = preflight(); !ready) {
+      return std::unexpected(ready.error());
+    }
+  }
   if (auto guard = guard_worktree_removal(runner_, wt_dir, land_output, force_live_tabs, preflight);
       !guard) {
-    return guard;
+    return std::unexpected(guard.error());
   }
   // A branch can move while we scan or retire tabs.
   if (verify) {
     if (auto ready = verify(); !ready) {
-      return ready;
+      return std::unexpected(ready.error());
+    }
+  }
+  std::vector<std::filesystem::path> saved_plans;
+  if (plan_archive) {
+    auto saved = util::save_plans(wt_dir, *plan_archive);
+    if (!saved) {
+      return refuse_plans(saved.error());
+    }
+    saved_plans = std::move(*saved);
+    // The branch and the plans can also change while we save.
+    if (verify) {
+      if (auto ready = verify(); !ready) {
+        return std::unexpected(ready.error());
+      }
+    }
+    if (auto same = util::plans_are_saved(wt_dir, *plan_archive); !same) {
+      return refuse_plans(same.error());
     }
   }
   std::vector<std::string> args{"worktree", "remove"};
@@ -945,7 +979,7 @@ auto GitClient::worktree_remove(std::filesystem::path const &wt_dir, bool force,
   if (!out.has_value()) {
     return std::unexpected(out.error());
   }
-  return {};
+  return saved_plans;
 }
 
 auto GitClient::branch_delete(std::string_view branch, bool force) const -> Result<void> {
