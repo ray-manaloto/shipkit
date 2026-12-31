@@ -15,6 +15,8 @@ const settings = {
   CHECKS: '["build","test"]',
   EXPECTED_APP_SLUG: "ray-manaloto-mise-upgrade",
   APP_SLUG: "ray-manaloto-mise-upgrade",
+  AUTO_MERGE: "true",
+  MERGE_METHOD: "squash",
 };
 
 function fixture(sha = next) {
@@ -167,6 +169,67 @@ test("only the configured Bot on the caller's own upgrade PR can change auto-mer
   }
 });
 
+test("a caller that wants auto-merge can choose the merge method", () => {
+  for (const method of ["squash", "merge", "rebase"]) {
+    const f = fixture();
+    decide("arm", { ...settings, MERGE_METHOD: method }, f.get, f.merge);
+    assert.deepEqual(f.writes, [[42, "--auto", "--" + method, "--match-head-commit", next]]);
+  }
+});
+
+test("a missing or wrong merge choice stops both phases before any read or write", () => {
+  const f = fixture();
+  f.pr.auto_merge = {};
+  const get = () => assert.fail("Read before the inputs were checked");
+  const wrong = [undefined, "", " ", "True", "no", "0"];
+  for (const phase of ["disarm", "arm"]) {
+    for (const value of wrong) {
+      const auto = { ...settings, AUTO_MERGE: value };
+      assert.throws(() => decide(phase, auto, get, f.merge), /auto_merge must be true or false/);
+      for (const choice of ["true", "false"]) {
+        const method = { ...settings, AUTO_MERGE: choice, MERGE_METHOD: value };
+        assert.throws(() => decide(phase, method, get, f.merge), /merge_method must be squash/);
+      }
+    }
+    for (const value of ["Squash", "--admin", "squash --admin", "admin"]) {
+      const method = { ...settings, MERGE_METHOD: value };
+      assert.throws(() => decide(phase, method, get, f.merge), /merge_method must be squash/);
+    }
+  }
+  assert.deepEqual(f.writes, []);
+});
+
+const manual = { ...settings, AUTO_MERGE: "false" };
+
+test("a person merges: disarm before publication, check the new head and request nothing", (t) => {
+  const log = t.mock.method(console, "log", () => {});
+  const f = fixture();
+  f.pr.head.sha = old;
+  f.pr.auto_merge = {};
+  decide("disarm", manual, f.get, f.merge);
+  assert.equal(f.pr.auto_merge, null);
+  assert.equal(log.mock.callCount(), 0);
+  f.pr.head.sha = next;
+  decide("arm", manual, f.get, f.merge);
+  assert.deepEqual(f.writes, [[42, "--disable-auto"]]);
+  assert.equal(log.mock.callCount(), 1);
+  assert.match(log.mock.calls[0].arguments[0], new RegExp(`#42 at ${next}.*no merge requested`));
+});
+
+test("a person merges: a request that appears during publication is still removed", () => {
+  const f = fixture();
+  f.pr.auto_merge = {};
+  assert.throws(() => decide("arm", manual, f.get, f.merge), /unexpectedly armed/);
+  assert.deepEqual(f.writes, [[42, "--disable-auto"]]);
+});
+
+test("a person merges: recovery has nothing to arm and names the listener setting", () => {
+  const f = fixture();
+  const env = { ...manual, RECOVER_SHA: next, RETRY_UNASSIGNED: "true" };
+  assert.throws(() => decide("arm", env, f.get, f.merge), /upgrade_groups/);
+  assert.deepEqual(f.writes, []);
+});
+
 for (const [name, change] of Object.entries({
   "other author": (f) => (f.pr.user.login = "another[bot]"),
   fork: (f) => (f.pr.head.repo.full_name = "fork/tools"),
@@ -194,7 +257,16 @@ for (const [name, change] of Object.entries({
   test("do not arm: " + name, () => {
     const f = fixture();
     change(f);
-    assert.throws(() => f.run("arm"));
+    const refusal = (env) => {
+      try {
+        decide("arm", env, f.get, f.merge);
+      } catch (error) {
+        return error.message;
+      }
+    };
+    assert(refusal(settings));
+    // A caller whose PRs a person merges gets the same refusal.
+    assert.equal(refusal(manual), refusal(settings));
     assert.deepEqual(f.writes, []);
   });
 }
