@@ -1248,7 +1248,8 @@ jobs:
       std::filesystem::is_regular_file(main_repo / ".planning" / "plan-merged" / "task_plan.md"));
 
     // Unreadable stashes do not stop the pruning. The run fails and says what is gone.
-    auto wt_again = tmp.path / "repo-again";
+    // Git prints real paths, and the temp folder of macOS is behind a link.
+    auto wt_again = std::filesystem::canonical(tmp.path) / "repo-again";
     (void)git_cmd(runner, main_repo,
                   {"worktree", "add", "-q", "-b", "wt/again", wt_again.string()});
     commit_file(runner, wt_again, "again.txt");
@@ -1406,7 +1407,9 @@ jobs:
        2},
       {"deleted", [&](fs::path const &wt) { fs::remove(wt / "a.txt"); }, std::nullopt},
     };
-    auto const place = [&](std::string const &name) { return tmp.path / ("repo-" + name); };
+    // Git prints real paths, and the temp folder of macOS is behind a link.
+    auto const real_tmp = fs::canonical(tmp.path);
+    auto const place = [&](std::string const &name) { return real_tmp / ("repo-" + name); };
     auto add = [&](std::string const &name) {
       (void)git_cmd(runner, repo,
                     {"worktree", "add", "-q", "-b", "wt/" + name, place(name).string()});
