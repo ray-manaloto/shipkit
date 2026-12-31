@@ -625,6 +625,8 @@ auto branch_tip(GitClient const &git, std::string const &branch) -> Result<std::
 struct Tips {
   std::string branch;
   std::string detached; // HEAD, also during a rebase or bisect.
+  // `<file> <id>`: what a Git operation in progress stashed, and where it began.
+  std::vector<std::string> operation;
   auto operator==(Tips const &) const -> bool = default;
 };
 
@@ -650,6 +652,30 @@ auto worktree_tips(GitClient const &git, std::filesystem::path const &wt_dir,
     return std::unexpected(tip.error());
   }
   tips.branch = std::move(*tip);
+  auto const admin = git.git({"rev-parse", "--absolute-git-dir"}, {}, wt_dir);
+  if (!admin) {
+    return std::unexpected(admin.error());
+  }
+  for (std::string const name :
+       {"MERGE_AUTOSTASH", "rebase-merge/autostash", "rebase-apply/autostash",
+        "rebase-merge/orig-head", "rebase-apply/orig-head", "BISECT_START"}) {
+    auto const file = std::filesystem::path(*admin) / name;
+    std::string id;
+    std::getline(std::ifstream(file), id);
+    if (name == "MERGE_AUTOSTASH" && id.empty()) { // With reftable, it is not a file.
+      id = git.git({"rev-parse", "-q", "--verify", name}, {}, wt_dir).value_or("");
+    }
+    if (std::error_code ec; id.empty() && !std::filesystem::exists(file, ec) && !ec) {
+      continue;
+    }
+    if (id.size() < 40 || id.find_first_not_of("0123456789abcdef") != std::string::npos) {
+      if (name != "BISECT_START" || id.empty()) { // There, it can be a branch.
+        return err(ExitCode::refused, "cannot read the commit in " + file.string());
+      }
+    } else if (id != tips.branch) {
+      tips.operation.push_back(name + " " + id);
+    }
+  }
   return tips;
 }
 
@@ -1419,7 +1445,8 @@ auto run_worktree_rm(ProcessRunner &runner, WorktreeRmOptions const &opts, std::
   };
 
   auto const name_commits = [&]() -> Result<void> {
-    if (!opts.force || (tips.branch.empty() && report.lost_commit_count == 0)) {
+    if (!opts.force
+        || (tips.branch.empty() && report.lost_commit_count == 0 && tips.operation.empty())) {
       return {};
     }
     out << "worktree:rm: "
@@ -1431,6 +1458,9 @@ auto run_worktree_rm(ProcessRunner &runner, WorktreeRmOptions const &opts, std::
     }
     if (auto const more = report.lost_commit_count - std::ssize(report.lost_commits); more > 0) {
       out << "  and " << more << " more\n";
+    }
+    for (auto const &commit : tips.operation) {
+      out << "worktree:rm: goes with the Git operation in progress: " << commit << '\n';
     }
     out << std::flush;
     return out ? Result<void>{} : err(ExitCode::refused, "cannot write the list of the commits");

@@ -113,6 +113,8 @@ root = "~/dev/worktrees" # optional; `--root` and `$SHIPKIT_WORKTREE_ROOT` take 
   a link, they refuse, keep the worktree and name the entry. `worktree rm` refuses tracked loose files too: move them
   into a plan folder or out of the worktree, commit that and run it again. `--force` lists the commits it gives up.
   `worktree rm` also refuses, and keeps the branch, when it finds no worktree for the slug or the folder is missing.
+  All three refuse while a merge, rebase, `git am`, cherry-pick, revert or bisect is in progress in the worktree
+  (`worktree rm` only without `--force`): finish or abort it, `git bisect reset` ends a forgotten bisect.
   Follow the message: `git worktree repair <new path>` for a moved folder, `git branch -d` for a merged branch.
   Local-only base commits still block landing.
 

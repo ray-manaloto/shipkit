@@ -894,6 +894,15 @@ auto preflight_retirement(GitClient const &git, ProcessRunner &runner,
     }
   }
   if (!force) {
+    // Git keeps the stash and the start of such an operation only in this folder.
+    for (auto const *state : {"MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD",
+                              "REVERT_HEAD", "sequencer", "BISECT_LOG"}) {
+      if (std::filesystem::exists(std::filesystem::path(*admin) / state, ec) || ec) {
+        return err(ExitCode::refused, root.string() + " is in the middle of a Git operation ("
+                                        + state
+                                        + "). Finish or abort it, git status there says how");
+      }
+    }
     auto dirty = git.git(
       {"status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"}, {}, root);
     if (!dirty) {
