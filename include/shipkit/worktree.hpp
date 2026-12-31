@@ -62,11 +62,11 @@ struct WorktreeAuditEntry {
   int local_only = 0;
   double age_days = 0.0;
   std::optional<bool> dirty;
+  bool locked = false;
+  bool prunable = false;
   // Days since the newest changed or untracked file was written. Unset without changes, and when
   // it is unknown, for example because files were only deleted.
   std::optional<double> dirty_age_days;
-  bool locked = false;
-  bool prunable = false;
 };
 
 struct WorktreeStash {
