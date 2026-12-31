@@ -268,6 +268,31 @@ writes a fresh trace and a `build/clang23-profile/xray.*/account.csv` report.
 The task checks for a symbolized worktree audit function. Branch count and
 Git subprocess time affect this workload. Keep raw traces local.
 
+### C++ check
+
+The action `.github/actions/cpp-check` runs one sanitizer or coverage workflow
+preset and refuses a pass that checked nothing. It fails when
+
+- cmake, ctest, ninja, node, gcovr or gcovr's Python don't come from the mise lock,
+- the preset is missing, fails or runs no test,
+- a test program was built without its sanitizer,
+- a sanitizer reported a fault although the tests passed, for example in a child
+  process whose exit code the test ignores,
+- a line is uncovered or a source file was not built with coverage.
+
+Markers in the source and a `gcovr.cfg` cannot exclude a line. A coverage preset
+names its gcov tool in the cache variable `COVERAGE_COMMAND`, exports
+`compile_commands.json` and sets an empty `CMAKE_CXX_COMPILER_LAUNCHER`.
+A test preset with its own `ASAN_OPTIONS` ends them with `$penv{ASAN_OPTIONS}`.
+
+One gap remains. GCC's UBSan writes only to stderr when it is combined with ASan.
+The check misses its report when a test drops both the output and the exit code
+of the child process.
+
+The workflow `check-faults.yml` plants such faults daily and whenever the check,
+the presets or the pinned tools change. To run it here:
+`CXX=g++-16 GCOV=gcov-16 node tests/check-faults/faults.mjs`.
+
 ### Build metrics
 
 With CMake 4.5 or newer, run `cmake --workflow --preset gcc16-metrics` or
