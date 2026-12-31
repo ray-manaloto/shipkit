@@ -1945,7 +1945,9 @@ jobs:
           return {0, std::move(json), "", false};
         };
         if (args.find("/check-runs?") != std::string::npos) {
-          ++polls;
+          if (!args.contains("filter=all")) {
+            ++polls; // The second request of a poll looks behind the skips.
+          }
           auto sibling_status = polls <= row.unfinished_polls ? "in_progress" : "completed";
           return ok(
             std::string(R"({"check_runs":[{"id":11,"app":{"slug":")")
@@ -2063,6 +2065,8 @@ jobs:
     struct Run {
       std::string name;
       std::string conclusion; // Empty for a run that is not finished.
+      // From an attempt that was run again. GitHub lists it only with filter=all.
+      bool replaced = false;
     };
     using Names = std::vector<std::string>;
     struct Case {
@@ -2172,6 +2176,49 @@ jobs:
        green,
        {"more than one run: bot (success; older run: skipped)"},
        {}},
+      // A skipped rerun does not hide the attempt it replaced.
+      {list,
+       {{"bot", "skipped"}, {"ci", "success"}, {"bot", "failure", true}},
+       red,
+       {", failed: bot (skipped; older run: failure)"},
+       {by_name}},
+      {list,
+       {{"bot", "skipped"}, {"bot", "success"}, {"bot", "failure", true}},
+       green,
+       {"allowed: bot (skipped; older runs: success, failure)"},
+       {}},
+      {"",
+       {{"bot", "skipped"}, {"bot", "failure", true}},
+       red,
+       {"failed on this head: bot (skipped; older run: failure)"},
+       {by_name, "no check failed"}},
+      {every,
+       {{"report", "skipped"}, {"build", "success"}, {"report", "failure", true}},
+       red,
+       {", failed: report (skipped; older run: failure)"},
+       {}},
+      // But a replaced run is no check of its own: the new attempt may name its checks otherwise,
+      // or not have started them yet.
+      {"",
+       {{"build a", "success"}, {"build <name>", "skipped", true}, {"gate", "failure", true}},
+       green,
+       {"required 1/1 complete\n"},
+       {}},
+      {list,
+       {{"bot", "skipped"}, {"build", "success"}, {"gate", "failure", true}},
+       green,
+       {"required 2/2 complete, skipped or neutral, allowed: bot (skipped)\n"},
+       {"gate"}},
+      {"required_checks = [\"tests\"]\n",
+       {{"build", ""}, {"tests", "success", true}, {"build", "failure", true}},
+       waits,
+       {"required 0/1 complete, no check run yet: tests\n"},
+       {}},
+      {"required_checks = [\"tests\"]\n",
+       {{"build", ""}, {"tests", "failure", true}},
+       waits,
+       {"no check run yet: tests\n"},
+       {}},
       // Skips finish at once. READY needs a check that did something.
       {list,
        {{"bot", "skipped"}},
@@ -2206,16 +2253,15 @@ jobs:
     for (auto const &row : cases) {
       write_file(repo / ".shipkit.toml", "[ship]\n" + row.setting);
       std::string runs;
-      std::string latest; // GitHub leaves out replaced runs unless it is asked for all.
-      Names seen;
+      std::string latest;
+      auto id = row.runs.size();
       for (auto const &run : row.runs) {
         auto const json =
-          std::format(R"({{"name":"{}","status":"{}","conclusion":{}}})", run.name,
+          std::format(R"({{"id":{},"name":"{}","status":"{}","conclusion":{}}})", id--, run.name,
                       run.conclusion.empty() ? "in_progress" : "completed",
                       run.conclusion.empty() ? "null" : "\"" + run.conclusion + "\"");
         runs += (runs.empty() ? "" : ",") + json;
-        if (!std::ranges::contains(seen, run.name)) {
-          seen.push_back(run.name);
+        if (!run.replaced) {
           latest += (latest.empty() ? "" : ",") + json;
         }
       }

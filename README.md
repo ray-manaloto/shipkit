@@ -140,8 +140,8 @@ allow_skipped_checks = ["Repowise review", "Retry publication checks"]
 `true` allows every skipped or neutral check, also one that was skipped by mistake. Neither form excuses
 a failed, cancelled or unfinished check. When several runs have the same name, the newest counts. If that
 one is an allowed skip, the newest run that was neither skipped nor neutral counts instead, so a skip never
-hides a failure. With a list and no named checks, READY also needs a check that succeeded, because a skipped
-one can finish before the others have started.
+hides a failure, not even one from an attempt that was run again. With a list and no named checks, READY also
+needs a check that succeeded, because a skipped one can finish before the others have started.
 A listed name that no check has gives a warning. The other way is to name the checks that decide in
 `required_checks`; then no other check counts. Required checks in a GitHub ruleset come before that list.
 Both lists are read from the branch being shipped, so review a pull request that changes them with care.

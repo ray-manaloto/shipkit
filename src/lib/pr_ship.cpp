@@ -388,6 +388,34 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
       }
       same_name.push_back(&cr);
     }
+    auto const &names =
+      req.source == RequiredChecks::Source::head_check_runs ? ordered_names : req.checks;
+
+    // GitHub leaves out the attempts that a rerun replaced. They are no checks of their own, because
+    // the new attempt can name its checks otherwise. But a skipped rerun must not hide a failure, so
+    // look behind the skips.
+    auto const newest_is_skip = [&](std::string const &name) {
+      auto const it = runs_by_name.find(name);
+      return it != runs_by_name.end() && is_skip(it->second.front());
+    };
+    std::vector<CheckRun> history;
+    if (std::ranges::any_of(names, newest_is_skip)) {
+      auto history_res = gh.fetch_check_runs(repo_res->name_with_owner, head, true);
+      if (!history_res.has_value()) {
+        return std::unexpected(history_res.error());
+      }
+      history = std::move(*history_res);
+      for (auto const &cr : history) {
+        if (!newest_is_skip(cr.name)) {
+          continue;
+        }
+        auto &same_name = runs_by_name[cr.name];
+        if (!std::ranges::contains(same_name, cr.id, &CheckRun::id)) {
+          same_name.push_back(&cr);
+        }
+      }
+    }
+
     failed_on_head.clear();
     for (auto const &name : ordered_names) {
       auto const &same_name = runs_by_name[name];
@@ -401,8 +429,6 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
     std::ranges::copy_if(cfg.allowed_skips, std::back_inserter(unknown_names),
                          [&](std::string const &name) { return !runs_by_name.contains(name); });
 
-    auto const &names =
-      req.source == RequiredChecks::Source::head_check_runs ? ordered_names : req.checks;
     auto const total = names.size();
     std::size_t done_n = 0;
     failed.clear();

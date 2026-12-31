@@ -129,7 +129,10 @@ public:
                                                      std::vector<std::string> const &required) const
     -> Result<std::vector<std::string>>;
 
-  [[nodiscard]] auto fetch_check_runs(std::string_view repo, std::string_view head_sha) const
+  /// The check runs of a commit, the newest first. GitHub leaves out the attempts that a rerun
+  /// replaced, unless `with_replaced` is set.
+  [[nodiscard]] auto fetch_check_runs(std::string_view repo, std::string_view head_sha,
+                                      bool with_replaced = false) const
     -> Result<std::vector<CheckRun>>;
 
   [[nodiscard]] auto docs_only_verdict(std::string_view repo, std::string_view head_sha,
