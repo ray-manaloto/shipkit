@@ -3401,6 +3401,10 @@ jobs:
         }
         if (line.starts_with("gh api graphql")) {
           expect(line.ends_with("-f owner=o -f name=r -F number=9"));
+          // Without these events GitHub would give an old removal as the newest one.
+          expect(line.contains("last:1,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,"
+                               "REMOVED_FROM_MERGE_QUEUE_EVENT,PULL_REQUEST_COMMIT,"
+                               "HEAD_REF_FORCE_PUSHED_EVENT,AUTO_MERGE_ENABLED_EVENT]"));
           auto const &answer = c.answers[std::min(reads++, c.answers.size() - 1)];
           return answer == broken ? shipkit::ProcessResult{1, "", broken, false}
                                   : shipkit::ProcessResult{0, answer, "", false};
