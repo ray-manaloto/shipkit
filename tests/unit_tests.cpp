@@ -4426,6 +4426,132 @@ jobs:
     }
   };
 
+  "worktree new takes a plan name that is free where the plan is saved later"_test = [] {
+    namespace fs = std::filesystem;
+    TempDir tmp("shipkit-plan-name");
+    ScopedEnv git_no_sys("GIT_CONFIG_NOSYSTEM", "1");
+    ScopedEnv git_no_glob("GIT_CONFIG_GLOBAL", "/dev/null");
+    ScopedEnv home("HOME", tmp.path.string());
+    ScopedEnv root("SHIPKIT_WORKTREE_ROOT", (tmp.path / "work").string());
+    // Like the planning tool: it counts up, but only past the folders of the worktree.
+    auto const release = tmp.path / ".local" / "share" / "agy-pwf" / "current";
+    auto const scripts = release / "p" / "scripts";
+    write_file(release / ".agy-pwf-release.json", R"({"skill_pkg_rel":"p"})");
+    write_file(scripts / "init-session.sh", R"(set -e
+id="day-$1"
+n=2
+while [ -d ".planning/$id" ]; do id="day-$1-$n"; n=$((n + 1)); done
+mkdir ".planning/$id"
+echo "plan" > ".planning/$id/task_plan.md"
+echo "$id" > .planning/.active_plan
+if [ "$1" = intruder ]; then touch .planning/day-main/file; echo "tool failed" >&2; exit 1; fi
+)");
+    write_file(scripts / "resolve-plan-dir.sh", "echo \"$PWD/.planning/$PLAN_ID\"\n");
+    write_file(scripts / "attest-plan.sh", "exit 0\n");
+    write_file(scripts / "plan-doctor.sh", "echo 'PASS  injection: emits plan context'\n");
+
+    MockRunner runner;
+    runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+      if (spec.argv.front() == "hc") {
+        return {0, "[]", "", false};
+      }
+      if (spec.argv.front() == "ps") {
+        return {0, "1 0 S init\n", "", false};
+      }
+      return runner.real.run(spec);
+    };
+    auto const repo = tmp.path / "repo";
+    auto const saved = repo / ".planning";
+    auto const common = repo / ".git" / ".planning";
+    (void)git_cmd(runner, tmp.path, {"init", "-q", "-b", "main", repo.string()});
+    commit_file(runner, repo, ".gitignore", ".planning\nmise.local.toml\nhook.txt\n");
+    commit_file(runner, repo, ".shipkit.toml",
+                "[hooks]\nworktree_post = \"echo $SHIPKIT_PLAN_ID > hook.txt\"\n");
+    auto create = [&](std::string const &slug) {
+      std::ostringstream out;
+      std::ostringstream err_out;
+      return shipkit::run_worktree_new(runner, {slug, "HEAD", std::nullopt, repo}, out, err_out);
+    };
+    auto read = [](fs::path const &file) {
+      std::ifstream in(file, std::ios::binary);
+      return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    auto expect_plan = [&](std::string const &slug, std::string const &id, int entries = 2) {
+      auto const res = create(slug);
+      expect(res.has_value()) << slug << (res ? "" : res.error().message);
+      if (!res) {
+        return;
+      }
+      auto const where = tmp.path / "work" / "repo" / slug;
+      auto const planning = where / ".planning";
+      expect(res->plan_id == id) << slug << res->plan_id;
+      expect(res->worktree_dir == where && res->branch == "wt/" + slug) << slug;
+      expect(read(planning / ".active_plan") == id + "\n") << slug;
+      expect(read(where / "hook.txt") == id + "\n") << slug;
+      expect(read(where / "mise.local.toml").contains("\"" + id + "\"")) << slug;
+      expect(read(planning / id / "worktree-evidence.json").contains("\"" + id + "\"")) << slug;
+      // Only the plan and the pointer, no folder that stood for a saved name.
+      expect(std::distance(fs::directory_iterator(planning), {}) == entries) << slug;
+    };
+
+    expect_plan("free", "day-free");
+    write_file(saved / "day-main" / "notes.md", "saved");
+    expect_plan("main", "day-main-2");
+    write_file(common / "day-common" / "notes.md", "saved");
+    expect_plan("common", "day-common-2");
+    write_file(saved / "day-both" / "notes.md", "saved");
+    write_file(common / "day-both-2" / "notes.md", "saved");
+    expect_plan("both", "day-both-3");
+    write_file(saved / "day-file", "a file");
+    expect_plan("file", "day-file-2");
+    fs::create_symlink("nowhere", saved / "day-link");
+    expect_plan("link", "day-link-2");
+
+    // A folder that stands for a saved name goes also after a failure, unless something is in it.
+    auto const failed = create("intruder");
+    expect(!failed && failed.error().message.contains("tool failed; cannot remove ")
+           && failed.error().message.contains("intruder/.planning/day-main: "))
+      << (failed ? "created" : failed.error().message);
+    expect(!fs::exists(tmp.path / "work" / "repo" / "intruder"));
+
+    // The same slug again on one day: both plans are saved.
+    for (auto const *id : {"day-again", "day-again-2", "day-again-3"}) {
+      expect_plan("again", id);
+      std::ostringstream out;
+      auto const gone = shipkit::run_worktree_rm(runner, {"again", false, false, repo}, out);
+      expect(gone.has_value()) << id << (gone ? "" : gone.error().message);
+      expect(read(saved / id / "worktree-evidence.json").contains(id)) << id;
+    }
+
+    // Whether a name is free cannot be seen here, so nothing is created.
+    for (auto const &place : {saved, common}) {
+      auto const aside = tmp.path / "aside";
+      fs::rename(place, aside);
+      for (std::string_view const kind : {"file", "broken link", "loop"}) {
+        if (kind == "file") {
+          write_file(place, "not a folder");
+        } else {
+          fs::create_symlink(kind == "loop" ? place.filename() : fs::path("nowhere"), place);
+        }
+        auto const res = create("blocked");
+        expect(!res && res.error().message.starts_with(place.string() + ": "))
+          << kind << (res ? "created" : res.error().message);
+        expect(!fs::exists(tmp.path / "work" / "repo" / "blocked")) << kind;
+        expect(git_cmd(runner, repo, {"branch", "--list", "wt/blocked"}).empty()) << kind;
+        fs::remove(place);
+      }
+      fs::rename(aside, place);
+    }
+
+    // What the new worktree has from Git stays, also with a saved name.
+    write_file(saved / "day-tracked" / "notes.md", "tracked");
+    (void)git_cmd(runner, repo, {"add", "-f", ".planning/day-tracked/notes.md"});
+    (void)git_cmd(runner, repo, {"commit", "-q", "-m", "a tracked plan"});
+    expect_plan("tracked", "day-tracked-2", 3);
+    auto const tracked = tmp.path / "work" / "repo" / "tracked";
+    expect(git_cmd(runner, tracked, {"status", "--porcelain"}).empty());
+  };
+
   "worktree new creates nothing when the worktrees cannot be listed"_test = [] {
     ScopedEnv git_no_sys("GIT_CONFIG_NOSYSTEM", "1");
     ScopedEnv git_no_glob("GIT_CONFIG_GLOBAL", "/dev/null");
