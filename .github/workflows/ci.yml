@@ -155,7 +155,7 @@ jobs:
 
   # Temporary for #119: which checks work with AppleClang. Removed before READY.
   appleclang-trial:
-    name: Trial (${{ matrix.check }}, AppleClang, quarantine ${{ matrix.quarantine }})
+    name: Trial (${{ matrix.check }}, AppleClang, copy ${{ matrix.copy }})
     runs-on: macos-26
     timeout-minutes: 90
     permissions:
@@ -164,7 +164,7 @@ jobs:
       fail-fast: false
       matrix:
         check: [asan]
-        quarantine: [default, small]
+        copy: [1, 2, 3]
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -180,24 +180,25 @@ jobs:
         if: ${{ always() }}
         env:
           CHECK: ${{ matrix.check }}
-          QUARANTINE: ${{ matrix.quarantine }}
         run: |
           VCPKG_ROOT="$(mise exec -- printenv VCPKG_ROOT)"
           export VCPKG_ROOT
           cmake --preset "appleclang-${CHECK}"
           cmake --build --preset "appleclang-${CHECK}"
-          if [[ "${QUARANTINE}" == small ]]; then export ASAN_OPTIONS=quarantine_size_mb=8; fi
-          sysctl hw.memsize kern.maxprocperuid
-          (while true; do
-            echo "$(date -u +%T) rss $(ps -axo rss=,comm= | awk '/shipkit-tests/ {s += $1} END {print int(s / 1024)}') MB, $(sysctl -n vm.swapusage), free $(memory_pressure -Q | tail -1), processes $(ps -ax | wc -l)"
-            sleep 10
-          done) > memory.txt &
-          sampler=$!
+          csrutil status
+          sudo eslogger signal 2>&1 | cat > eslogger.txt &
+          sudo dtrace -q -n 'proc:::signal-send /args[2] == 9/ { printf("%Y %s %d -> %s %d\n", walltimestamp, execname, pid, args[1]->pr_fname, args[1]->pr_pid); }' -o dtrace.txt &
+          sleep 5
           status=0
           ctest --preset "appleclang-${CHECK}" --timeout 4500 || status=$?
-          kill "${sampler}"
-          cat memory.txt
-          log show --last 14m --style compact --predicate 'process == "kernel" AND (eventMessage CONTAINS[c] "memorystatus" OR eventMessage CONTAINS[c] "jetsam" OR eventMessage CONTAINS[c] "killed" OR eventMessage CONTAINS[c] "killing" OR eventMessage CONTAINS[c] "SIGKILL" OR eventMessage CONTAINS[c] "code signature")' | cut -c1-300 | tail -80
+          sudo killall eslogger dtrace || true
+          sleep 2
+          grep -v "^{" eslogger.txt | head -5 || true
+          grep "^{" eslogger.txt > signals.json || true
+          echo "signals: $(wc -l < signals.json)"
+          jq -c 'select(.event.signal.sig == 9) | [.time, .process.executable.path, .process.audit_token.pid, .event.signal.target.executable.path, .event.signal.target.audit_token.pid]' signals.json | tail -200 || true
+          tail -200 dtrace.txt || true
+          log show --last 14m --style compact --predicate 'process == "kernel" AND (eventMessage CONTAINS "git" OR eventMessage CONTAINS[c] "SIGKILL" OR eventMessage CONTAINS[c] "code signature" OR eventMessage CONTAINS[c] "AMFI")' | cut -c1-300 | tail -80
           exit "${status}"
       - name: Look at the result
         if: ${{ always() }}
