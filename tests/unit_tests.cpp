@@ -2442,7 +2442,7 @@ jobs:
       write_file(local / ".shipkit.toml",
                  "[hooks]\nland_post = \"touch '" + posted.string() + "'\"\n");
 
-      auto const lock_path = local / ".git" / "shipkit-land.lock";
+      auto const lock_path = std::filesystem::canonical(local) / ".git" / "shipkit-land.lock";
       int holder = -1;
       if (mode == "link") {
         std::filesystem::create_symlink(tmp.path / "elsewhere", lock_path);
