@@ -5,12 +5,12 @@ Shared PR ship/land, `wt/*` worktree lifecycle, branch audit, and Herdr tab clea
 ## Install
 
 ```sh
-mise use -g "github:ray-manaloto/shipkit@0.1.10"
+mise use -g "github:ray-manaloto/shipkit@0.2.0"
 ```
 
 ## Subcommands
 
-- `shipkit pr ship` — run repo gates, push `wt/*`, open or inspect PR, wait via `gh event listen`, sweep bot comments, and print `READY` with the sanctioned merge command.
+- `shipkit pr ship` — run repo gates, push `wt/*`, open or inspect PR, wait via `gh event listen`, sweep bot comments, and print `READY` with the sanctioned merge command. Without an open PR it needs `--title` and `--body-file`, and refuses before the gates when one is missing.
 - `shipkit pr land` — verify merged state and `post-task-learn` review, fast-forward base, run repo post-land hooks, save every plan folder in `.planning/`, remove worktree and branch, and tidy finished Herdr agent tabs.
 - `shipkit pr merged` — say whether a pull request is merged at a commit, or why not (see [Is it merged?](#is-it-merged)). Only reads, never merges.
 - `shipkit worktree new <slug>` — create the worktree (see [Worktree location](#worktree-location)) on `wt/<slug>`, initialize `planning-with-files` with a plan name that no saved plan has yet (it refuses when it cannot list the saved plans), optionally link `--issue`, and pin `mise.local.toml`.
@@ -49,6 +49,32 @@ suffix. The default is `ray-manaloto-mise-upgrade`. The guard checks the token's
 this input before publication and again before arming auto-merge. An empty slug or a mismatch
 stops the run. An existing upgrade PR must come from that App's bot in the same repository.
 
+Two more inputs decide the merge:
+
+- `auto_merge` (default `true`): with `false` the workflow opens or updates the PR, runs the same
+  checks and requests no merge. It still disables an auto-merge request before mise moves the branch.
+- `merge_method` (default `squash`): `squash`, `merge` or `rebase` for the auto-merge request. The
+  repository must allow that method.
+
+An empty or unknown value stops the run before publication. In a repository where a person merges:
+
+```yaml
+jobs:
+  upgrade:
+    permissions:
+      id-token: write
+      contents: read
+      actions: read
+      pull-requests: read
+      checks: read
+    uses: ray-manaloto/shipkit/.github/workflows/mise-upgrade.yml@<commit-on-main>
+    with:
+      provider: vcpkg-baseline
+      pins: '["vcpkg.json"]'
+      checks: '["ci"]'
+      auto_merge: false
+```
+
 ## Retrying unassigned hosted jobs
 
 The [CI listener](.github/workflows/retry-ci.yml) runs on the default branch when CI completes.
@@ -83,6 +109,10 @@ before dispatch and again before arming. To enable recovery, a reusable upgrade 
 set `retry_unassigned` to `true` for the covered groups and forward `recover_sha`.
 Pass the same `app-slug` to the retry listener and the upgrade workflow for these groups.
 Other upgrade callers still stop on a cancellation.
+
+Leave groups with `auto_merge: false` out of `upgrade_groups`. Their PRs always stay unarmed, so
+each green CI run would dispatch a recovery that fails because it has nothing to arm. The listener
+still restarts unassigned jobs on these PRs without that setting.
 
 ## Is it merged?
 
@@ -201,6 +231,14 @@ It leaves that checkout's files and index alone, skips `land:post` and saves the
 `<git-common-dir>/.planning/`. A base branch with unpushed commits or checked out in another worktree
 blocks the update. On the base branch, tracked changes still block landing.
 
+One landing at a time changes the main checkout. The lock for this is a fixed interface that other tools
+may use: an exclusive `flock` on `<git-common-dir>/shipkit-land.lock`, created with mode 0600 and opened
+without following links. The file stays after its holder exits, so its existence says nothing. `pr land`
+waits up to 30 seconds for the lock, then refuses and names the file. It holds the lock until it exits,
+also while `land:post` runs, which can take minutes. Other tools must therefore always wait with a limit.
+When an agent lands its own worktree, the wait runs in the separate terminal: the caller sees the waiting
+line only afterwards. The wait ends when the caller ends. Once the lock is held, the landing finishes without it.
+
 Landing, `worktree audit --prune-merged` and `worktree rm` save every plan folder in `.planning/` before
 they remove a worktree. `worktree rm --force` gives up changes in the tree, but not plans: it saves and
 refuses in the same way. Saving never overwrites a plan: an identical folder is skipped, and one that
@@ -212,7 +250,22 @@ already saved.
 `worktree rm` can delete commits that are not merged. So there, files directly in `.planning/` that Git tracks
 refuse too, changed or not. Move them into a plan folder or out of the worktree, commit that and run it again.
 Before `--force` deletes the branch, it prints the last commit and the commits that no other branch or remote
-has. In the JSON report they are `last_commit`, `lost_commit_count` and `lost_commits` (the newest ten).
+has, with those of a detached HEAD. With `--json` this goes to stderr, and in the report they are
+`last_commit`, `lost_commit_count` and `lost_commits` (the newest ten).
+
+`worktree rm` takes the worktree on `wt/<slug>`, or one with a detached HEAD at the path that `worktree new`
+uses. Without `--force` it refuses when a detached HEAD has commits that no branch or remote has. With and
+without `--force` it refuses, and keeps the branch, when it finds no such worktree, when the folder is missing,
+when the main checkout or another worktree has the branch, or when Git cannot list the commits. When the
+folder is missing, the message says how to go on: if it was moved, with `git worktree repair <new path>`.
+
+Landing, `worktree audit --prune-merged` and `worktree rm` without `--force` refuse while a merge, rebase,
+`git am`, cherry-pick, revert or bisect is in progress in the worktree, also when nothing would be lost, as after
+a forgotten bisect. Only the operation knows the changes that `--autostash` put away, and the commit that it
+began on with a detached HEAD. `git status` in the worktree says how to finish or abort most of them.
+`git merge --abort` ends a merge, `git merge --quit` one with `--squash`, whose stash is in `git stash list` after
+that, and `git bisect reset` a bisect. `worktree rm --force` prints the ids of that stash and that commit before
+it removes the worktree. `git branch <new name> <id>` keeps one.
 
 Shipkit reports plain terminals using the worktree. Move their shell to another directory or close them before retrying. Before retiring agent tabs or saving plans, Shipkit checks the registered worktree, Git locks, directory permissions and, for unforced Git removal, cleanliness and submodules.
 

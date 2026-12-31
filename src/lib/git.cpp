@@ -894,6 +894,19 @@ auto preflight_retirement(GitClient const &git, ProcessRunner &runner,
     }
   }
   if (!force) {
+    // Git keeps the stash and the start of such an operation only in this folder.
+    for (std::string const state :
+         {"MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD",
+          "sequencer", "BISECT_LOG", "MERGE_AUTOSTASH"}) {
+      if (std::filesystem::exists(std::filesystem::path(*admin) / state, ec) || ec
+          || (state == "MERGE_AUTOSTASH" // With reftable, it is not a file.
+              && git.run_raw({"rev-parse", "-q", "--verify", state}, {}, root).exit_code != 1)) {
+        return err(ExitCode::refused, root.string() + " is in the middle of a Git operation ("
+                                        + state
+                                        + "). Finish or abort it, see git status there. git merge "
+                                          "--abort ends a merge, --quit one with --squash");
+      }
+    }
     auto dirty = git.git(
       {"status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"}, {}, root);
     if (!dirty) {
@@ -957,7 +970,8 @@ auto GitClient::worktree_remove(std::filesystem::path const &wt_dir, bool force,
                                 std::ostream *land_output, bool force_live_tabs,
                                 std::function<Result<void>()> const &verify,
                                 std::optional<std::filesystem::path> const &plan_archive,
-                                bool refuse_tracked) const
+                                bool refuse_tracked,
+                                std::function<Result<void>()> const &last) const
   -> Result<std::vector<std::filesystem::path>> {
   std::vector<std::filesystem::path> saved_plans;
   // A saved plan is never deleted, so an error has to say where it is.
@@ -1020,11 +1034,11 @@ auto GitClient::worktree_remove(std::filesystem::path const &wt_dir, bool force,
     if (auto saved = util::save_plans(wt_dir, *plan_archive, *tracked, saved_plans); !saved) {
       return refuse_plans(saved.error());
     }
-    // The branch and the plans can also change while we save.
-    if (verify) {
-      if (auto ready = verify(); !ready) {
-        return refuse(ready.error());
-      }
+    // The worktree, the branch and the plans can also change while we save.
+    auto ready = preflight_retirement(*this, runner_, wt_dir, force);
+    ready = ready && verify ? verify() : ready;
+    if (!ready) {
+      return refuse(ready.error());
     }
     if (auto same = util::plans_are_saved(wt_dir, *plan_archive, *tracked); !same) {
       return refuse_plans(same.error());
@@ -1035,6 +1049,9 @@ auto GitClient::worktree_remove(std::filesystem::path const &wt_dir, bool force,
     args.emplace_back("--force");
   }
   args.emplace_back(wt_dir.string());
+  if (auto ready = last ? last() : Result<void>{}; !ready) {
+    return refuse(ready.error());
+  }
   auto out = git(std::move(args));
   if (!out.has_value()) {
     return refuse(out.error());
@@ -1043,7 +1060,9 @@ auto GitClient::worktree_remove(std::filesystem::path const &wt_dir, bool force,
 }
 
 auto GitClient::branch_delete(std::string_view branch, bool force) const -> Result<void> {
-  auto out = git({"branch", force ? "-D" : "-d", std::string(branch)});
+  // Without Git's advice to delete a branch that is not merged with -D.
+  auto out = git(
+    {"-c", "advice.forceDeleteBranch=false", "branch", force ? "-D" : "-d", std::string(branch)});
   if (!out.has_value()) {
     return std::unexpected(out.error());
   }
@@ -1062,6 +1081,77 @@ auto GitClient::update_ref_delete(std::string_view ref, std::string_view old_val
 
 void GitClient::config_remove_section(std::string_view section) const {
   (void)run_raw({"config", "--remove-section", std::string(section)});
+}
+
+namespace {
+auto check_branch_operation(std::filesystem::path const &admin, std::string const &branch)
+  -> Result<void> {
+  for (auto const *name : {"BISECT_START", "rebase-apply/head-name", "rebase-merge/head-name",
+                           "rebase-merge/update-refs"}) {
+    auto const file = admin / name;
+    std::error_code ec;
+    auto const status = std::filesystem::symlink_status(file, ec);
+    if (status.type() == std::filesystem::file_type::not_found) {
+      continue;
+    }
+    if (ec || !std::filesystem::is_regular_file(status)) {
+      return err(ExitCode::refused, "cannot inspect " + file.string());
+    }
+    std::ifstream input(file);
+    for (std::string line; std::getline(input, line);) {
+      if (line == branch || line == "refs/heads/" + branch) {
+        return err(ExitCode::refused, branch + " is in use by " + file.string());
+      }
+    }
+    if (!input.eof() || input.bad()) {
+      return err(ExitCode::refused, "cannot read " + file.string());
+    }
+  }
+  return {};
+}
+} // namespace
+
+auto check_land_worktrees(GitClient const &git, std::filesystem::path const &common,
+                          std::string const &branch, std::string const &head,
+                          std::optional<std::filesystem::path> const &target) -> Result<void> {
+  auto trees = git.list_worktrees();
+  if (!trees || trees->empty()) {
+    return err(ExitCode::refused, "cannot verify worktrees using " + branch);
+  }
+  bool found = false;
+  for (auto const &tree : *trees) {
+    if (target && util::normalize_path(tree.path) == *target) {
+      if (found || tree.locked || tree.prunable || tree.bare || &tree == &trees->front()) {
+        return err(ExitCode::refused, "target must be a registered, unlocked linked worktree");
+      }
+      if (tree.branch != branch || tree.head != head) {
+        return err(ExitCode::refused, "worktree no longer on " + branch + " at " + head);
+      }
+      found = true;
+    } else if (tree.branch == branch) {
+      return err(ExitCode::refused, branch + " is checked out in " + tree.path.string());
+    }
+  }
+  if (target && !found) {
+    return err(ExitCode::refused, "cannot find registered worktree " + target->string());
+  }
+  if (auto check = check_branch_operation(common, branch); !check) {
+    return check;
+  }
+  std::error_code ec;
+  std::filesystem::directory_iterator it(common / "worktrees", ec), end;
+  if (ec == std::errc::no_such_file_or_directory && trees->size() == 1) {
+    return {};
+  }
+  for (; !ec && it != end; it.increment(ec)) {
+    if (auto check = check_branch_operation(it->path(), branch); !check) {
+      return check;
+    }
+  }
+  if (ec) {
+    return err(ExitCode::refused, "cannot inspect worktree operations: " + ec.message());
+  }
+  return {};
 }
 
 } // namespace shipkit

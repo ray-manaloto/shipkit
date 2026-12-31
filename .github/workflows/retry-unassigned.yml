@@ -21,7 +21,7 @@ on:
         type: string
         default: '[]'
       upgrade_groups:
-        description: JSON array of vcpkg groups whose upgrade workflow accepts recover_sha
+        description: JSON array of vcpkg groups whose upgrade workflow accepts recover_sha and has auto_merge on
         type: string
         default: '[]'
       app-slug:

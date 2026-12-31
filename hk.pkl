@@ -149,6 +149,17 @@ local const fastSteps: Mapping<String, Step | Group> = (picked) {
     exclude = buildExcludes
     check = "rc=0; rg -n '/(Users|home)/[A-Za-z0-9._-]+/' {{files}} || rc=$?; test $rc -eq 1"
   }
+  ["mise-upgrade-floor"] = new Step {
+    glob = List("mise.toml", ".github/workflows/mise-upgrade.yml")
+    // An older mise refuses to start. A value that is not found fails too.
+    check =
+      #"""
+      floor=$(sed -n 's/^min_version = "\([0-9.]*\)"$/\1/p' mise.toml)
+      used=$(sed -n '/uses: jdx\/mise-action\/upgrade@/,/- name:/s/^ *version: \([0-9.]*\)$/\1/p' .github/workflows/mise-upgrade.yml)
+      echo "mise-upgrade.yml runs mise '$used', mise.toml needs at least '$floor'"
+      test -n "$floor" && test -n "$used" && printf '%s\n' "$floor" "$used" | sort -C -V
+      """#
+  }
   ["renovate-vcpkg-separation"] = new Step {
     glob = List("renovate.json")
     // The last matching package rule wins. Require an unconditional exclusion.

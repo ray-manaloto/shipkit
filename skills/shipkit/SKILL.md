@@ -8,7 +8,7 @@ description: >
 license: MIT
 metadata:
   author: ray-manaloto
-  version: "0.1.10"
+  version: "0.2.0"
 ---
 
 # shipkit
@@ -115,6 +115,7 @@ root = "~/dev/worktrees" # optional; `--root` and `$SHIPKIT_WORKTREE_ROOT` take 
 - `[worktree] root` places new worktrees at `<root>/<repo>/<slug>` (see the README, "Worktree location"). Unset keeps the sibling `<repo>-<slug>` path; older sibling and `<repo>.worktrees/<slug>` worktrees stay recognised.
 - `land:post` runs in the fast-forwarded main checkout with `VIRTUAL_ENV`, `DOTFILES_DOCTOR_SCOPE`,
   `MISE_PROJECT_ROOT`, and `MISE_CONFIG_ROOT` unset (warn-only).
+  `pr land` holds the landing lock `<git-common-dir>/shipkit-land.lock` through this hook, so the hook must not wait for it.
   If the main checkout is on another branch, landing updates the local base ref directly,
   skips this hook and saves the plans under `<git-common-dir>/.planning/`.
   Landing, `worktree audit --prune-merged` and `worktree rm` (also with `--force`) save every plan folder and never
@@ -122,12 +123,17 @@ root = "~/dev/worktrees" # optional; `--root` and `$SHIPKIT_WORKTREE_ROOT` take 
   when `.planning/` holds a loose entry other than `.active_plan` or an unchanged tracked file, or when `.planning` is
   a link, they refuse, keep the worktree and name the entry. `worktree rm` refuses tracked loose files too: move them
   into a plan folder or out of the worktree, commit that and run it again. `--force` lists the commits it gives up.
+  `worktree rm` also refuses, and keeps the branch, when it finds no worktree for the slug or the folder is missing.
+  Follow the message: `git worktree repair <new path>` for a moved folder, `git branch -d` for a merged branch.
+  All three refuse while a merge, rebase, `git am`, cherry-pick, revert or bisect is in progress in the worktree
+  (`worktree rm` only without `--force`): finish or abort it, `git bisect reset` ends a forgotten bisect.
   Local-only base commits still block landing.
 
 ## Shipping Protocol
 
 1. Create a worktree with `shipkit worktree new <slug>`.
 2. Run repository review gates, then `shipkit pr ship --title "<title>" --body-file <file>`.
+   Without an open PR it refuses before the gates and the push when one of the two is missing.
 3. `shipkit pr ship` never merges automatically. Repository-level `allow_auto_merge` alone
    only warns; an actual auto-merge request on the PR refuses (disable it with
    `gh pr merge --disable-auto`). Once `READY`, re-run `hk` on the exact head

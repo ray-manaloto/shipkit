@@ -1,8 +1,8 @@
 {
   "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
   "name": "shipkit",
-  "version": "0.1.10",
+  "version": "0.2.0",
   "description": "Shared PR ship/land, worktree, and Herdr tidy workflow as a C++26 library, CLI, and agent skill.",
-  "builtin-baseline": "ba33ef1a2fb3c6519e819cd767bb8fd1677f1323",
+  "builtin-baseline": "8e3f3fc6a0705eb7777a9cad1260ca1daf317370",
   "dependencies": ["cli11", "glaze", "ut"]
 }
