@@ -191,6 +191,16 @@ void commit_file(shipkit::ProcessRunner &runner, std::filesystem::path const &re
   (void)git_cmd(runner, repo, {"commit", "-q", "-m", "add " + name});
 }
 
+// A merge that waits for its commit. The tree is clean, and only the merge knows the stashed change.
+auto merge_with_stash(shipkit::ProcessRunner &runner, std::filesystem::path const &worktree,
+                      std::string const &file, std::string const &other) -> std::string {
+  write_file(worktree / file, "stashed\n");
+  (void)git_cmd(runner, worktree,
+                {"merge", "-q", "--autostash", "--no-commit", "--no-ff", "-s", "ours", other});
+  expect(git_cmd(runner, worktree, {"status", "--porcelain"}).empty());
+  return git_cmd(runner, worktree, {"rev-parse", "MERGE_AUTOSTASH"});
+}
+
 auto merged_pr_response(shipkit::SystemProcessRunner &real_runner,
                         shipkit::ProcessSpec const &request, std::string const &head,
                         std::string const &merged_sha) -> shipkit::ProcessResult {
@@ -1304,6 +1314,23 @@ jobs:
     expect(std::filesystem::exists(wt_fresh));
     expect(
       std::filesystem::is_regular_file(main_repo / ".planning" / "plan-merged" / "task_plan.md"));
+
+    // A merged branch in the middle of a merge: only that merge knows the stashed change.
+    auto const wt_merging = tmp.path / "repo-merging";
+    (void)git_cmd(runner, main_repo,
+                  {"worktree", "add", "-q", "-b", "wt/merging", wt_merging.string()});
+    commit_file(runner, wt_merging, "merging.txt");
+    (void)git_cmd(runner, main_repo, {"merge", "-q", "--no-ff", "-m", "merge it", "wt/merging"});
+    (void)git_cmd(runner, main_repo, {"push", "-q", "origin", "main"});
+    write_file(wt_merging / "mise.local.toml", "[env]\nPLAN_ID = \"plan-merged\"\n");
+    (void)merge_with_stash(runner, wt_merging, "README", "main");
+    err_out.str("");
+    auto const merging = shipkit::run_worktree_audit(
+      runner, {main_repo, std::nullopt, true, false, 3.0}, out, err_out);
+    expect(!merging && std::filesystem::exists(wt_merging));
+    expect((out.str() + err_out.str()).contains("(MERGE_HEAD)")) << out.str() << err_out.str();
+    (void)git_cmd(runner, main_repo, {"worktree", "remove", "--force", wt_merging.string()});
+    (void)git_cmd(runner, main_repo, {"branch", "-D", "wt/merging"});
 
     // Unreadable stashes do not stop the pruning. The run fails and says what is gone.
     // Git prints real paths, and the temp folder of macOS is behind a link.
@@ -2652,6 +2679,7 @@ jobs:
                                    "off base second plan",
                                    "second plan differs",
                                    "lock file",
+                                   "merge with a stash",
                                    "edit after the copy",
                                    "new plan after the copy",
                                    "git refuses after the copy",
@@ -2723,6 +2751,8 @@ jobs:
         std::filesystem::path const admin =
           git_cmd(real, topic, {"rev-parse", "--absolute-git-dir"});
         write_file(admin / "index.lock", "");
+      } else if (mode == "merge with a stash") {
+        (void)merge_with_stash(real, topic, "squashed.txt", later);
       }
       auto const kept_before = snapshot(kept_plan.parent_path().parent_path());
       bool const kept_folder = std::filesystem::exists(kept_plan.parent_path().parent_path());
@@ -2944,6 +2974,7 @@ jobs:
                            : mode == "planning is a file"    ? "topic/.planning"
                            : mode == "second plan differs"   ? ".planning/plan-second/notes.md"
                            : mode == "lock file"             ? "index.lock"
+                           : mode == "merge with a stash"    ? "(MERGE_HEAD)"
                            : mode == "edit after the copy"   ? ".planning/plan-feat/late.md"
                            : mode == "new plan after the copy" ? ".planning/plan-late"
                            : mode.ends_with("other plan")      ? ".planning/plan-feat"
@@ -5190,6 +5221,179 @@ jobs:
       << (res ? "removed" : res.error().message);
     expect(seen.contains("deleting wt/late") && seen.contains("late.txt")) << seen;
     expect(git(repo, {"rev-parse", "wt/late"}) == late);
+  };
+
+  "worktree rm keeps what only a Git operation in progress knows"_test = [] {
+    namespace fs = std::filesystem;
+    TempDir tmp("shipkit-mid-operation");
+    auto const base = fs::canonical(tmp.path); // The temp folder of macOS is behind a link.
+    ScopedEnv git_no_sys("GIT_CONFIG_NOSYSTEM", "1");
+    ScopedEnv git_no_glob("GIT_CONFIG_GLOBAL", "/dev/null");
+    ScopedEnv home("HOME", base.string());
+    ScopedEnv root("SHIPKIT_WORKTREE_ROOT", (base / "work").string());
+    auto const repo = base / "repo";
+    std::function<void()> during_scan; // Runs once, while tabs are looked for.
+    std::optional<shipkit::ProcessResult> stash_ref; // What Git says, as with reftable.
+    MockRunner runner;
+    runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+      if (spec.argv.front() == "hc") {
+        return {0, "[]", "", false};
+      }
+      if (spec.argv.front() == "ps") {
+        if (auto const start_it = std::exchange(during_scan, nullptr)) {
+          start_it();
+        }
+        return {0, "1 0 S init\n", "", false};
+      }
+      if (stash_ref && spec.argv.back() == "MERGE_AUTOSTASH") {
+        return *stash_ref;
+      }
+      return runner.real.run(spec);
+    };
+    auto git = [&](fs::path const &where, std::vector<std::string> args) {
+      return git_cmd(runner.real, where, std::move(args));
+    };
+    // Stops at a conflict, and the tree is clean after that.
+    auto stops = [&](fs::path const &where, std::vector<std::string> args) {
+      args.insert(args.begin(),
+                  {"-c", "user.name=Fixture", "-c", "user.email=fixture@example.com"});
+      expect(!shipkit::GitClient(runner.real, where).git(args)) << args.at(4);
+      (void)git(where, {"checkout", "-q", "HEAD", "--", "both.txt"});
+      expect(git(where, {"status", "--porcelain"}).empty()) << args.at(4);
+    };
+    std::ostringstream out;
+    auto remove = [&](std::string const &slug, bool force) {
+      out.str("");
+      return shipkit::run_worktree_rm(runner, {slug, force, false, repo}, out);
+    };
+
+    (void)git(base, {"init", "-q", "-b", "main", repo.string()});
+    commit_file(runner.real, repo, ".gitignore", ".planning\n");
+    commit_file(runner.real, repo, "own.txt");
+    auto const start = git(repo, {"rev-parse", "HEAD"});
+    commit_file(runner.real, repo, "both.txt", "main\n");
+    commit_file(runner.real, repo, "both.txt", "main again\n");
+
+    struct State {
+      std::string name;
+      std::string file; // What the refusal names.
+      std::string held; // What only the operation knows, below the Git folder of the worktree.
+    };
+    for (State const &state : std::vector<State>{
+           {"merge", "MERGE_HEAD", "MERGE_AUTOSTASH"},
+           {"rebase", "rebase-merge", "rebase-merge/autostash"},
+           {"rebase-apply", "rebase-apply", "rebase-apply/autostash"},
+           {"rebase-detached", "rebase-merge", "rebase-merge/orig-head"},
+           {"rebase-apply-detached", "rebase-apply", "rebase-apply/orig-head"},
+           {"bisect-detached", "BISECT_LOG", "BISECT_START"},
+           {"bisect", "BISECT_LOG", ""},
+           {"revert", "REVERT_HEAD", ""},
+           {"cherry-picks", "CHERRY_PICK_HEAD", ""},
+           {"cherry-picks-left", "sequencer", ""},
+           {"squash", "MERGE_AUTOSTASH", "MERGE_AUTOSTASH"},
+         }) {
+      auto const &slug = state.name;
+      auto const folder = base / "work" / "repo" / slug;
+      (void)git(repo, {"worktree", "add", "-q", "-b", "wt/" + slug, folder.string(), start});
+      write_file(folder / ".planning" / ("plan-" + slug) / "notes.md", "a plan");
+      if (slug.ends_with("detached")) {
+        (void)git(folder, {"switch", "-q", "--detach"});
+      }
+      if (slug == "merge") {
+        (void)merge_with_stash(runner.real, folder, "own.txt", "main");
+      } else if (slug == "squash") {
+        commit_file(runner.real, folder, "both.txt", "mine\n");
+        write_file(folder / "own.txt", "stashed\n");
+        stops(folder, {"merge", "--squash", "--autostash", "main"});
+      } else if (slug.starts_with("bisect")) {
+        if (slug == "bisect") {
+          (void)git(folder, {"merge", "-q", "--ff-only", "main"});
+        } else {
+          (void)git(folder, {"switch", "-q", "--detach", "main"});
+          commit_file(runner.real, folder, "only.txt");
+        }
+        (void)git(folder, {"bisect", "start", "HEAD", start});
+      } else if (slug.starts_with("rebase")) {
+        commit_file(runner.real, folder, "both.txt", "mine\n");
+        if (!slug.ends_with("detached")) {
+          write_file(folder / "own.txt", "stashed\n");
+        }
+        stops(folder, {"rebase", "--autostash",
+                       slug.starts_with("rebase-apply") ? "--apply" : "--merge", "main"});
+      } else {
+        (void)git(folder, {"merge", "-q", "--ff-only", "main"});
+        stops(folder, slug == "revert" ? std::vector<std::string>{"revert", "--no-edit", "main~1"}
+                                       : std::vector<std::string>{"cherry-pick", "main~1", "main"});
+        if (slug == "cherry-picks-left") {
+          commit_file(runner.real, folder, "both.txt", "resolved\n");
+        }
+      }
+
+      // Nothing is saved, closed or removed.
+      auto const kept = remove(slug, false);
+      expect(!kept && fs::exists(folder) && !fs::exists(repo / ".planning")) << slug;
+      std::string const message = kept ? "removed" : kept.error().message;
+      expect(message.contains("(" + state.file + ")") && message.contains("git status")
+             && !message.contains("--force"))
+        << slug << message;
+
+      std::string id;
+      if (!state.held.empty()) {
+        fs::path const file =
+          fs::path(git(folder, {"rev-parse", "--absolute-git-dir"})) / state.held;
+        std::getline(std::ifstream(file), id);
+        expect(id.size() == 40) << slug << id;
+        // An id that cannot be read is not left out.
+        if (slug != "bisect-detached") { // There, it could be the name of a branch.
+          write_file(file, "garbage\n");
+          auto const unread = remove(slug, true);
+          expect(!unread && unread.error().message.contains(file.string())) << slug;
+          expect(fs::exists(folder) && !fs::exists(repo / ".planning")) << slug;
+          write_file(file, id + "\n");
+        }
+      }
+      auto const gone = remove(slug, true);
+      expect(gone && !fs::exists(folder)) << slug << (gone ? "" : gone.error().message);
+      expect(id.empty() ? !out.str().contains("Git operation")
+                        : out.str().contains(state.held + " " + id + "\n"))
+        << slug << out.str();
+      expect(!out.str().contains("BISECT_START wt/")) << slug << out.str();
+      fs::remove_all(repo / ".planning");
+    }
+
+    // A merge that starts after the first check.
+    auto const late = base / "work" / "repo" / "late";
+    (void)git(repo, {"worktree", "add", "-q", "-b", "wt/late", late.string(), start});
+    during_scan = [&] { (void)merge_with_stash(runner.real, late, "own.txt", "main"); };
+    auto const started = remove("late", false);
+    expect(!started && !during_scan && fs::exists(late));
+    expect(!started && started.error().message.contains("(MERGE_HEAD)"));
+    (void)git(late, {"merge", "--abort"});
+    (void)git(late, {"checkout", "-q", "HEAD", "--", "own.txt"});
+
+    // With reftable, only Git knows the stash. When it cannot say, nothing is removed.
+    std::string const stash(40, 'a');
+    for (int const code : {0, 124, 128}) {
+      stash_ref = shipkit::ProcessResult{code, code == 0 ? stash + "\n" : "", "", code == 124};
+      auto const kept = remove("late", false);
+      expect(!kept && kept.error().message.contains("MERGE_AUTOSTASH")) << code;
+      auto const forced = code == 0 ? kept : remove("late", true);
+      expect(!forced && fs::exists(late)) << code;
+      expect(code == 0 || forced.error().message.contains("cannot read the commit in")) << code;
+    }
+    stash_ref = shipkit::ProcessResult{0, stash + "\n", "", false};
+    expect(remove("late", true) && out.str().contains("MERGE_AUTOSTASH " + stash + "\n"))
+      << out.str();
+    stash_ref.reset();
+
+    // After the abort, the stashed change is back and keeps the worktree.
+    auto const back = base / "work" / "repo" / "back";
+    (void)git(repo, {"worktree", "add", "-q", "-b", "wt/back", back.string(), start});
+    (void)merge_with_stash(runner.real, back, "own.txt", "main");
+    (void)git(back, {"merge", "--abort"});
+    auto const dirty = remove("back", false);
+    expect(!dirty && dirty.error().message.contains("has modified or untracked files"));
+    expect(snapshot(back)["own.txt"].contains("stashed"));
   };
 
   "worktree new takes a plan name that is free where the plan is saved later"_test = [] {
