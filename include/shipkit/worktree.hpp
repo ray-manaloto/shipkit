@@ -54,8 +54,17 @@ struct WorktreeAuditEntry {
   int local_only = 0;
   double age_days = 0.0;
   std::optional<bool> dirty;
+  // Days since the newest changed or untracked file was written. Unset without changes, and when
+  // it is unknown, for example because files were only deleted.
+  std::optional<double> dirty_age_days;
   bool locked = false;
   bool prunable = false;
+};
+
+struct WorktreeStash {
+  std::string commit;
+  std::string subject;
+  double age_days = 0.0;
 };
 
 struct WorktreePruneReport {
@@ -79,6 +88,9 @@ struct WorktreeAuditReport {
   std::optional<WorktreePruneReport> prune;
   std::vector<std::string> doctor_warnings;
   std::string doctor_summary;
+  // The stashes of the repository, newest first. Unset when they were not read (`--doctor`), so
+  // that an empty list always means that there are none.
+  std::optional<std::vector<WorktreeStash>> stashes;
 };
 
 inline constexpr std::string_view kWorktreeRootEnv = "SHIPKIT_WORKTREE_ROOT";

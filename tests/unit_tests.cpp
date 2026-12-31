@@ -12,9 +12,12 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <functional>
+#include <glaze/glaze.hpp>
 #include <iostream>
 #include <iterator>
 #include <map>
@@ -1244,6 +1247,23 @@ jobs:
     expect(
       std::filesystem::is_regular_file(main_repo / ".planning" / "plan-merged" / "task_plan.md"));
 
+    // Unreadable stashes do not stop the pruning. The run fails and says what is gone.
+    auto wt_again = tmp.path / "repo-again";
+    (void)git_cmd(runner, main_repo,
+                  {"worktree", "add", "-q", "-b", "wt/again", wt_again.string()});
+    commit_file(runner, wt_again, "again.txt");
+    write_file(wt_again / "mise.local.toml", "[env]\nPLAN_ID = \"plan-merged\"\n");
+    (void)git_cmd(runner, main_repo, {"merge", "-q", "--no-ff", "-m", "merge again", "wt/again"});
+    (void)git_cmd(runner, main_repo, {"push", "-q", "origin", "main"});
+    write_file(main_repo / ".git" / "refs" / "stash", "garbage\n");
+    auto no_stash = shipkit::run_worktree_audit(runner, {main_repo, std::nullopt, true, false, 3.0},
+                                                out, err_out);
+    std::filesystem::remove(main_repo / ".git" / "refs" / "stash");
+    expect(!std::filesystem::exists(wt_again));
+    expect(
+      !no_stash.has_value()
+      && no_stash.error().message.contains("pruned before: removed worktree " + wt_again.string()));
+
     std::ostringstream doc_out;
     int doc_rc = shipkit::run_worktree_audit_doctor(runner, main_repo, 3.0, 0.0, doc_out);
     expect(doc_rc == 0);
@@ -1254,6 +1274,306 @@ jobs:
                                                out, err_out);
     expect(doc_rep.has_value()) << (doc_rep.has_value() ? "" : doc_rep.error().message);
     expect(!doc_rep->doctor_summary.empty());
+  };
+
+  "worktree audit shows how old uncommitted changes are"_test = [] {
+    namespace fs = std::filesystem;
+    TempDir tmp("shipkit-audit-dirty-age");
+    ScopedEnv git_no_sys("GIT_CONFIG_NOSYSTEM", "1");
+    ScopedEnv git_no_glob("GIT_CONFIG_GLOBAL", "/dev/null");
+    MockRunner runner;
+    auto const repo = tmp.path / "repo";
+    (void)git_cmd(runner, tmp.path, {"init", "-q", "-b", "main", repo.string()});
+    write_file(repo / ".gitignore", "*.log\n");
+    write_file(repo / "folder" / "inner.txt", "inner");
+    // Read as a status record, this name would point at the unchanged clean.txt.
+    write_file(repo / "?? clean.txt", "a file that is renamed below\n");
+    write_file(repo / "clean.txt", "clean");
+    (void)git_cmd(runner, repo, {"add", "."});
+    commit_file(runner, repo, "a.txt");
+    // With this setting git puts a header before the changed files.
+    (void)git_cmd(runner, repo, {"config", "status.showStash", "true"});
+    write_file(repo / "a.txt", "parked");
+    (void)git_cmd(runner, repo, {"stash", "push", "-q"});
+    auto const outside = tmp.path / "outside";
+    write_file(outside / "inner.txt", "written today");
+
+    auto write_old = [](fs::path const &file, int days) {
+      if (!fs::is_symlink(fs::symlink_status(file))) {
+        write_file(file, "changed " + std::to_string(days));
+      }
+      timespec const when{::time(nullptr) - (days * 86400) - 3600, 0};
+      timespec const times[2] = {when, when};
+      expect(::utimensat(AT_FDCWD, file.c_str(), times, AT_SYMLINK_NOFOLLOW) == 0);
+    };
+    auto add_submodule = [&](fs::path const &wt) {
+      (void)git_cmd(
+        runner, wt,
+        {"-c", "protocol.file.allow=always", "submodule", "add", "-q", repo.string(), "sub"});
+      (void)git_cmd(runner, wt, {"commit", "-q", "-m", "submodule"});
+    };
+    struct Case {
+      std::string name;
+      std::function<void(fs::path const &)> change;
+      std::optional<int> days;
+    };
+    std::vector<Case> const cases{
+      {"changed", [&](fs::path const &wt) { write_old(wt / "a.txt", 5); }, 5},
+      {"today", [&](fs::path const &wt) { write_file(wt / "a.txt", "now"); }, 0},
+      {"space",
+       [&](fs::path const &wt) {
+         write_old(wt / "a.txt", 9);
+         write_old(wt / " with space ", 8);
+       },
+       8},
+      {"quote",
+       [&](fs::path const &wt) {
+         write_old(wt / "a.txt", 9);
+         write_old(wt / "quo\"te\\", 7);
+       },
+       7},
+      {"line-break",
+       [&](fs::path const &wt) {
+         write_old(wt / "a.txt", 9);
+         write_old(wt / "line\nbreak", 6);
+       },
+       6},
+      {"renamed",
+       [&](fs::path const &wt) {
+         (void)git_cmd(runner, wt, {"mv", "?? clean.txt", "new name.txt"});
+         timespec const when{::time(nullptr) - (6 * 86400) - 3600, 0};
+         timespec const times[2] = {when, when};
+         expect(::utimensat(AT_FDCWD, (wt / "new name.txt").c_str(), times, 0) == 0);
+       },
+       6},
+      {"new-folder",
+       [&](fs::path const &wt) {
+         write_old(wt / "new" / "one", 11);
+         write_old(wt / "new" / "deep" / "two", 4);
+         write_file(wt / "new" / "ignored.log", "now");
+       },
+       4},
+      {"other-repository",
+       [&](fs::path const &wt) {
+         (void)git_cmd(runner, wt, {"init", "-q", "nested"});
+         write_old(wt / "nested" / "deep" / "file", 3);
+         fs::create_directory_symlink(outside, wt / "nested" / "folder-link");
+         write_old(wt / "nested" / "folder-link", 10);
+         fs::create_symlink(outside / "inner.txt", wt / "nested" / "link");
+         write_old(wt / "nested" / "link", 10);
+         // Git would run this command in every status of that repository.
+         write_script(tmp.path / "command.sh", "touch '" + (tmp.path / "ran").string() + "'\n");
+         (void)git_cmd(runner, wt / "nested",
+                       {"config", "core.fsmonitor", (tmp.path / "command.sh").string()});
+       },
+       3},
+      {"own-worktree-inside",
+       [&](fs::path const &wt) {
+         (void)git_cmd(runner, wt, {"worktree", "add", "-q", "-b", "inner", "inner"});
+         write_file(wt / "inner" / "today", "now");
+         write_old(wt / "a.txt", 5);
+       },
+       5},
+      {"submodule",
+       [&](fs::path const &wt) {
+         add_submodule(wt);
+         write_file(wt / "sub" / "ignored.log", "now");
+         write_old(wt / "sub" / "a.txt", 13);
+         write_old(wt / "sub" / "new", 7);
+       },
+       7},
+      {"submodule-new-commit",
+       [&](fs::path const &wt) {
+         add_submodule(wt);
+         commit_file(runner, wt / "sub", "committed");
+       },
+       std::nullopt},
+      {"links",
+       [&](fs::path const &wt) {
+         fs::create_symlink(outside / "inner.txt", wt / "link");
+         write_old(wt / "link", 14);
+         // folder/inner.txt counts as deleted, although the path leads to a file.
+         fs::remove_all(wt / "folder");
+         fs::create_directory_symlink(outside, wt / "folder");
+         write_old(wt / "folder", 12);
+       },
+       12},
+      {"deleted-and-changed",
+       [&](fs::path const &wt) {
+         fs::remove(wt / "clean.txt");
+         write_old(wt / "a.txt", 2);
+       },
+       2},
+      {"deleted", [&](fs::path const &wt) { fs::remove(wt / "a.txt"); }, std::nullopt},
+    };
+    auto const place = [&](std::string const &name) { return tmp.path / ("repo-" + name); };
+    auto add = [&](std::string const &name) {
+      (void)git_cmd(runner, repo,
+                    {"worktree", "add", "-q", "-b", "wt/" + name, place(name).string()});
+    };
+    add("clean");
+    for (auto const &c : cases) {
+      add(c.name);
+      c.change(place(c.name));
+    }
+    // Root may read every folder.
+    bool const can_lock = ::geteuid() != 0;
+    auto const locked = place("unreadable") / "locked";
+    if (can_lock) {
+      add("unreadable");
+      write_old(place("unreadable") / "a.txt", 5);
+      write_file(locked / "file", "now");
+      fs::permissions(locked, fs::perms::none);
+    }
+
+    std::ostringstream out;
+    std::ostringstream err_out;
+    auto const res =
+      shipkit::run_worktree_audit(runner, {repo, std::nullopt, false, false, 3.0}, out, err_out);
+    if (can_lock) {
+      fs::permissions(locked, fs::perms::owner_all);
+    }
+    expect(res.has_value()) << (res.has_value() ? "" : res.error().message);
+    auto check = [&](std::string const &name, bool dirty, std::optional<int> days) {
+      auto const it = std::ranges::find(res->entries, std::optional<std::string>("wt/" + name),
+                                        &shipkit::WorktreeAuditEntry::branch);
+      expect(it != res->entries.end()) << name;
+      expect(it->dirty == dirty) << name;
+      expect(it->dirty_age_days.has_value() == days.has_value()) << name;
+      if (days.has_value() && it->dirty_age_days.has_value()) {
+        expect(static_cast<int>(*it->dirty_age_days) == *days) << name << *it->dirty_age_days;
+      }
+      std::string const note = !dirty ? ""
+                               : days.has_value()
+                                 ? std::format("; dirty (newest file {}d old)", *days)
+                                 : "; dirty (age unknown)";
+      expect(out.str().contains("worktree " + place(name).string() + note + "\n")) << name;
+    };
+    check("clean", false, std::nullopt);
+    for (auto const &c : cases) {
+      check(c.name, true, c.days);
+    }
+    if (can_lock) {
+      check("unreadable", true, std::nullopt);
+    }
+    expect(!fs::exists(tmp.path / "ran")) << "the audit ran a command of another repository";
+
+    // The doctor run has a time budget and looks at neither.
+    runner.recorded.clear();
+    auto const doctor =
+      shipkit::run_worktree_audit(runner, {repo, std::nullopt, false, true, 3.0}, out, err_out);
+    expect(doctor.has_value() && !doctor->stashes.has_value());
+    // The report must not look as if there were no stashes.
+    auto const json = glz::write_json(*doctor).value_or("");
+    expect(json.contains("doctor_summary") && !json.contains("stashes")) << json;
+    expect(!runner.recorded.empty());
+    for (auto const &argv : runner.recorded) {
+      expect(!std::ranges::contains(argv, std::string("status"))
+             && !std::ranges::contains(argv, std::string("refs/stash")));
+    }
+  };
+
+  "worktree audit lists the stashes and fails when git cannot read them"_test = [] {
+    namespace fs = std::filesystem;
+    TempDir tmp("shipkit-audit-stashes");
+    ScopedEnv git_no_sys("GIT_CONFIG_NOSYSTEM", "1");
+    ScopedEnv git_no_glob("GIT_CONFIG_GLOBAL", "/dev/null");
+    shipkit::SystemProcessRunner runner;
+    auto const repo = tmp.path / "repo";
+    (void)git_cmd(runner, tmp.path, {"init", "-q", "-b", "main", repo.string()});
+    commit_file(runner, repo, "a.txt");
+    (void)git_cmd(runner, repo, {"branch", "same"});
+    (void)git_cmd(runner, repo, {"checkout", "-q", "-b", "topic"});
+    commit_file(runner, repo, "b.txt");
+    (void)git_cmd(runner, repo, {"checkout", "-q", "main"});
+    (void)git_cmd(runner, repo, {"merge", "-q", "--no-ff", "-m", "merge topic", "topic"});
+    auto const linked = tmp.path / "linked";
+    (void)git_cmd(runner, repo, {"worktree", "add", "-q", "-b", "wt/linked", linked.string()});
+
+    std::ostringstream out;
+    std::ostringstream err_out;
+    auto audit = [&](fs::path const &where, bool prune = false) {
+      out.str("");
+      return shipkit::run_worktree_audit(runner, {where, std::nullopt, prune, false, 3.0}, out,
+                                         err_out);
+    };
+    auto const none = audit(repo);
+    expect(none.has_value() && none->stashes.has_value() && none->stashes->empty());
+    expect(out.str().contains("stashes: 0\n"));
+    expect(glz::write_json(*none).value_or("").contains(R"("stashes":[])"));
+    auto const bare = tmp.path / "bare.git";
+    (void)git_cmd(runner, tmp.path, {"clone", "-q", "--bare", repo.string(), bare.string()});
+    expect(audit(bare).has_value());
+    {
+      ScopedEnv trace("GIT_TRACE", "1"); // Git repeats its command line on stderr.
+      expect(audit(repo).has_value());
+    }
+
+    std::vector<std::string> const subjects{
+      "three days", "colour \x1b[31m calf\xe9 \xc3\xa9 \xc2\x9b \xed\xa0\x80 \xe2\x82", "today"};
+    std::vector<int> const days{3, 1, 0};
+    for (std::size_t i = 0; i < subjects.size(); ++i) {
+      ScopedEnv when("GIT_COMMITTER_DATE",
+                     "@" + std::to_string(::time(nullptr) - (days[i] * 86400) - 3600) + " +0000");
+      write_file(repo / "a.txt", subjects[i]);
+      (void)git_cmd(runner, repo, {"stash", "push", "-q", "-m", subjects[i]});
+    }
+    // They belong to the repository, so every worktree shows the same list once.
+    for (auto const &where : {repo, linked}) {
+      auto const res = audit(where);
+      expect(res.has_value()) << (res.has_value() ? "" : res.error().message);
+      expect(res.has_value() && res->stashes.has_value() && res->stashes->size() == std::size_t{3});
+      if (!res.has_value() || !res->stashes.has_value() || res->stashes->size() != 3) {
+        continue;
+      }
+      auto const &found = *res->stashes;
+      expect(found[0].subject == "On main: today");
+      // The control characters are gone, a valid letter stays and the rest is not UTF-8.
+      expect(found[1].subject == "On main: colour  [31m calf? \xc3\xa9   ??? ??")
+        << found[1].subject;
+      expect(found[2].subject == "On main: three days");
+      for (std::size_t i = 0; i < 3; ++i) {
+        expect(static_cast<int>(found[i].age_days) == days[2 - i]);
+        expect(found[i].commit
+               == git_cmd(runner, repo, {"rev-parse", std::format("stash@{{{}}}", i)}));
+      }
+      expect(out.str().contains("stashes: 3\n"));
+      expect(out.str().contains("   3d  On main: three days\n"));
+    }
+
+    // With all but a missing newest commit `git stash list` succeeds, and its list is too short.
+    auto const git_dir = repo / ".git";
+    auto object = [&](std::string const &stash) {
+      auto const sha = git_cmd(runner, repo, {"rev-parse", stash});
+      return git_dir / "objects" / sha.substr(0, 2) / sha.substr(2);
+    };
+    auto const log = git_dir / "logs" / "refs" / "stash";
+    std::ifstream log_file(log, std::ios::binary);
+    std::string entries((std::istreambuf_iterator<char>(log_file)),
+                        std::istreambuf_iterator<char>());
+    entries.resize(entries.rfind('\n', entries.size() - 2) + 1);
+    std::vector<std::pair<fs::path, std::optional<std::string>>> const damages{
+      {git_dir / "refs" / "stash", "garbage\n"},
+      {log, ""},
+      {log, entries}, // Without the newest one.
+      {object("stash@{0}"), std::nullopt},
+      {object("stash@{1}"), std::nullopt},
+      {object("stash@{2}"), std::nullopt}};
+    for (auto const &[broken, content] : damages) {
+      auto const kept = tmp.path / "kept";
+      fs::rename(broken, kept);
+      if (content.has_value()) {
+        write_file(broken, *content);
+      }
+      auto const res = audit(repo);
+      expect(!res.has_value() && res.error().message.contains("cannot read the stashes"))
+        << broken.string();
+      // Pruning still does what it did before, then the run fails.
+      expect(!audit(repo, true).has_value());
+      expect(out.str().contains("kept: topic: ")) << out.str();
+      fs::rename(kept, broken);
+    }
+    expect(audit(repo).has_value());
   };
 
   "pr land refuses main checkout"_test = [] {
