@@ -4187,7 +4187,7 @@ jobs:
     // rm finds each worktree through git, whichever layout it uses and whether or not the
     // environment still names the root it was created under.
     {
-      auto res = shipkit::run_worktree_rm(runner, {"stray", true, false, main_repo});
+      auto res = shipkit::run_worktree_rm(runner, {"stray", true, false, main_repo}, out);
       expect(res.has_value()) << (res.has_value() ? "" : res.error().message);
       expect(res.has_value()
              && (res.has_value()
@@ -4201,18 +4201,228 @@ jobs:
       auto new2 = root / "repo" / "new2";
       (void)git_cmd(runner, main_repo, {"worktree", "add", "-q", "-b", "wt/sib2", sib2.string()});
       (void)git_cmd(runner, main_repo, {"worktree", "add", "-q", "-b", "wt/new2", new2.string()});
-      auto r1 = shipkit::run_worktree_rm(runner, {"sib2", false, false, main_repo});
+      auto r1 = shipkit::run_worktree_rm(runner, {"sib2", false, false, main_repo}, out);
       expect(r1.has_value()
              && shipkit::util::normalize_path(r1->worktree_dir)
                   == shipkit::util::normalize_path(sib2)
              && r1->removed_worktree && r1->deleted_branch);
       ScopedEnv unset_root("SHIPKIT_WORKTREE_ROOT", std::nullopt);
-      auto r2 = shipkit::run_worktree_rm(runner, {"new2", false, false, main_repo});
+      auto r2 = shipkit::run_worktree_rm(runner, {"new2", false, false, main_repo}, out);
       expect(r2.has_value()
              && shipkit::util::normalize_path(r2->worktree_dir)
                   == shipkit::util::normalize_path(new2)
              && r2->removed_worktree && r2->deleted_branch);
       expect(!fs::exists(sib2) && !fs::exists(new2));
+    }
+  };
+
+  "worktree rm saves the plans, also with --force"_test = [] {
+    namespace fs = std::filesystem;
+    TempDir tmp("shipkit-rm-plans");
+    ScopedEnv git_no_sys("GIT_CONFIG_NOSYSTEM", "1");
+    ScopedEnv git_no_glob("GIT_CONFIG_GLOBAL", "/dev/null");
+    ScopedEnv home("HOME", tmp.path.string());
+    ScopedEnv root("SHIPKIT_WORKTREE_ROOT", (tmp.path / "work").string());
+    auto const main_repo = tmp.path / "repo";
+    auto const plans = main_repo / ".planning";
+    bool unlisted = false; // Git cannot list the commits of the branch.
+    fs::path moving; // A worktree that commits as soon as its plan is saved.
+    fs::path moving_after;
+    MockRunner runner;
+    runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+      if (spec.argv.front() == "hc") {
+        return {0, "[]", "", false};
+      }
+      if (spec.argv.front() == "ps") {
+        return {0, "1 0 S init\n", "", false};
+      }
+      if (unlisted && std::ranges::contains(spec.argv, std::string("--branches"))) {
+        return {128, "", "fatal: bad object", false};
+      }
+      if (!moving.empty() && fs::exists(moving_after)) {
+        commit_file(runner.real, std::exchange(moving, {}), "moved.txt");
+      }
+      return runner.real.run(spec);
+    };
+    auto git = [&](fs::path const &where, std::vector<std::string> args) {
+      return git_cmd(runner, where, std::move(args));
+    };
+    (void)git(tmp.path, {"init", "-q", "-b", "main", main_repo.string()});
+    write_file(main_repo / ".gitignore", ".planning\n");
+    // Git does not see a line with "only" in this file.
+    write_file(main_repo / ".gitattributes", ".planning/README.md filter=drop\n");
+    (void)git(main_repo, {"config", "filter.drop.clean", "sed /only/d"});
+    (void)git(main_repo, {"add", ".gitignore", ".gitattributes"});
+    (void)git(main_repo, {"commit", "-q", "-m", "base"});
+    auto const base = git(main_repo, {"rev-parse", "HEAD"});
+    write_file(plans / "README.md", "tracked\n");
+    (void)git(main_repo, {"add", "-f", ".planning/README.md"});
+    (void)git(main_repo, {"commit", "-q", "-m", "a loose file"});
+
+    struct Case {
+      std::string_view mode;
+      std::string_view refusal; // Empty: the worktree is removed.
+    };
+    for (bool const force : {false, true}) {
+      for (auto const &[mode, refusal] : std::initializer_list<Case>{
+             {"new", ""},
+             {"same", ""},
+             {"none", ""},
+             {"other", "/.planning/plan-other"},
+             {"loose",
+              "loose/.planning/other.txt: are not plan folders and would be deleted with the "
+              "worktree. Move them into a plan folder or out of the worktree."},
+             {"dirty", force ? "" : "dirty has modified or untracked files"},
+             // Loose files that Git tracks refuse too, whatever Git says about them.
+             {"tracked", "tracked/.planning/README.md: is not a plan folder"},
+             {"filtered", "filtered/.planning/README.md: is not a plan folder"},
+             {"unborn", force ? "unborn/.planning/notes.md: is not a plan folder"
+                              : "unborn has modified or untracked files"},
+             {"followed", ""},
+             {"unmerged", ""},
+             {"unlisted", force ? "cannot list the commits that would go with wt/unlisted" : ""},
+             {"moving", force ? "wt/moving changed after its commits were listed" : ""},
+             {"locked", "locked is locked. When nobody needs it, run git worktree unlock "},
+             {"broken", "broken has no valid .git file"},
+           }) {
+        auto const label = std::string(mode) + (force ? " with --force" : "");
+        std::string const slug(mode);
+        auto const where = tmp.path / "work" / (force ? "forced" : "plain") / slug;
+        std::vector<std::string> add{"worktree", "add", "-q", "-b", "wt/" + slug, where.string()};
+        if (mode == "unborn") {
+          add.insert(add.begin() + 2, "--orphan");
+        } else {
+          add.push_back(mode == "tracked" || mode == "filtered" ? "main" : base);
+        }
+        (void)git(main_repo, add);
+        auto remove = [&](std::ostream &out) {
+          return shipkit::run_worktree_rm(runner, {slug, force, false, main_repo}, out);
+        };
+        auto const name = "plan-" + slug;
+        auto const saved = plans / name;
+        fs::remove_all(saved);
+        if (mode != "none") {
+          write_file(where / ".planning" / name / "notes.md", "notes");
+        }
+        std::int64_t lost = 0;
+        if (mode == "same" || mode == "other") {
+          write_file(saved / "notes.md", mode == "same" ? "notes" : "another plan");
+        } else if (mode == "loose") {
+          write_file(where / ".planning" / "notes.md", "only copy");
+          write_file(where / ".planning" / "other.txt", "only copy");
+        } else if (mode == "dirty") {
+          write_file(where / "draft.txt", "given up with --force");
+        } else if (mode == "filtered") {
+          write_file(where / ".planning" / "README.md", "tracked\nonly copy\n");
+          (void)git(where, {"add", "-f", ".planning/README.md"});
+          expect(git(where, {"status", "--porcelain"}).empty());
+        } else if (mode == "unborn") {
+          write_file(where / ".planning" / "notes.md", "only copy");
+          (void)git(where, {"add", "-f", ".planning/notes.md"});
+        } else if (mode == "followed") {
+          // Do what the message says, to the letter. The other commit stays without --force.
+          commit_file(runner, where, "work.txt");
+          write_file(where / ".planning" / "notes.md", "only copy");
+          (void)git(where, {"add", "-f", ".planning/notes.md"});
+          (void)git(where, {"commit", "-q", "-m", "notes"});
+          std::ostringstream out;
+          auto const first = remove(out);
+          std::string const message = first ? "" : first.error().message;
+          expect(message.contains("followed/.planning/notes.md: is not a plan folder and would be "
+                                  "deleted with the worktree. Move it into a plan folder or out of "
+                                  "the worktree. Commit that if Git tracks it, and run this again")
+                 && !message.contains("--force") && out.str().empty())
+            << label << message;
+          fs::rename(where / ".planning" / "notes.md", where / ".planning" / name / "kept.md");
+          (void)git(where, {"commit", "-q", "-a", "-m", "move"});
+          lost = 3;
+        } else if (mode == "unmerged") {
+          for (int i = 0; i < (force ? 12 : 1); ++i) {
+            commit_file(runner, where, "work" + std::to_string(i) + ".txt");
+            if (force && i == 0) {
+              (void)git(where, {"branch", "keeps-the-first"});
+            }
+          }
+          lost = 11;
+        } else if (mode == "unlisted") {
+          commit_file(runner, where, "work.txt");
+          unlisted = true;
+        } else if (mode == "moving") {
+          moving = where;
+          moving_after = saved;
+        } else if (mode == "locked") {
+          (void)git(main_repo, {"worktree", "lock", where.string()});
+        } else if (mode == "broken") {
+          fs::remove(where / ".git");
+        }
+        auto const tip =
+          git(main_repo, {"for-each-ref", "--format=%(objectname)", "refs/heads/wt/" + slug});
+        auto const before = snapshot(plans);
+        auto const kept = snapshot(where / ".planning");
+
+        std::ostringstream out;
+        auto const result = remove(out);
+        std::string const message = result ? "" : result.error().message;
+        auto const target = shipkit::util::normalize_path(saved);
+        bool const stays = !force && (lost > 0 || mode == "unlisted" || mode == "moving");
+        if (!refusal.empty()) {
+          expect(!result && message.contains(refusal) && !message.contains("--force"))
+            << label << message;
+          expect(mode != "loose" || message.contains("loose/.planning/notes.md, ")) << message;
+          expect(fs::exists(where) && out.str().empty()) << label << out.str();
+          if (mode == "moving") {
+            expect(message.contains("Already saved: " + target.string())) << label << message;
+          } else {
+            expect(snapshot(plans) == before && snapshot(where / ".planning") == kept) << label;
+          }
+        } else {
+          expect(!fs::exists(where)) << label << message;
+          expect(mode == "none" ? snapshot(plans) == before : snapshot(saved).contains("notes.md"))
+            << label;
+          expect(mode != "followed" || snapshot(saved)["kept.md"] == "file only copy") << label;
+          if (stays) {
+            // Git keeps a branch that is not merged. The message says where the plan went.
+            expect(!result && message.contains("The worktree is removed")
+                   && message.contains(target.string()) && !message.contains("--force"))
+              << label << message;
+            expect(!git(main_repo, {"for-each-ref", "refs/heads/wt/" + slug}).empty()) << label;
+          } else {
+            expect(result && result->removed_worktree && result->deleted_branch)
+              << label << message;
+            auto const want = mode == "none" ? std::vector<fs::path>{} : std::vector{target};
+            expect(result && result->saved_plans == want) << label;
+          }
+          if (force) {
+            // What goes with the branch is printed and in the report.
+            auto const line =
+              "deleting wt/" + slug + ", last commit " + tip
+              + ". Commits that no other branch or remote has: " + std::to_string(lost) + "\n";
+            expect(out.str().contains(line)) << label << out.str();
+            expect(out.str().contains("  and 1 more\n") == (mode == "unmerged")) << out.str();
+            expect(result && result->last_commit == tip && result->lost_commit_count == lost
+                   && std::ssize(result->lost_commits) == std::min<std::int64_t>(lost, 10))
+              << label;
+            expect(result && (lost == 0 || result->lost_commits.front().starts_with(tip + " ")))
+              << label;
+          } else {
+            expect(out.str().empty()) << label << out.str();
+          }
+        }
+        unlisted = false;
+        moving.clear();
+        if (mode == "locked") {
+          (void)git(main_repo, {"worktree", "unlock", where.string()});
+        }
+        if (mode == "broken") {
+          fs::remove_all(where);
+          (void)git(main_repo, {"worktree", "prune"});
+        } else if (fs::exists(where)) {
+          (void)git(main_repo, {"worktree", "remove", "--force", where.string()});
+        }
+        if (!git(main_repo, {"for-each-ref", "refs/heads/wt/" + slug}).empty()) {
+          (void)git(main_repo, {"branch", "-D", "wt/" + slug});
+        }
+      }
     }
   };
 

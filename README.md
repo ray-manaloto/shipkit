@@ -13,7 +13,7 @@ mise use -g "github:ray-manaloto/shipkit@0.1.10"
 - `shipkit pr ship` — run repo gates, push `wt/*`, open or inspect PR, wait via `gh event listen`, sweep bot comments, and print `READY` with the sanctioned merge command.
 - `shipkit pr land` — verify merged state and `post-task-learn` review, fast-forward base, run repo post-land hooks, save every plan folder in `.planning/`, remove worktree and branch, and tidy finished Herdr agent tabs.
 - `shipkit worktree new <slug>` — create the worktree (see [Worktree location](#worktree-location)) on `wt/<slug>`, initialize `planning-with-files`, optionally link `--issue`, and pin `mise.local.toml`.
-- `shipkit worktree rm <slug>` — remove the worktree checked out on `wt/<slug>` (wherever git lists it) and delete the branch.
+- `shipkit worktree rm <slug>` — remove the worktree checked out on `wt/<slug>` (wherever git lists it), save every plan folder in `.planning/` and delete the branch.
 - `shipkit worktree audit` — classify local branches/worktrees (`--prune-merged`, `--doctor`), list the stashes and show how old
   uncommitted changes are. In the JSON report, `stashes` holds `commit`, `subject` and `age_days` of each stash, and `dirty_age_days` of a
   worktree counts the days since its newest changed or untracked file was written. A submodule counts with its
@@ -150,11 +150,18 @@ It leaves that checkout's files and index alone, skips `land:post` and saves the
 `<git-common-dir>/.planning/`. A base branch with unpushed commits or checked out in another worktree
 blocks the update. On the base branch, tracked changes still block landing.
 
-Landing and `worktree audit --prune-merged` save every plan folder in `.planning/` before they remove a
-worktree. Saving never overwrites a plan: an identical folder is skipped, and one that differs refuses.
-Any other entry directly in `.planning/` refuses too, except for `.active_plan`, which is dropped, and
-unchanged files that Git tracks. A `.planning` that is itself a link always refuses. A refusal names the
-entry and keeps the worktree. When a later step fails, the message names the plans that are already saved.
+Landing, `worktree audit --prune-merged` and `worktree rm` save every plan folder in `.planning/` before
+they remove a worktree. `worktree rm --force` gives up changes in the tree, but not plans: it saves and
+refuses in the same way. Saving never overwrites a plan: an identical folder is skipped, and one that
+differs refuses. Any other entry directly in `.planning/` refuses too, except for `.active_plan`, which is
+dropped, and unchanged files that Git tracks. A `.planning` that is itself a link always refuses. A refusal
+names the entry and keeps the worktree. When a later step fails, the message names the plans that are
+already saved.
+
+`worktree rm` can delete commits that are not merged. So there, files directly in `.planning/` that Git tracks
+refuse too, changed or not. Move them into a plan folder or out of the worktree, commit that and run it again.
+Before `--force` deletes the branch, it prints the last commit and the commits that no other branch or remote
+has. In the JSON report they are `last_commit`, `lost_commit_count` and `lost_commits` (the newest ten).
 
 Shipkit reports plain terminals using the worktree. Move their shell to another directory or close them before retrying. Before retiring agent tabs or saving plans, Shipkit checks the registered worktree, Git locks, directory permissions and, for unforced Git removal, cleanliness and submodules.
 

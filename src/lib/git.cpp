@@ -830,9 +830,21 @@ auto preflight_retirement(GitClient const &git, ProcessRunner &runner,
   auto match = std::ranges::find_if(*entries, [&](auto const &entry) {
     return util::normalize_path(entry.path) == util::normalize_path(root);
   });
-  if (match == entries->end() || match == entries->begin() || match->bare || match->prunable
-      || match->locked) {
-    return err(ExitCode::refused, "target must be a registered, unlocked linked worktree");
+  std::string const must =
+    "target must be a registered, unlocked linked worktree: " + root.string();
+  if (match == entries->end() || match == entries->begin() || match->bare) {
+    return err(ExitCode::refused, must + " is not registered as one");
+  }
+  if (match->locked) {
+    return err(ExitCode::refused, must
+                                    + " is locked. When nobody needs it, run git worktree unlock "
+                                    + root.string() + " and try again");
+  }
+  if (match->prunable) {
+    return err(ExitCode::refused,
+               must
+                 + " has no valid .git file. Keep what you need from the folder, "
+                   "delete it and try again");
   }
   auto admin = git.git({"rev-parse", "--absolute-git-dir"}, {}, root);
   auto common = git.common_dir();
@@ -944,7 +956,8 @@ auto tracked_planning_files(GitClient const &git, std::filesystem::path const &r
 auto GitClient::worktree_remove(std::filesystem::path const &wt_dir, bool force,
                                 std::ostream *land_output, bool force_live_tabs,
                                 std::function<Result<void>()> const &verify,
-                                std::optional<std::filesystem::path> const &plan_archive) const
+                                std::optional<std::filesystem::path> const &plan_archive,
+                                bool refuse_tracked) const
   -> Result<std::vector<std::filesystem::path>> {
   std::vector<std::filesystem::path> saved_plans;
   // A saved plan is never deleted, so an error has to say where it is.
@@ -961,12 +974,18 @@ auto GitClient::worktree_remove(std::filesystem::path const &wt_dir, bool force,
   auto refuse_plans = [&](std::string const &reason) {
     return refuse({ExitCode::refused, "cannot preserve the plans: " + reason});
   };
+  auto tracked_files = [&]() -> Result<std::optional<std::set<std::string>>> {
+    if (refuse_tracked) {
+      return std::nullopt;
+    }
+    return tracked_planning_files(*this, wt_dir);
+  };
   auto preflight = [&]() -> Result<void> {
     if (auto ready = preflight_retirement(*this, runner_, wt_dir, force); !ready) {
       return ready;
     }
     if (plan_archive) {
-      auto const tracked = tracked_planning_files(*this, wt_dir);
+      auto const tracked = tracked_files();
       if (!tracked) {
         return std::unexpected(tracked.error());
       }
@@ -994,7 +1013,7 @@ auto GitClient::worktree_remove(std::filesystem::path const &wt_dir, bool force,
     }
   }
   if (plan_archive) {
-    auto const tracked = tracked_planning_files(*this, wt_dir);
+    auto const tracked = tracked_files();
     if (!tracked) {
       return std::unexpected(tracked.error());
     }

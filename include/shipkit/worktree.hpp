@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <ostream>
@@ -40,6 +41,13 @@ struct WorktreeRmOptions {
 struct WorktreeRmReport {
   std::filesystem::path worktree_dir;
   std::string branch;
+  // Where the main checkout holds the plans of the worktree now.
+  std::vector<std::filesystem::path> saved_plans;
+  // With `force`: the last commit of the branch, and how many of its commits no other branch or
+  // remote has, with the newest ten of them.
+  std::string last_commit;
+  std::int64_t lost_commit_count = 0;
+  std::vector<std::string> lost_commits;
   bool removed_worktree = false;
   bool deleted_branch = false;
 };
@@ -149,8 +157,8 @@ struct WorktreeRoot {
                                     std::ostream &out, std::ostream &err_out)
   -> Result<WorktreeNewReport>;
 
-[[nodiscard]] auto run_worktree_rm(ProcessRunner &runner, WorktreeRmOptions const &opts)
-  -> Result<WorktreeRmReport>;
+[[nodiscard]] auto run_worktree_rm(ProcessRunner &runner, WorktreeRmOptions const &opts,
+                                   std::ostream &out) -> Result<WorktreeRmReport>;
 
 [[nodiscard]] auto
 audit_worktrees(ProcessRunner &runner, std::filesystem::path const &repo,
