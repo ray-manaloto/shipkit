@@ -1538,6 +1538,13 @@ jobs:
       ScopedEnv trace("GIT_TRACE", "1"); // Git repeats its command line on stderr.
       expect(audit(repo).has_value());
     }
+    // A ref below refs/stash is no stash, even when it is broken.
+    (void)git_cmd(runner, repo, {"update-ref", "refs/stash/other", "HEAD"});
+    auto const other = audit(repo);
+    expect(other.has_value() && other->stashes.has_value() && other->stashes->empty());
+    write_file(repo / ".git" / "refs" / "stash" / "other", "garbage\n");
+    expect(audit(repo).has_value());
+    fs::remove_all(repo / ".git" / "refs" / "stash");
 
     std::vector<std::string> const subjects{
       "three days", "colour \x1b[31m calf\xe9 \xc3\xa9 \xc2\x9b \xed\xa0\x80 \xe2\x82", "today"};

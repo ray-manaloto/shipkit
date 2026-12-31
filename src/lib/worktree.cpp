@@ -556,15 +556,18 @@ auto read_stashes(GitClient const &git) -> Result<std::vector<WorktreeStash>> {
   auto fail = [](std::string_view why) {
     return err(ExitCode::refused, "cannot read the stashes: " + util::truncate_for_error(why));
   };
-  auto const ref = git.run_raw({"for-each-ref", "--format=%(objectname)", "refs/stash"});
-  auto const newest = util::trim(ref.stdout_str);
+  // The pattern also matches refs below refs/stash, which are no stashes.
+  auto const ref = git.run_raw({"for-each-ref", "--format=%(refname) %(objectname)", "refs/stash"});
+  std::string newest(util::trim(ref.stdout_str));
   std::vector<WorktreeStash> stashes;
-  if (ref.exit_code != 0 || ref.stderr_str.contains("broken ref")) {
+  if (ref.exit_code != 0 || ref.stderr_str.contains("broken ref refs/stash\n")) {
     return fail(ref.stderr_str); // A broken ref is only a warning for git.
   }
-  if (newest.empty()) {
+  constexpr std::string_view stash_ref = "refs/stash ";
+  if (!newest.starts_with(stash_ref)) {
     return stashes;
   }
+  newest.erase(0, stash_ref.size());
   auto const log = git.run_raw({"log", "-z", "-g", "--first-parent", "--no-show-signature",
                                 "--format=%gd%x00%H%x00%ct%x00%gs", "refs/stash", "--"});
   if (log.exit_code != 0) {
