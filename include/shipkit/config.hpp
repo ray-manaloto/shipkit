@@ -14,8 +14,6 @@ namespace shipkit {
 struct ShipConfig {
   std::vector<std::string> required_checks;
   bool allow_skipped_checks = false;
-  // Names from a list in allow_skipped_checks. Only these may be skipped or neutral.
-  std::vector<std::string> allowed_skips;
   std::string author_email;
   std::string base_branch;
   std::string wait_timeout = "10m";
@@ -25,6 +23,9 @@ struct ShipConfig {
   std::string worktree_post_hook;
   // [worktree] root: directory that holds every worktree as <root>/<repo>/<slug>.
   std::optional<std::string> worktree_root;
+  // The names when allow_skipped_checks in .shipkit.toml is a list. Only these may be skipped or
+  // neutral.
+  std::vector<std::string> allowed_skips;
 };
 
 [[nodiscard]] auto load_repo_config(std::filesystem::path const &repo_root) -> Result<ShipConfig>;
