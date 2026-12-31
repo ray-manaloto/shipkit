@@ -105,6 +105,7 @@ root = "~/dev/worktrees" # optional; `--root` and `$SHIPKIT_WORKTREE_ROOT` take 
 - `[worktree] root` places new worktrees at `<root>/<repo>/<slug>` (see the README, "Worktree location"). Unset keeps the sibling `<repo>-<slug>` path; older sibling and `<repo>.worktrees/<slug>` worktrees stay recognised.
 - `land:post` runs in the fast-forwarded main checkout with `VIRTUAL_ENV`, `DOTFILES_DOCTOR_SCOPE`,
   `MISE_PROJECT_ROOT`, and `MISE_CONFIG_ROOT` unset (warn-only).
+  `pr land` holds the landing lock `<git-common-dir>/shipkit-land.lock` through this hook, so the hook must not wait for it.
   If the main checkout is on another branch, landing updates the local base ref directly,
   skips this hook and saves the plans under `<git-common-dir>/.planning/`.
   Landing, `worktree audit --prune-merged` and `worktree rm` (also with `--force`) save every plan folder and never
