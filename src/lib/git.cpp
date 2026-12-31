@@ -957,7 +957,8 @@ auto GitClient::worktree_remove(std::filesystem::path const &wt_dir, bool force,
                                 std::ostream *land_output, bool force_live_tabs,
                                 std::function<Result<void>()> const &verify,
                                 std::optional<std::filesystem::path> const &plan_archive,
-                                bool refuse_tracked) const
+                                bool refuse_tracked,
+                                std::function<Result<void>()> const &last) const
   -> Result<std::vector<std::filesystem::path>> {
   std::vector<std::filesystem::path> saved_plans;
   // A saved plan is never deleted, so an error has to say where it is.
@@ -1035,6 +1036,9 @@ auto GitClient::worktree_remove(std::filesystem::path const &wt_dir, bool force,
     args.emplace_back("--force");
   }
   args.emplace_back(wt_dir.string());
+  if (auto ready = last ? last() : Result<void>{}; !ready) {
+    return refuse(ready.error());
+  }
   auto out = git(std::move(args));
   if (!out.has_value()) {
     return refuse(out.error());
@@ -1043,7 +1047,9 @@ auto GitClient::worktree_remove(std::filesystem::path const &wt_dir, bool force,
 }
 
 auto GitClient::branch_delete(std::string_view branch, bool force) const -> Result<void> {
-  auto out = git({"branch", force ? "-D" : "-d", std::string(branch)});
+  // Without Git's advice to delete a branch that is not merged with -D.
+  auto out = git(
+    {"-c", "advice.forceDeleteBranch=false", "branch", force ? "-D" : "-d", std::string(branch)});
   if (!out.has_value()) {
     return std::unexpected(out.error());
   }

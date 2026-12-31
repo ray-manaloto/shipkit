@@ -4762,6 +4762,7 @@ jobs:
     auto const repo = base / "repo";
     std::string failing; // Git fails when one of its arguments is this one.
     std::function<void()> before_delete;
+    std::function<void()> before_log;
     MockRunner runner;
     runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
       if (spec.argv.front() == "hc") {
@@ -4772,6 +4773,13 @@ jobs:
       }
       if (!failing.empty() && std::ranges::contains(spec.argv, failing)) {
         return {128, "", "fatal: made to fail", false};
+      }
+      if (failing == "after remove" && std::ranges::contains(spec.argv, std::string("remove"))) {
+        (void)runner.real.run(spec);
+        return {255, "", "error: failed to delete", false};
+      }
+      if (before_log && std::ranges::contains(spec.argv, std::string("--max-count=10"))) {
+        std::exchange(before_log, {})();
       }
       if (before_delete && std::ranges::contains(spec.argv, std::string("update-ref"))) {
         std::exchange(before_delete, {})();
@@ -4822,6 +4830,7 @@ jobs:
     expect(fs::exists(detached) && has_branch("detached"));
     (void)git(repo, {"config", "branch.wt/detached.remote", "origin"});
     (void)git(repo, {"symbolic-ref", "refs/heads/alias", "refs/heads/wt/detached"});
+    (void)git(repo, {"symbolic-ref", "refs/remotes/origin/alias", "refs/heads/wt/detached"});
     {
       // Its commit and the one of the branch go, each of them counts once. The alias holds nothing.
       auto const res = remove("detached", true);
@@ -4833,7 +4842,9 @@ jobs:
       expect(!fs::exists(detached) && !has_branch("detached"));
       expect(!git(repo, {"config", "--list"}).contains("branch.wt/detached"));
       (void)git(repo, {"symbolic-ref", "--delete", "refs/heads/alias"});
+      (void)git(repo, {"symbolic-ref", "--delete", "refs/remotes/origin/alias"});
     }
+    (void)git(repo, {"config", "color.ui", "always"}); // Git's hints then begin with a colour.
     // Do what the message says. The branch is not merged, so Git keeps it, and the next run says so.
     auto const followed = add("followed");
     (void)git(repo, {"branch", "keep", detach(followed, "only.txt")});
@@ -4844,10 +4855,12 @@ jobs:
                "When it is merged, delete it with git branch -d wt/followed"});
     }
     expect(!fs::exists(followed) && has_branch("followed"));
-    // A detached worktree whose branch is gone.
+    (void)git(repo, {"config", "--unset", "color.ui"});
+    // A detached worktree whose branch is gone. A longer name is another branch.
     auto const bare_head = add("nobranch");
     auto const last = detach(bare_head, "only.txt");
     (void)git(repo, {"branch", "-D", "wt/nobranch"});
+    (void)git(repo, {"branch", "wt/nobranch/more", "main"});
     {
       auto const res = remove("nobranch", true);
       expect(res && !res->deleted_branch && res->lost_commit_count == 2 && out.str().contains(last))
@@ -4860,6 +4873,10 @@ jobs:
     auto const moved = add("moved");
     write_file(moved / ".planning" / "plan-moved" / "notes.md", "notes");
     fs::rename(moved, base / "new place");
+    auto const gone = add("gone");
+    auto const gone_head = detach(gone, "only.txt");
+    (void)git(repo, {"worktree", "lock", gone.string()});
+    fs::rename(gone, base / "trash");
     auto const foreign = add("foreign");
     (void)git(foreign, {"switch", "-q", "-c", "other"});
     auto const twice = add("twice");
@@ -4874,6 +4891,9 @@ jobs:
       refuses("moved", force,
               {moved.string() + " is missing", "git worktree repair <new path>",
                "run git worktree prune", "git branch -d wt/moved"});
+      refuses("gone", force,
+              {"git branch <new name> " + gone_head + " to keep its commits, then git"
+               + " worktree unlock " + gone.string() + ", then git worktree prune"});
       refuses("foreign", force, {"no worktree of wt/foreign found"});
       refuses("twice", force, {"wt/twice is also checked out in " + base.string()});
       refuses("broken", force, {"git cannot read wt/broken"});
@@ -4895,7 +4915,7 @@ jobs:
     // When Git does not answer, nothing is removed.
     auto const asked = add("asked");
     (void)detach(asked, "only.txt");
-    for (std::string const question : {"list", "show-ref", "for-each-ref", "rev-list", "log"}) {
+    for (std::string const question : {"list", "for-each-ref", "rev-list", "log"}) {
       for (bool const force : {false, true}) {
         failing = question;
         auto const res = remove("asked", force);
@@ -4903,6 +4923,36 @@ jobs:
         expect(!res && out.str().empty() && fs::exists(asked) && has_branch("asked"))
           << question << force << out.str();
       }
+    }
+
+    // A reference that appears between the count and the list.
+    before_log = [&] { (void)git(asked, {"branch", "meanwhile"}); };
+    refuses("asked", false, {"Run this again"});
+    expect(fs::exists(asked));
+    // Without the list, nothing goes. When Git fails halfway, the list is out.
+    (void)git(repo, {"branch", "-D", "meanwhile"});
+    {
+      std::ostringstream closed;
+      closed.setstate(std::ios::badbit);
+      auto const res = shipkit::run_worktree_rm(runner, {"asked", true, false, repo}, closed);
+      expect(!res && res.error().message.contains("cannot write the list"));
+      expect(fs::exists(asked) && has_branch("asked"));
+      auto const head = git(asked, {"rev-parse", "HEAD"});
+      failing = "after remove";
+      expect(!remove("asked", true) && !fs::exists(asked) && has_branch("asked"));
+      failing.clear();
+      expect(out.str().contains(head)) << out.str();
+    }
+    // Another worktree bisects the branch, so Git keeps it.
+    auto const bisecting = add("bisected", base / "bisecting");
+    commit_file(runner.real, bisecting, "more.txt");
+    (void)git(bisecting, {"bisect", "start", "wt/bisected", "main"});
+    (void)git(repo, {"worktree", "add", "-q", "--detach", folder("bisected").string(), "main"});
+    {
+      auto const res = remove("bisected", true);
+      expect(!res && res.error().message.contains(bisecting.string()))
+        << (res ? "removed" : res.error().message);
+      expect(has_branch("bisected"));
     }
 
     // A commit that arrives directly before the deletion stays, and the list is out by then.

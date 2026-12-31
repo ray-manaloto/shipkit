@@ -610,12 +610,12 @@ auto read_stashes(GitClient const &git) -> Result<std::vector<WorktreeStash>> {
 // The last commit of `branch`. Empty when there is no such branch.
 auto branch_tip(GitClient const &git, std::string const &branch) -> Result<std::string> {
   auto const ref = "refs/heads/" + branch;
-  auto const there = git.run_raw({"show-ref", "--exists", ref});
-  if (there.exit_code == 2) {
-    return std::string{};
-  }
-  auto tip = git.git({"for-each-ref", "--format=%(objectname)", ref});
-  if (tip && (there.exit_code != 0 || tip->empty())) {
+  // Without %(if), a branch `<branch>/more` would answer too.
+  auto const out = git.run_raw(
+    {"for-each-ref", "--format=%(if:equals=" + ref + ")%(refname)%(then)%(objectname)%(end)", ref});
+  std::string tip(util::trim(out.stdout_str));
+  // For a broken branch, Git prints only a warning.
+  if (out.exit_code != 0 || (tip.empty() && !out.stderr_str.empty())) {
     return err(ExitCode::refused, "git cannot read " + branch);
   }
   return tip;
@@ -660,27 +660,30 @@ auto list_lost_commits(GitClient const &git, Tips const &tips, bool force, Workt
   if (!tips.detached.empty()) {
     range.push_back(tips.detached);
   }
-  std::vector<std::string> held{"--not"};
+  std::vector<std::string> gone; // References that hold nothing after this.
   if (force && !tips.branch.empty()) {
     report.last_commit = tips.branch;
     range.push_back(tips.branch);
-    held.push_back("--exclude=" + report.branch);
-    // A symbolic branch that points to this one holds nothing.
+    gone.push_back("--exclude=" + report.branch);
+    // Also a symbolic one that points to this branch.
     auto const aliases = git.git({"for-each-ref",
                                   "--format=%(if:equals=refs/heads/" + report.branch
                                     + ")%(symref)%(then)--exclude=%(refname:lstrip=2)%(end)",
-                                  "refs/heads"});
+                                  "refs/heads", "refs/remotes"});
     if (!aliases) {
       return std::unexpected(aliases.error());
     }
-    std::ranges::copy_if(util::split_lines(*aliases), std::back_inserter(held),
+    std::ranges::copy_if(util::split_lines(*aliases), std::back_inserter(gone),
                          [](auto const &line) { return !line.empty(); });
   }
   if (range.empty()) {
     return {};
   }
-  range.insert(range.end(), held.begin(), held.end());
-  range.insert(range.end(), {"--branches", "--remotes"});
+  range.emplace_back("--not");
+  for (auto const *others : {"--branches", "--remotes"}) {
+    range.insert(range.end(), gone.begin(), gone.end());
+    range.emplace_back(others);
+  }
   auto const count = git.rev_list_count(range);
   if (!count) {
     return std::unexpected(count.error());
@@ -696,6 +699,9 @@ auto list_lost_commits(GitClient const &git, Tips const &tips, bool force, Workt
   for (std::string_view rest = *log; !rest.empty();) {
     report.lost_commits.push_back(printable(take_field(rest)));
   }
+  if (std::ssize(report.lost_commits) != std::min<std::ptrdiff_t>(*count, 10)) {
+    return err(ExitCode::refused, "another branch or remote changed meanwhile. Run this again");
+  }
   return {};
 }
 
@@ -709,10 +715,14 @@ auto no_worktree(GitClient const &git, std::string const &branch,
   }
   std::string message;
   if (missing != nullptr) {
-    message = "the worktree folder " + missing->path.string() + " is missing, its last commit is "
-              + missing->head
-              + ". If it was moved, run git worktree repair <new path> and try again"
-              + ". If it is gone, run git worktree prune";
+    message =
+      "the worktree folder " + missing->path.string() + " is missing, its last commit is "
+      + missing->head
+      + ". If it was moved, run git worktree repair <new path> and try again. If it is gone, run "
+      + (missing->branch ? ""
+                         : "git branch <new name> " + missing->head + " to keep its commits, then ")
+      + (missing->locked ? "git worktree unlock " + missing->path.string() + ", then " : "")
+      + "git worktree prune";
   } else {
     message = "no worktree of " + branch + " found";
     for (std::string_view before = ". Worktrees without a branch: "; auto const &tree : trees) {
@@ -1399,15 +1409,10 @@ auto run_worktree_rm(ProcessRunner &runner, WorktreeRmOptions const &opts, std::
     return {};
   };
 
-  // `force` gives up changes in the tree. It says nothing about plans, so they are saved anyway.
-  auto rm_res = main_git.worktree_remove(tree->path, opts.force, nullptr, opts.force_live_tabs,
-                                         unmoved, main_root / ".planning", true);
-  if (!rm_res.has_value()) {
-    return std::unexpected(rm_res.error());
-  }
-  report.removed_worktree = true;
-  report.saved_plans = std::move(*rm_res);
-  if (opts.force && (!tips.branch.empty() || report.lost_commit_count > 0)) {
+  auto const name_commits = [&]() -> Result<void> {
+    if (!opts.force || (tips.branch.empty() && report.lost_commit_count == 0)) {
+      return {};
+    }
     out << "worktree:rm: "
         << (tips.branch.empty() ? "there is no branch " + branch
                                 : "deleting " + branch + ", last commit " + tips.branch)
@@ -1418,16 +1423,29 @@ auto run_worktree_rm(ProcessRunner &runner, WorktreeRmOptions const &opts, std::
     if (auto const more = report.lost_commit_count - std::ssize(report.lost_commits); more > 0) {
       out << "  and " << more << " more\n";
     }
-    out << std::flush; // The list has to be out before the commits go.
+    out << std::flush;
+    return out ? Result<void>{} : err(ExitCode::refused, "cannot write the list of the commits");
+  };
+
+  // `force` gives up changes in the tree. It says nothing about plans, so they are saved anyway.
+  auto rm_res = main_git.worktree_remove(tree->path, opts.force, nullptr, opts.force_live_tabs,
+                                         unmoved, main_root / ".planning", true, name_commits);
+  if (!rm_res.has_value()) {
+    return std::unexpected(rm_res.error());
   }
+  report.removed_worktree = true;
+  report.saved_plans = std::move(*rm_res);
   if (!tips.branch.empty()) {
-    auto const del_res = opts.force
+    // update-ref does not see that another worktree is rebasing or bisecting the branch. Setting the
+    // branch to itself changes nothing, and Git refuses it then.
+    auto const unused =
+      opts.force ? main_git.git({"branch", "--no-track", "-f", branch, branch}) : std::string{};
+    auto const del_res = !unused ? std::unexpected(unused.error())
+                         : opts.force
                            ? main_git.update_ref_delete("refs/heads/" + branch, tips.branch)
                            : main_git.branch_delete(branch, false);
     if (!del_res.has_value()) {
-      // Without Git's hint to delete a branch that is not merged with -D.
-      auto message = del_res.error().message;
-      message = message.substr(0, message.find("\nhint:")) + ". The worktree is removed";
+      std::string message = del_res.error().message + ". The worktree is removed";
       for (std::string_view before = ", its plans are in "; auto const &plan : report.saved_plans) {
         message.append(before).append(plan.string());
         before = ", ";
