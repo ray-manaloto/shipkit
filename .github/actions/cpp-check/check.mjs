@@ -303,7 +303,7 @@ export function check(env) {
     `${env[name] ? `${env[name]}:` : ""}log_path=${path}`,
   ]);
   const own = { ...env, ...Object.fromEntries(options) };
-  const started = Math.floor(Date.now() / 1000) * 1000;
+  const started = Date.now();
   const run = spawnSync("cmake", ["--workflow", "--preset", preset], {
     env: own,
     encoding: "utf8",
@@ -324,7 +324,8 @@ export function check(env) {
   const step = testStep(output);
   const { build, passed, others } = step;
   const file = statSync(logOf(build), { throwIfNoEntry: false });
-  if (!file || file.mtimeMs < started) refuse("CTest left no log of this run");
+  if (!file || file.mtimeMs < Math.floor(started / 1000) * 1000)
+    refuse("CTest left no log of this run");
   // Read it now: the later ctest calls write a new one.
   const log = readFileSync(logOf(build), "utf8");
   const generator = cached(build, "CMAKE_GENERATOR");
