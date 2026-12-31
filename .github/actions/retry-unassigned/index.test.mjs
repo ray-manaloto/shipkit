@@ -128,6 +128,47 @@ test("incomplete or inconsistent evidence cannot authorize a write", () => {
   }
 });
 
+function replaced() {
+  // cpp-core 52816037980: a newer push replaced the waiting run before GitHub created its jobs.
+  const f = fixture();
+  Object.assign(f.run, {
+    id: 52816037980,
+    event: "push",
+    head_branch: "main",
+    head_sha: "de70e8803bd048206f685565034535c63c877ffe",
+    conclusion: "cancelled",
+    run_attempt: 1,
+    pull_requests: [],
+  });
+  Object.assign(f.live, f.run);
+  Object.assign(f.attempt, { total_count: 0, jobs: [] });
+  f.env.AGGREGATES = '["ci"]';
+  return f;
+}
+
+test("cpp-core 52816037980: a run cancelled before it had jobs has nothing to restart", () => {
+  for (const attempt of [1, 6]) {
+    const f = replaced();
+    f.run.run_attempt = f.live.run_attempt = attempt;
+    // Undefined also means that no attempt limit is reported.
+    assert.equal(f.check(), undefined);
+  }
+});
+
+test("an empty job list is an error unless the run was cancelled and the count is zero", () => {
+  for (const change of [
+    (f) => (f.run.conclusion = f.live.conclusion = "failure"),
+    (f) => (f.attempt.total_count = 1),
+    (f) => delete f.attempt.total_count,
+    (f) => delete f.attempt.jobs,
+  ]) {
+    const f = replaced();
+    change(f);
+    assert.throws(f.check);
+    assert.deepEqual(f.writes, []);
+  }
+});
+
 test("different hosted labels on PRs and the current main branch", () => {
   for (const label of ["ubuntu-26.04", "windows-latest", "xcode-27", "other-hosted-pool"]) {
     const f = fixture();
@@ -497,6 +538,14 @@ test("recovery requires the exact App configured by the caller", () => {
   retry(f.run, f.env, f.get, f.post);
   assert.equal(f.writes.length, 1);
   assert.equal(f.writes[0][0], "actions/workflows/mise-upgrade.yml/dispatches");
+});
+
+test("recovery names the mistake when the slug is the full bot login", () => {
+  const f = upgrade();
+  f.pull.user.login = "tools-dependency-updater[bot]";
+  f.env.EXPECTED_APP_SLUG = "tools-dependency-updater[bot]";
+  assert.throws(() => retry(f.run, f.env, f.get, f.post), /without the \[bot\] suffix/);
+  assert.deepEqual(f.writes, []);
 });
 
 test("only a live, unarmed upgrade App PR gets a recovery dispatch", () => {

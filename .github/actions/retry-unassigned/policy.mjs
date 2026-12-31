@@ -45,6 +45,8 @@ function canRetry(run, env, get) {
   const { jobs, total_count } = get(
     `actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`,
   );
+  // A newer push can cancel a waiting run before GitHub creates its jobs.
+  if (run.conclusion === "cancelled" && jobs.length === 0 && total_count === 0) return false;
   assert(
     jobs.length &&
       jobs.length === total_count &&
@@ -117,6 +119,7 @@ function attempts(run, get) {
 
 export function upgradeLogin(slug) {
   assert(typeof slug === "string" && slug && slug === slug.trim(), "Invalid upgrade App slug");
+  assert(!slug.endsWith("[bot]"), "Pass the upgrade App slug without the [bot] suffix");
   return slug + "[bot]";
 }
 
