@@ -64,18 +64,31 @@ def check(root, shipkit, hc, compiler, env):
         versioned = root / "claude/versions/2.1.335"
         versioned.parent.mkdir(parents=True)
         sleeper = root / "sleeper.cpp"
-        sleeper.write_text("#include <unistd.h>\nint main() { return sleep(60); }\n")
-        run(compiler, str(sleeper), "-o", str(versioned))
-        occupant = subprocess.Popen([versioned], cwd=topic)
-        try:
-            blocked = subprocess.run(
-                [shipkit, "pr", "land", "--print-self-tab"],
-                cwd=topic, env=env, capture_output=True, text=True, timeout=30,
-            )
-            assert blocked.returncode and f"(PID {occupant.pid})" in blocked.stderr, blocked
-        finally:
-            occupant.terminate()
-            occupant.wait(timeout=5)
+        # With an argument the main thread ends and another one goes on in the worktree.
+        sleeper.write_text(
+            "#include <pthread.h>\n#include <unistd.h>\n"
+            "void *rest(void *) { sleep(60); _exit(0); }\n"
+            "int main(int argc, char **) {\n"
+            "  pthread_t other;\n"
+            "  if (argc > 1 && pthread_create(&other, nullptr, rest, nullptr) == 0) pthread_exit(nullptr);\n"
+            "  return sleep(60);\n}\n"
+        )
+        run(compiler, "-pthread", str(sleeper), "-o", str(versioned))
+        for ended in ([], ["main-thread-ends"]):
+            occupant = subprocess.Popen([versioned, *ended], cwd=topic)
+            try:
+                deadline = time.monotonic() + 10
+                stat = Path(f"/proc/{occupant.pid}/stat")
+                while ended and ") Z " not in stat.read_text() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                blocked = subprocess.run(
+                    [shipkit, "pr", "land", "--print-self-tab"],
+                    cwd=topic, env=env, capture_output=True, text=True, timeout=30,
+                )
+                assert blocked.returncode and f"(PID {occupant.pid})" in blocked.stderr, blocked
+            finally:
+                occupant.kill()
+                occupant.wait(timeout=5)
     assert run(shipkit, "pr", "land", "--print-self-tab", cwd=main) == ""
     names = run(shipkit, "pr", "land", "--print-helper-env").splitlines()
     assert {"PATH", "MISE_DATA_DIR", "MISE_CONFIG_DIR"} <= set(names), names
@@ -253,6 +266,10 @@ touch "$2/resumed"
             or t.get("agent") == "codex"
             for t in tabs
         ), tabs
+    except Exception:
+        for log in sorted(root.glob("*.log")):
+            print(f"--- {log.name}\n{log.read_text()}", file=sys.stderr)
+        raise
     finally:
         run(hc, "server", "stop")
 
