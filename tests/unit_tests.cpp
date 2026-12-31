@@ -34,6 +34,7 @@
 #include "shipkit/herdr_tidy.hpp"
 #include "shipkit/learn.hpp"
 #include "shipkit/pr_land.hpp"
+#include "shipkit/pr_merged.hpp"
 #include "shipkit/pr_ship.hpp"
 #include "shipkit/process.hpp"
 #include "shipkit/pwf.hpp"
@@ -3050,6 +3051,488 @@ jobs:
       }
       expect(gone);
     }
+  };
+
+  "pr merged says merged only when GitHub confirms it"_test = [] {
+    std::string const sha(40, 'a');
+    std::string const other(40, 'b');
+    std::string const queue_commit(40, 'c');
+    // One answer of GitHub, from the fields that matter in a case.
+    auto state = [&](std::string const &name, std::string const &fields = "",
+                     std::string const &events = "") {
+      std::string head = sha;
+      std::string base = "main";
+      if (fields == "other head") {
+        head = other;
+      } else if (fields == "other base") {
+        base = "wt/parent";
+      }
+      return R"({"data":{"repository":{"pullRequest":{"url":"https://github.com/o/r/pull/9","state":")"
+             + name + R"(","headRefOid":")" + head + R"(","baseRefName":")" + base + "\""
+             + (fields.starts_with(",") ? fields : "") + R"(,"timelineItems":{"nodes":[)" + events
+             + "]}}}}}";
+    };
+    auto removed = [&](std::string const &reason, bool commit = true) {
+      return R"({"__typename":"RemovedFromMergeQueueEvent","reason":)" + reason
+             + R"(,"beforeCommit":)" + (commit ? R"({"oid":")" + queue_commit + "\"}" : "null")
+             + "}";
+    };
+    std::string const added = R"({"__typename":"AddedToMergeQueueEvent"})";
+    std::string const commit = R"(,"mergeCommit":{"oid":")" + other + "\"}";
+    auto entry = [](std::string const &name) {
+      return R"(,"mergeQueueEntry":{"state":")" + name + "\"}";
+    };
+    std::string const merged = state("MERGED", commit);
+    std::string const queued = state("OPEN", entry("AWAITING_CHECKS"), added);
+    std::string const left = state("OPEN", "", removed("\"failed_checks\""));
+    auto check = [](int id, int run, std::string const &conclusion, std::string const &name) {
+      return R"({"id":)" + std::to_string(id) + R"(,"name":")" + name
+             + R"(","status":"completed","conclusion":")" + conclusion
+             + R"(","app":{"slug":"github-actions"},"html_url":"https://github.com/o/r/actions/runs/)"
+             + std::to_string(run) + "/job/" + std::to_string(id) + "\"}";
+    };
+    std::string const failed_runs = R"([{"check_runs":[)" + check(6, 72, "success", "Verify") + ","
+                                    + check(5, 71, "failure", "Gate") + ","
+                                    + check(4, 71, "failure", "Lint") + ","
+                                    + check(3, 71, "success", "Build") + "]}]";
+    std::string const cancelled_runs = R"([{"check_runs":[)" + check(6, 72, "success", "Verify")
+                                       + "," + check(5, 71, "cancelled", "Gate") + "]}]";
+    std::string const run71 = "https://github.com/o/r/actions/runs/71";
+    std::string const broken = "HTTP 502";
+
+    struct Case {
+      std::string name;
+      std::vector<std::string> answers; // The last one repeats.
+      std::string wait;
+      std::string result;
+      int exit;
+      std::string merge_commit;
+      std::string run;
+      std::string reason; // A part of it.
+      std::size_t reads;
+      std::string runs = "";
+    };
+    std::vector<Case> const cases{
+      {"merged", {merged}, "0s", "merged", 0, other, "", "", 1},
+      {"queued, then merged", {queued, merged}, "1h", "merged", 0, other, "", "", 2},
+      {"merged at another head",
+       {state("MERGED", "other head")},
+       "0s",
+       "refused",
+       1,
+       "",
+       "",
+       "merged, but the head is " + other,
+       2},
+      {"merged into another base",
+       {state("MERGED", "other base")},
+       "0s",
+       "refused",
+       1,
+       "",
+       "",
+       "the base is wt/parent, not main",
+       2},
+      {"no merge commit", {state("MERGED")}, "0s", "unknown", 12, "", "", "no merge commit", 2},
+      {"empty merge commit",
+       {state("MERGED", R"(,"mergeCommit":{"oid":""})")},
+       "0s",
+       "unknown",
+       12,
+       "",
+       "",
+       "no merge commit",
+       2},
+      {"merge commit read late", {state("MERGED"), merged}, "0s", "merged", 0, other, "", "", 2},
+      {"closed", {state("CLOSED")}, "1h", "refused", 1, "", "", "closed without a merge", 2},
+      {"open at another head",
+       {state("OPEN", "other head")},
+       "1h",
+       "refused",
+       1,
+       "",
+       "",
+       "not merged, and the head is",
+       2},
+      {"unknown state", {state("DRAFTED")}, "0s", "unknown", 12, "", "", "DRAFTED", 2},
+      {"no state", {state("")}, "0s", "unknown", 12, "", "", "unknown state", 2},
+      {"failed run",
+       {queued, left},
+       "1h",
+       "left-queue",
+       1,
+       "",
+       run71,
+       "failed_checks; failed job: Lint",
+       3,
+       failed_runs},
+      {"left, but merged a moment later",
+       {left, merged},
+       "0s",
+       "merged",
+       0,
+       other,
+       "",
+       "",
+       2,
+       failed_runs},
+      {"left, but queued again",
+       {left, queued},
+       "0s",
+       "queued",
+       11,
+       "",
+       "",
+       "AWAITING_CHECKS",
+       2,
+       failed_runs},
+      {"removal older than the last entry",
+       {state("OPEN", "", added)},
+       "0s",
+       "queued",
+       11,
+       "",
+       "",
+       "entered the merge queue",
+       1},
+      {"removed by hand",
+       {state("OPEN", "", removed("\"manual\""))},
+       "0s",
+       "left-queue",
+       1,
+       "",
+       "",
+       "manual; no failed run",
+       2,
+       cancelled_runs},
+      {"left with auto-merge on",
+       {state("OPEN", R"(,"autoMergeRequest":{"enabledAt":"x"})", removed("\"failed_checks\""))},
+       "0s",
+       "left-queue",
+       1,
+       "",
+       run71,
+       "failed_checks; failed job: Lint",
+       2,
+       failed_runs},
+      {"no queue commit",
+       {state("OPEN", "", removed("\"merge_conflict\"", false))},
+       "0s",
+       "left-queue",
+       1,
+       "",
+       "",
+       "merge_conflict; GitHub names no queue commit",
+       2},
+      {"no removal reason",
+       {state("OPEN", "", removed("null"))},
+       "0s",
+       "left-queue",
+       1,
+       "",
+       run71,
+       "GitHub gives no reason; failed job: Lint",
+       2,
+       failed_runs},
+      {"runs not readable", {left}, "0s", "left-queue", 1, "", "", "could not be read", 2},
+      {"removed as merged, still open",
+       {state("OPEN", "", removed("\"merged\""))},
+       "1h",
+       "unknown",
+       12,
+       "",
+       "",
+       "left the queue as merged",
+       3},
+      {"still queued", {queued}, "5m", "queued", 11, "", "", "AWAITING_CHECKS", 4},
+      {"unknown queue state",
+       {state("OPEN", entry("PAUSED"), added)},
+       "0s",
+       "unknown",
+       12,
+       "",
+       "",
+       "PAUSED",
+       2},
+      {"unknown queue event",
+       {state("OPEN", "", R"({"__typename":"Other"})")},
+       "0s",
+       "unknown",
+       12,
+       "",
+       "",
+       "unknown queue event",
+       2},
+      {"auto-merge",
+       {state("OPEN", R"(,"autoMergeRequest":{"enabledAt":"x"})")},
+       "0s",
+       "queued",
+       11,
+       "",
+       "",
+       "auto-merge is on",
+       1},
+      {"never queued", {state("OPEN")}, "1h", "refused", 1, "", "", "not in the merge queue", 3},
+      {"entered late", {state("OPEN"), state("OPEN"), merged}, "1h", "merged", 0, other, "", "", 3},
+      {"one failed read", {queued, broken, queued, merged}, "1h", "merged", 0, other, "", "", 4},
+      {"repeated failed reads", {queued, broken}, "1h", "unknown", 12, "", "", "HTTP 502", 3},
+      {"partial answer",
+       {R"({"data":{"repository":{"pullRequest":null}}})"},
+       "0s",
+       "unknown",
+       12,
+       "",
+       "",
+       "could not be read",
+       2},
+      {"no events",
+       {R"({"data":{"repository":{"pullRequest":{"url":"u","state":"OPEN","headRefOid":")" + sha
+        + R"(","baseRefName":"main"}}}})"},
+       "0s",
+       "unknown",
+       12,
+       "",
+       "",
+       "incomplete",
+       2},
+      {"answers keep changing",
+       {state("CLOSED"), broken, state("CLOSED"), broken, state("CLOSED"), broken,
+        state("CLOSED"), broken, state("CLOSED"), broken, state("CLOSED"), broken,
+        state("CLOSED"), broken, state("CLOSED"), broken, state("CLOSED"), broken,
+        state("CLOSED"), broken, state("CLOSED"), broken, state("CLOSED"), broken,
+        state("CLOSED"), broken, state("CLOSED"), broken},
+       "0s",
+       "unknown",
+       12,
+       "",
+       "",
+       "keep changing",
+       26},
+    };
+    for (auto const &c : cases) {
+      TempDir tmp("shipkit-merged");
+      MockRunner runner;
+      runner.fake_now = std::chrono::steady_clock::now();
+      auto const start = *runner.fake_now;
+      std::size_t reads = 0;
+      runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+        auto const line = shipkit::util::join(spec.argv, " ");
+        expect(line.find("pr merge") == std::string::npos
+               && line.find("mutation") == std::string::npos);
+        if (spec.argv[0] == "git") {
+          return {128, "", "not a repository", false};
+        }
+        if (line.starts_with("gh repo view")) {
+          return {0, R"({"nameWithOwner":"o/r","defaultBranchRef":{"name":"main"}})", "", false};
+        }
+        if (line == "gh api repos/o/r") {
+          return {0, "{}", "", false};
+        }
+        if (line.starts_with("gh api graphql")) {
+          expect(line.ends_with("-f owner=o -f name=r -F number=9"));
+          auto const &answer = c.answers[std::min(reads++, c.answers.size() - 1)];
+          return answer == broken ? shipkit::ProcessResult{1, "", broken, false}
+                                  : shipkit::ProcessResult{0, answer, "", false};
+        }
+        if (line.starts_with("gh event listen")) {
+          auto const limit = shipkit::parse_duration_seconds(spec.argv.back());
+          expect(limit.has_value() && *limit > std::chrono::seconds{0}
+                 && *limit <= std::chrono::seconds{120});
+          *runner.fake_now += *limit;
+          return {8, "", "", false};
+        }
+        if (line.contains("/commits/" + queue_commit + "/check-runs") && !c.runs.empty()) {
+          return {0, c.runs, "", false};
+        }
+        return {1, "", "HTTP 404: Not Found", false};
+      };
+      shipkit::PrMergedOptions opts;
+      opts.pr_number = 9;
+      opts.head_sha = sha;
+      opts.wait = c.wait;
+      opts.cwd = tmp.path;
+      std::ostringstream log;
+      std::vector<shipkit::PrMergedReport> seen;
+      auto const got = shipkit::run_pr_merged(
+        runner, opts, log, [&](shipkit::PrMergedReport const &r) { seen.push_back(r); });
+      auto const line = shipkit::to_json_line(got);
+      expect(got.result == c.result) << c.name << line;
+      expect(got.exit == c.exit) << c.name << line;
+      expect(got.merge_commit == c.merge_commit) << c.name << line;
+      expect(got.run == c.run) << c.name << line;
+      expect(got.reason.contains(c.reason)) << c.name << line;
+      expect(reads == c.reads) << c.name << reads;
+      expect(got.pr == 9 && got.repo == "o/r" && got.sha == sha) << c.name;
+      expect(seen.front().result == "unknown" && shipkit::to_json_line(seen.back()) == line)
+        << c.name;
+      expect(*runner.fake_now - start <= std::chrono::hours{1} + std::chrono::minutes{3}) << c.name;
+    }
+  };
+
+  "pr merged refuses to guess from wrong input"_test = [] {
+    std::string const sha(40, 'a');
+    struct Case {
+      int pr;
+      std::string sha;
+      std::string wait;
+      std::string reason;
+    };
+    for (auto const &c :
+         {Case{0, sha, "0s", "--pr"}, Case{9, "abc1234", "0s", "--sha"},
+          Case{9, std::string(40, 'A'), "0s", "--sha"}, Case{9, sha, "soon", "--wait"},
+          Case{9, sha, "8d", "--wait"}, Case{9, sha, "0s", "gh repo"}}) {
+      MockRunner runner;
+      runner.handler = [](shipkit::ProcessSpec const &) -> shipkit::ProcessResult {
+        return {1, "", "HTTP 404: Not Found", false};
+      };
+      shipkit::PrMergedOptions opts;
+      opts.pr_number = c.pr;
+      opts.head_sha = c.sha;
+      opts.wait = c.wait;
+      std::ostringstream log;
+      auto const got =
+        shipkit::run_pr_merged(runner, opts, log, [](shipkit::PrMergedReport const &) {});
+      expect(got.result == "unknown" && got.exit == 12) << c.reason;
+      expect(got.reason.contains(c.reason)) << got.reason;
+    }
+    shipkit::PrMergedReport report;
+    report.reason = "two\nlines \x01 \"quoted\"";
+    expect(shipkit::to_json_line(report)
+           == R"({"pr":0,"repo":"","sha":"","result":"unknown","merge_commit":"","run":"",)"
+              R"("reason":"two\nlines \u0001 \"quoted\"","exit":12})")
+      << shipkit::to_json_line(report);
+  };
+
+  "a signal writes the last result line once and whole"_test = [] {
+    // Runs `body` in a child, sends it a signal after its first byte on `ready`, and gives back
+    // what it wrote to standard output and its exit code.
+    auto run = [](std::optional<int> sig, std::function<void(int)> const &body) {
+      int out[2];
+      int ready[2];
+      expect(::pipe(out) == 0 && ::pipe(ready) == 0);
+      pid_t const pid = ::fork();
+      if (pid == 0) {
+        ::dup2(out[1], STDOUT_FILENO);
+        ::close(out[0]);
+        ::close(out[1]);
+        ::close(ready[0]);
+        shipkit::install_signal_forwarding();
+        body(ready[1]);
+        ::_exit(99);
+      }
+      ::close(out[1]);
+      ::close(ready[1]);
+      char byte = 0;
+      expect(::read(ready[0], &byte, 1) == 1);
+      if (sig) {
+        ::kill(pid, *sig);
+      }
+      std::string text;
+      char buffer[4096];
+      for (ssize_t n = 0; (n = ::read(out[0], buffer, sizeof buffer)) > 0;) {
+        text.append(buffer, static_cast<std::size_t>(n));
+      }
+      int status = 0;
+      expect(::waitpid(pid, &status, 0) == pid);
+      ::close(out[0]);
+      ::close(ready[0]);
+      return std::pair{text, WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status)};
+    };
+
+    // Another command sets no line and ends as before.
+    auto const plain = run(SIGTERM, [](int ready) {
+      (void)!::write(ready, "x", 1);
+      ::sleep(60);
+    });
+    expect(plain.first.empty() && plain.second == 128 + SIGTERM) << plain.first << plain.second;
+
+    // The line changes all the time while the signal arrives.
+    std::string const first = std::string(3000, 'a') + "\n";
+    std::string const second = std::string(2000, 'b') + "\n";
+    for (int i = 0; i < 20; ++i) {
+      auto const [text, code] = run(i % 2 == 0 ? SIGTERM : SIGINT, [&](int ready) {
+        for (int n = 0; n < 2'000'000; ++n) {
+          shipkit::set_result_line(n % 2 == 0 ? first : second, n % 2 == 0 ? 11 : 12);
+          if (n == 10) {
+            (void)!::write(ready, "x", 1);
+          }
+          ::usleep(10);
+        }
+      });
+      expect((text == first && code == 11) || (text == second && code == 12))
+        << text.size() << code;
+    }
+
+    // A signal after the normal end adds no second line.
+    auto const ended = run(std::nullopt, [&](int ready) {
+      shipkit::set_result_line(first, 11);
+      int const code = shipkit::finish_with_result_line();
+      ::kill(::getpid(), SIGTERM);
+      (void)!::write(ready, "x", 1);
+      ::_exit(code);
+    });
+    expect(ended.first == first && ended.second == 11) << ended.first.size() << ended.second;
+
+    // Nobody reads the output any more: the exit code still counts, at the end and after a signal.
+    for (bool const by_signal : {false, true}) {
+      auto const unread = run(std::nullopt, [&](int ready) {
+        ::signal(SIGPIPE, SIG_DFL);
+        int closed[2];
+        (void)!::pipe(closed);
+        ::dup2(closed[1], STDOUT_FILENO);
+        ::close(closed[0]);
+        (void)!::write(ready, "x", 1);
+        shipkit::set_result_line(first, 12);
+        if (by_signal) {
+          ::raise(SIGTERM);
+        }
+        ::_exit(shipkit::finish_with_result_line());
+      });
+      expect(unread.first.empty() && unread.second == 12) << by_signal << unread.second;
+    }
+
+    // During the wait: the last confirmed state, although a later read failed.
+    std::string const sha(40, 'a');
+    auto const waiting = run(SIGTERM, [&](int ready) {
+      MockRunner runner;
+      int reads = 0;
+      runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+        auto const line = shipkit::util::join(spec.argv, " ");
+        if (line.starts_with("gh repo view")) {
+          return {0, R"({"nameWithOwner":"o/r","defaultBranchRef":{"name":"main"}})", "", false};
+        }
+        if (line == "gh api repos/o/r") {
+          return {0, "{}", "", false};
+        }
+        if (line.starts_with("gh event listen")) {
+          return {0, "{}", "", false};
+        }
+        if (++reads == 1) {
+          return {
+            0,
+            R"({"data":{"repository":{"pullRequest":{"url":"u","state":"OPEN","headRefOid":")" + sha
+              + R"(","baseRefName":"main","mergeQueueEntry":{"state":"QUEUED"},"timelineItems":{"nodes":[]}}}}})",
+            "", false};
+        }
+        (void)!::write(ready, "x", 1);
+        return {1, "", "HTTP 502", false};
+      };
+      shipkit::PrMergedOptions opts;
+      opts.pr_number = 9;
+      opts.head_sha = sha;
+      opts.base_branch = "main";
+      opts.wait = "1h";
+      std::ostringstream log;
+      (void)shipkit::run_pr_merged(runner, opts, log, [](shipkit::PrMergedReport const &r) {
+        shipkit::set_result_line(shipkit::to_json_line(r) + "\n", r.exit);
+      });
+    });
+    expect(waiting.first
+           == R"({"pr":9,"repo":"o/r","sha":")" + sha
+                + R"(","result":"queued","merge_commit":"","run":"","reason":"QUEUED","exit":11})"
+                + "\n")
+      << waiting.first;
+    expect(waiting.second == 11) << waiting.second;
   };
 
   "git ls_remote_ref matches the exact ref only"_test = [] {

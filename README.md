@@ -12,6 +12,7 @@ mise use -g "github:ray-manaloto/shipkit@0.1.10"
 
 - `shipkit pr ship` — run repo gates, push `wt/*`, open or inspect PR, wait via `gh event listen`, sweep bot comments, and print `READY` with the sanctioned merge command.
 - `shipkit pr land` — verify merged state and `post-task-learn` review, fast-forward base, run repo post-land hooks, save every plan folder in `.planning/`, remove worktree and branch, and tidy finished Herdr agent tabs.
+- `shipkit pr merged` — say whether a pull request is merged at a commit, or why not (see [Is it merged?](#is-it-merged)). Only reads, never merges.
 - `shipkit worktree new <slug>` — create the worktree (see [Worktree location](#worktree-location)) on `wt/<slug>`, initialize `planning-with-files` with a plan name that no saved plan has yet (it refuses when it cannot list the saved plans), optionally link `--issue`, and pin `mise.local.toml`.
 - `shipkit worktree rm <slug>` — remove the worktree checked out on `wt/<slug>` (wherever git lists it), save every plan folder in `.planning/` and delete the branch.
 - `shipkit worktree audit` — classify local branches/worktrees (`--prune-merged`, `--doctor`), list the stashes and show how old
@@ -82,6 +83,36 @@ before dispatch and again before arming. To enable recovery, a reusable upgrade 
 set `retry_unassigned` to `true` for the covered groups and forward `recover_sha`.
 Pass the same `app-slug` to the retry listener and the upgrade workflow for these groups.
 Other upgrade callers still stop on a cancellation.
+
+## Is it merged?
+
+`gh pr merge` can exit 0 although the pull request only entered the merge queue. Ask afterwards:
+
+```sh
+shipkit pr merged --pr 9 --sha <full head commit> --wait 30m
+```
+
+The last line on standard output is always the result, also after SIGINT, SIGTERM or SIGHUP. Only a wrong command line, such as a missing
+`--sha`, prints none. Progress goes to standard error. `--json` leaves out the word in front, but not the fields:
+
+```text
+SHIPKIT_RESULT {"pr":9,"repo":"o/r","sha":"...","result":"left-queue","merge_commit":"","run":"https://github.com/o/r/actions/runs/71","reason":"failed_checks; failed job: Lint","exit":1}
+```
+
+| Exit | `result` | Meaning |
+|---|---|---|
+| 0 | `merged` | GitHub confirms the merge of `--sha` into the base; `merge_commit` names the commit |
+| 1 | `refused` | not merged like that: closed, another head or base, or open and not in the queue |
+| 1 | `left-queue` | removed from the merge queue; `reason` starts with GitHub's own word, `run` is the failed run if there is one |
+| 11 | `queued` | still in the queue, or waiting for auto-merge, when the wait ended or was stopped |
+| 12 | `unknown` | GitHub could not be read or its answer is incomplete, or an option is wrong; nothing is claimed |
+
+- The base is `--base`, then `base_branch` in `.shipkit.toml`, then the default branch.
+- Without `--wait` it does not wait for the queue. Every answer except `merged` and `queued` is read a second time before it counts.
+- The wait uses `gh event listen`. Leaving the queue sends no event, so the state is also read every two minutes. A pull request that is not in the
+  queue yet gets up to two minutes of the wait to appear there.
+- One failed read does not end the wait, two in a row do.
+- After a signal the line holds the last confirmed state, and the exit code belongs to it.
 
 ## Worktree location
 

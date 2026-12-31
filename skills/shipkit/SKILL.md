@@ -33,6 +33,7 @@ All commands accept `--json` for structured output.
 | `shipkit worktree audit` | Classify branches/worktrees, list stashes, show the age of uncommitted changes (`dirty_age_days`, missing = unknown). `--doctor` always exits 0 and reads neither | `--repo <dir>`, `--base <ref>`, `--prune-merged`, `--doctor`, `--stale-days <d>` |
 | `shipkit pr ship` | Local gates, push, open/view PR, event wait, bot sweep, READY line | `--title <t>`, `--body-file <f>`, `--skip-local-gates`, `--wait-timeout <d>`, `--max-waits <n>`, `--required <csv>`, `--allow-skipped`, `--allow-docs-only-skips <name>` (repeatable), `--base <ref>` |
 | `shipkit pr land` | Verify merge + `post-task-learn`, fast-forward base, `land:post`, keep `.planning`, remove worktree, `herdr tidy` | `--pr <n>`, `--skip-learn-check`, `--base <ref>`, `--force-live-tabs`, `--print-self-tab`, `--print-helper-env` |
+| `shipkit pr merged` | After `gh pr merge`: is the PR merged at this commit, or why not? Read-only, never merges. Last stdout line: `SHIPKIT_RESULT {json}` | `--pr <n>`, `--sha <full sha>`, `--base <ref>`, `--wait <d>` |
 | `shipkit herdr tidy` | List or close finished Herdr agent tabs whose worktree is gone | `--apply`, `--cwd <dir>`, `--keep <csv>` |
 
 Self-land requires `betterleaks` on PATH to verify the Herdr handoff. Install `shipkit-land-gh` on the landing PATH. This executable accepts GitHub CLI arguments and obtains repository-scoped credentials at each call. The handoff worker needs access to the same executable.
@@ -62,6 +63,15 @@ A name that is also in the `allow_skipped_checks` list still needs this proof.
 | `2` | Wait timed out (re-run `shipkit pr ship` to resume) |
 | `3` | Preflight refused (dirty tree, non-`wt/*` branch, auto-merge requested on the PR, disabled workflow blocker, head moved, missing learn review) |
 | `4` | GitHub API unavailable after retries |
+
+`shipkit pr merged` has its own codes. Only `0` means merged:
+
+| Exit Code | `result` | Meaning |
+|---|---|---|
+| `0` | `merged` | GitHub confirms the merge of `--sha` into the base |
+| `1` | `refused`, `left-queue` | Not merged. `reason` says why, `run` names the failed merge queue run |
+| `11` | `queued` | Still queued when the wait ended or was stopped. Ask again |
+| `12` | `unknown` | GitHub could not be read, or an option is wrong. Do not treat it as merged or as failed |
 
 ## Repo Detection and Private Repos (HTTP 403 Fallback)
 

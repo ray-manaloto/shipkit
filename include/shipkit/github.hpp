@@ -61,6 +61,7 @@ struct CheckRun {
   std::string conclusion;
   std::int64_t id = 0;
   bool github_actions = false;
+  std::string url = {};
 };
 
 struct PrInfo {

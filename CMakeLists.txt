@@ -20,6 +20,7 @@ add_library(
   src/lib/herdr_tidy.cpp
   src/lib/learn.cpp
   src/lib/pr_land.cpp
+  src/lib/pr_merged.cpp
   src/lib/pr_ship.cpp
   src/lib/process.cpp
   src/lib/pwf.cpp
