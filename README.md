@@ -167,6 +167,14 @@ It leaves that checkout's files and index alone, skips `land:post` and saves the
 `<git-common-dir>/.planning/`. A base branch with unpushed commits or checked out in another worktree
 blocks the update. On the base branch, tracked changes still block landing.
 
+One landing at a time changes the main checkout. The lock for this is a fixed interface that other tools
+may use: an exclusive `flock` on `<git-common-dir>/shipkit-land.lock`, created with mode 0600 and opened
+without following links. The file stays after its holder exits, so its existence says nothing. `pr land`
+waits up to 30 seconds for the lock, then refuses and names the file. It holds the lock until it exits,
+also while `land:post` runs, which can take minutes. Other tools must therefore always wait with a limit.
+When an agent lands its own worktree, the wait runs in the separate terminal: the caller sees the waiting
+line only afterwards. The wait ends when the caller ends. Once the lock is held, the landing finishes without it.
+
 Landing, `worktree audit --prune-merged` and `worktree rm` save every plan folder in `.planning/` before
 they remove a worktree. `worktree rm --force` gives up changes in the tree, but not plans: it saves and
 refuses in the same way. Saving never overwrites a plan: an identical folder is skipped, and one that
@@ -178,7 +186,14 @@ already saved.
 `worktree rm` can delete commits that are not merged. So there, files directly in `.planning/` that Git tracks
 refuse too, changed or not. Move them into a plan folder or out of the worktree, commit that and run it again.
 Before `--force` deletes the branch, it prints the last commit and the commits that no other branch or remote
-has. In the JSON report they are `last_commit`, `lost_commit_count` and `lost_commits` (the newest ten).
+has, with those of a detached HEAD. With `--json` this goes to stderr, and in the report they are
+`last_commit`, `lost_commit_count` and `lost_commits` (the newest ten).
+
+`worktree rm` takes the worktree on `wt/<slug>`, or one with a detached HEAD at the path that `worktree new`
+uses. Without `--force` it refuses when a detached HEAD has commits that no branch or remote has. With and
+without `--force` it refuses, and keeps the branch, when it finds no such worktree, when the folder is missing,
+when the main checkout or another worktree has the branch, or when Git cannot list the commits. When the
+folder is missing, the message says how to go on: if it was moved, with `git worktree repair <new path>`.
 
 Shipkit reports plain terminals using the worktree. Move their shell to another directory or close them before retrying. Before retiring agent tabs or saving plans, Shipkit checks the registered worktree, Git locks, directory permissions and, for unforced Git removal, cleanliness and submodules.
 

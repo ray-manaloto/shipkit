@@ -5,6 +5,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <chrono>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -39,75 +41,6 @@ auto list_planning_subdirs(std::filesystem::path const &wt_path) -> std::vector<
 
 // Git also reserves branches during a bisect or rebase, even with a detached
 // HEAD. These per-worktree records are absent from worktree list --porcelain.
-auto check_branch_operation(std::filesystem::path const &admin, std::string const &branch)
-  -> Result<void> {
-  for (auto const *name : {"BISECT_START", "rebase-apply/head-name", "rebase-merge/head-name",
-                           "rebase-merge/update-refs"}) {
-    auto const file = admin / name;
-    std::error_code ec;
-    auto const status = std::filesystem::symlink_status(file, ec);
-    if (status.type() == std::filesystem::file_type::not_found) {
-      continue;
-    }
-    if (ec || !std::filesystem::is_regular_file(status)) {
-      return err(ExitCode::refused, "cannot inspect " + file.string());
-    }
-    std::ifstream input(file);
-    for (std::string line; std::getline(input, line);) {
-      if (line == branch || line == "refs/heads/" + branch) {
-        return err(ExitCode::refused, branch + " is in use by " + file.string());
-      }
-    }
-    if (!input.eof() || input.bad()) {
-      return err(ExitCode::refused, "cannot read " + file.string());
-    }
-  }
-  return {};
-}
-
-auto check_land_worktrees(GitClient const &git, std::filesystem::path const &common,
-                          std::string const &branch, std::string const &head,
-                          std::optional<std::filesystem::path> const &target) -> Result<void> {
-  auto trees = git.list_worktrees();
-  if (!trees || trees->empty()) {
-    return err(ExitCode::refused, "cannot verify worktrees using " + branch);
-  }
-  bool found = false;
-  for (auto const &tree : *trees) {
-    if (target && util::normalize_path(tree.path) == *target) {
-      if (found || tree.locked || tree.prunable || tree.bare || &tree == &trees->front()) {
-        return err(ExitCode::refused, "target must be a registered, unlocked linked worktree");
-      }
-      if (tree.branch != branch || tree.head != head) {
-        return err(ExitCode::refused, "worktree no longer on " + branch + " at " + head);
-      }
-      found = true;
-    } else if (tree.branch == branch) {
-      return err(ExitCode::refused, branch + " is checked out in " + tree.path.string());
-    }
-  }
-  if (target && !found) {
-    return err(ExitCode::refused, "cannot find registered worktree " + target->string());
-  }
-  if (auto check = check_branch_operation(common, branch); !check) {
-    return check;
-  }
-  std::error_code ec;
-  std::filesystem::directory_iterator it(common / "worktrees", ec), end;
-  if (ec == std::errc::no_such_file_or_directory && trees->size() == 1) {
-    return {};
-  }
-  for (; !ec && it != end; it.increment(ec)) {
-    if (auto check = check_branch_operation(it->path(), branch); !check) {
-      return check;
-    }
-  }
-  if (ec) {
-    return err(ExitCode::refused, "cannot inspect worktree operations: " + ec.message());
-  }
-  return {};
-}
-
 } // namespace
 
 auto run_pr_land(ProcessRunner &runner, PrLandOptions const &opts, std::ostream &out,
@@ -266,6 +199,7 @@ auto run_pr_land(ProcessRunner &runner, PrLandOptions const &opts, std::ostream 
   if (!common_dir) {
     return std::unexpected(common_dir.error());
   }
+  auto const lock_path = *common_dir / "shipkit-land.lock";
   struct LandLock {
     int fd;
     ~LandLock() {
@@ -273,12 +207,29 @@ auto run_pr_land(ProcessRunner &runner, PrLandOptions const &opts, std::ostream 
         ::close(fd);
       }
     }
-  } lock{::open((*common_dir / "shipkit-land.lock").c_str(),
-                O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600)};
-  if (lock.fd < 0 || ::flock(lock.fd, LOCK_EX | LOCK_NB) != 0) {
-    return err(ExitCode::refused, "cannot acquire main checkout landing lock; retry the land");
+  } lock{::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600)};
+  bool locked = lock.fd >= 0 && ::flock(lock.fd, LOCK_EX | LOCK_NB) == 0;
+  bool const wait = lock.fd >= 0 && !locked && errno == EWOULDBLOCK;
+  if (wait) {
+    out << "pr:land: waiting up to 30 seconds for " << lock_path.string() << '\n' << std::flush;
+  }
+  auto const caller = util::getenv_opt("SHIPKIT_LAND_CALLER"); // Set in a self-landing.
+  auto const cancelled = [&] { return caller && ::getpgid(::atoi(caller->c_str())) < 0; };
+  for (int tries = 150; wait && !locked && !cancelled() && tries > 0; --tries) {
+    runner.pause_until(runner.now() + std::chrono::milliseconds{200});
+    locked = !cancelled() && ::flock(lock.fd, LOCK_EX | LOCK_NB) == 0;
+  }
+  if (!locked) {
+    return err(ExitCode::refused, "cannot acquire main checkout landing lock " + lock_path.string()
+                                    + "; retry the land");
   }
   GitClient main_git(runner, main_root);
+  // Another landing may have removed this worktree meanwhile.
+  if (auto check =
+        check_land_worktrees(main_git, *common_dir, branch, head, util::normalize_path(wt_path));
+      !check) {
+    return std::unexpected(check.error());
+  }
 
   auto const base_ref = "refs/heads/" + base_branch;
   auto main_branch = main_git.git({"symbolic-ref", "--quiet", "HEAD"});
