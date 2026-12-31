@@ -11,7 +11,7 @@ mise use -g "github:ray-manaloto/shipkit@0.1.10"
 ## Subcommands
 
 - `shipkit pr ship` — run repo gates, push `wt/*`, open or inspect PR, wait via `gh event listen`, sweep bot comments, and print `READY` with the sanctioned merge command.
-- `shipkit pr land` — verify merged state and `post-task-learn` review, fast-forward base, run repo post-land hooks, preserve `.planning/<PLAN_ID>`, remove worktree and branch, and tidy finished Herdr agent tabs.
+- `shipkit pr land` — verify merged state and `post-task-learn` review, fast-forward base, run repo post-land hooks, save every plan folder in `.planning/`, remove worktree and branch, and tidy finished Herdr agent tabs.
 - `shipkit worktree new <slug>` — create the worktree (see [Worktree location](#worktree-location)) on `wt/<slug>`, initialize `planning-with-files`, optionally link `--issue`, and pin `mise.local.toml`.
 - `shipkit worktree rm <slug>` — remove the worktree checked out on `wt/<slug>` (wherever git lists it) and delete the branch.
 - `shipkit worktree audit` — classify local branches/worktrees (`--prune-merged`, `--doctor`), list the stashes and show how old
@@ -146,12 +146,17 @@ process logs its redacted arguments and the names of the variables it receives t
 values. A `NAME=value` argument is shown as `NAME=<hidden>` and a hook command as `sh -c <hidden>`.
 
 When the main checkout is on another branch, landing fast-forwards the local base ref directly.
-It leaves that checkout's files and index alone, skips `land:post` and saves the plan under
-`<git-common-dir>/.planning/<PLAN_ID>`. Saving a plan never overwrites one: an identical folder is
-skipped, and landing and `worktree audit --prune-merged` refuse and keep the worktree when it differs. A base branch with unpushed commits or checked out
-in another worktree blocks the update. On the base branch, tracked changes still block landing.
+It leaves that checkout's files and index alone, skips `land:post` and saves the plans under
+`<git-common-dir>/.planning/`. A base branch with unpushed commits or checked out in another worktree
+blocks the update. On the base branch, tracked changes still block landing.
 
-Shipkit reports plain terminals using the worktree. Move their shell to another directory or close them before retrying. Before retiring agent tabs, Shipkit checks the registered worktree, Git locks, directory permissions and, for unforced Git removal, cleanliness and submodules.
+Landing and `worktree audit --prune-merged` save every plan folder in `.planning/` before they remove a
+worktree. Saving never overwrites a plan: an identical folder is skipped, and one that differs refuses.
+Any other entry directly in `.planning/` refuses too, except for `.active_plan`, which is dropped, and
+unchanged files that Git tracks. A `.planning` that is itself a link always refuses. A refusal names the
+entry and keeps the worktree. When a later step fails, the message names the plans that are already saved.
+
+Shipkit reports plain terminals using the worktree. Move their shell to another directory or close them before retrying. Before retiring agent tabs or saving plans, Shipkit checks the registered worktree, Git locks, directory permissions and, for unforced Git removal, cleanliness and submodules.
 
 `--force-live-tabs` saves the named tabs' resume IDs in the Shipkit state directory before interrupting and closing them.
 For each tab, Shipkit runs `mise run -q roll:session <tab-id>` from the user's home directory to resolve its current session. If the resolver is unavailable or returns an invalid ID, Shipkit retains the tabs and worktree.

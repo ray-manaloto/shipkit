@@ -825,7 +825,7 @@ auto preflight_retirement(GitClient const &git, ProcessRunner &runner,
                           std::filesystem::path const &root, bool force) -> Result<void> {
   auto entries = git.list_worktrees();
   if (!entries || entries->empty()) {
-    return err(ExitCode::refused, "cannot verify registered worktrees before closing tabs");
+    return err(ExitCode::refused, "cannot list the registered worktrees");
   }
   auto match = std::ranges::find_if(*entries, [&](auto const &entry) {
     return util::normalize_path(entry.path) == util::normalize_path(root);
@@ -877,14 +877,18 @@ auto preflight_retirement(GitClient const &git, ProcessRunner &runner,
   }
   for (auto const *lock : {"index.lock", "config.lock", "packed-refs.lock", "HEAD.lock"}) {
     if (std::filesystem::exists(*common / lock, ec) || ec) {
-      return err(ExitCode::refused, std::string("cannot retire tabs with Git lock: ") + lock);
+      return err(ExitCode::refused, "Git lock prevents retirement: "
+                                      + (std::filesystem::path(*common) / lock).string());
     }
   }
   if (!force) {
     auto dirty = git.git(
       {"status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"}, {}, root);
-    if (!dirty || !dirty->empty()) {
-      return err(ExitCode::refused, "cannot verify a clean worktree before closing tabs");
+    if (!dirty) {
+      return err(ExitCode::refused, "cannot read the Git status of " + root.string());
+    }
+    if (!dirty->empty()) {
+      return err(ExitCode::refused, root.string() + " has modified or untracked files");
     }
     if (std::filesystem::is_directory(std::filesystem::path(*admin) / "modules", ec)) {
       return err(ExitCode::refused, "worktree has a submodule administration directory");
@@ -908,32 +912,103 @@ auto preflight_retirement(GitClient const &git, ProcessRunner &runner,
       }
       if (std::filesystem::exists(root / entry.substr(tab + 1) / ".git", ec) || ec) {
         return err(ExitCode::refused,
-                   "cannot retire tabs with a populated or unreadable submodule gitlink");
+                   "cannot remove a worktree with a populated or unreadable submodule gitlink");
       }
     }
   }
   return {};
 }
 
+// What Git tracks in `.planning` and compares with the working tree. `ls-files -v` marks these files
+// with H. A file with another mark, such as assume-unchanged, can hold an edit that `git status`
+// does not show.
+auto tracked_planning_files(GitClient const &git, std::filesystem::path const &root)
+  -> Result<std::set<std::string>> {
+  auto const index = git.git({"ls-files", "-v", "-z", "--", ".planning"}, {}, root);
+  if (!index) {
+    return err(ExitCode::refused,
+               "cannot ask which files in .planning Git tracks: " + index.error().message);
+  }
+  std::set<std::string> files;
+  for (auto bytes : std::views::split(*index, '\0')) {
+    std::string_view const entry(bytes.begin(), bytes.end());
+    if (entry.starts_with("H ")) {
+      files.emplace(entry.substr(2));
+    }
+  }
+  return files;
+}
+
 } // namespace
 
 auto GitClient::worktree_remove(std::filesystem::path const &wt_dir, bool force,
                                 std::ostream *land_output, bool force_live_tabs,
-                                std::function<Result<void>()> const &verify) const -> Result<void> {
+                                std::function<Result<void>()> const &verify,
+                                std::optional<std::filesystem::path> const &plan_archive) const
+  -> Result<std::vector<std::filesystem::path>> {
+  std::vector<std::filesystem::path> saved_plans;
+  // A saved plan is never deleted, so an error has to say where it is.
+  auto refuse = [&](Error error) -> std::unexpected<Error> {
+    for (std::string_view before = ". Already saved: "; auto const &plan : saved_plans) {
+      error.message.append(before).append(plan.string());
+      before = ", ";
+    }
+    if (!saved_plans.empty()) {
+      error.message += ". The next run skips them as long as they are the same";
+    }
+    return std::unexpected(std::move(error));
+  };
+  auto refuse_plans = [&](std::string const &reason) {
+    return refuse({ExitCode::refused, "cannot preserve the plans: " + reason});
+  };
   auto preflight = [&]() -> Result<void> {
     if (auto ready = preflight_retirement(*this, runner_, wt_dir, force); !ready) {
       return ready;
     }
+    if (plan_archive) {
+      auto const tracked = tracked_planning_files(*this, wt_dir);
+      if (!tracked) {
+        return std::unexpected(tracked.error());
+      }
+      if (auto plans = util::check_plans(wt_dir, *plan_archive, *tracked); !plans) {
+        return refuse_plans(plans.error());
+      }
+    }
     return verify ? verify() : Result<void>{};
   };
+  if (plan_archive) {
+    // The guard runs these checks only before it closes tabs. Run them here in any case, because a
+    // refusal must not leave a saved plan, and before the scan, because they can take a while.
+    if (auto ready = preflight(); !ready) {
+      return std::unexpected(ready.error());
+    }
+  }
   if (auto guard = guard_worktree_removal(runner_, wt_dir, land_output, force_live_tabs, preflight);
       !guard) {
-    return guard;
+    return std::unexpected(guard.error());
   }
   // A branch can move while we scan or retire tabs.
   if (verify) {
     if (auto ready = verify(); !ready) {
-      return ready;
+      return std::unexpected(ready.error());
+    }
+  }
+  if (plan_archive) {
+    auto const tracked = tracked_planning_files(*this, wt_dir);
+    if (!tracked) {
+      return std::unexpected(tracked.error());
+    }
+    if (auto saved = util::save_plans(wt_dir, *plan_archive, *tracked, saved_plans); !saved) {
+      return refuse_plans(saved.error());
+    }
+    // The branch and the plans can also change while we save.
+    if (verify) {
+      if (auto ready = verify(); !ready) {
+        return refuse(ready.error());
+      }
+    }
+    if (auto same = util::plans_are_saved(wt_dir, *plan_archive, *tracked); !same) {
+      return refuse_plans(same.error());
     }
   }
   std::vector<std::string> args{"worktree", "remove"};
@@ -943,9 +1018,9 @@ auto GitClient::worktree_remove(std::filesystem::path const &wt_dir, bool force,
   args.emplace_back(wt_dir.string());
   auto out = git(std::move(args));
   if (!out.has_value()) {
-    return std::unexpected(out.error());
+    return refuse(out.error());
   }
-  return {};
+  return saved_plans;
 }
 
 auto GitClient::branch_delete(std::string_view branch, bool force) const -> Result<void> {

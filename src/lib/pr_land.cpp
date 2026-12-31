@@ -391,31 +391,9 @@ auto run_pr_land(ProcessRunner &runner, PrLandOptions const &opts, std::ostream 
     }
   }
 
-  // 4. Preserve plans outside an unrelated checkout, then remove the worktree and branch.
+  // 4. Save every plan outside an unrelated checkout, then remove the worktree and branch.
   auto const norm_wt_path = util::normalize_path(wt_path);
-  {
-    std::error_code ec;
-    auto const plan_src = wt_path / ".planning" / plan_id;
-    if (!plan_id.empty() && std::filesystem::is_directory(plan_src, ec) && !ec) {
-      auto const archive = (on_base ? main_root : *common_dir) / ".planning";
-      auto const dst_dir = archive / plan_id;
-      auto saved = util::check_plan_save(plan_src, dst_dir, wt_path);
-      if (saved) {
-        saved = util::copy_plan_tree(plan_src, dst_dir);
-      }
-      if (!saved) {
-        return err(ExitCode::refused,
-                   "#" + std::to_string(pr_number) + " is merged, but .planning/" + plan_id
-                     + " cannot be saved: " + saved.error()
-                     + "; worktree left in place. Resolve this, then run shipkit pr land again");
-      }
-      report.kept_plan_dir = dst_dir;
-      out << "pr:land: kept plan files in " << dst_dir.string() << '\n';
-    } else if (ec && ec != std::errc::no_such_file_or_directory) {
-      return err(ExitCode::refused, "cannot inspect " + plan_src.string() + ": " + ec.message());
-    }
-  }
-
+  auto const archive = (on_base ? main_root : *common_dir) / ".planning";
   std::error_code cwd_ec;
   auto const proc_cwd = std::filesystem::current_path(cwd_ec);
   if (!cwd_ec) {
@@ -435,9 +413,18 @@ auto run_pr_land(ProcessRunner &runner, PrLandOptions const &opts, std::ostream 
     }
     return {};
   };
-  if (auto rm_wt = main_git.worktree_remove(wt_path, false, &out, opts.force_live_tabs, verify);
-      !rm_wt.has_value()) {
-    return err(ExitCode::refused, rm_wt.error().message);
+  auto const saved_plans =
+    main_git.worktree_remove(wt_path, false, &out, opts.force_live_tabs, verify, archive);
+  if (!saved_plans) {
+    return err(ExitCode::refused,
+               "#" + std::to_string(pr_number) + " is merged, but its worktree cannot be removed: "
+                 + saved_plans.error().message + ". Resolve this, then run shipkit pr land again");
+  }
+  for (auto const &plan : *saved_plans) {
+    out << "pr:land: kept plan files in " << plan.string() << '\n';
+    if (plan.filename() == plan_id) {
+      report.kept_plan_dir = plan;
+    }
   }
   // A squash leaves the topic outside main's ancestry. The merged PR proves
   // this exact head, but another worktree or writer may have claimed it since.

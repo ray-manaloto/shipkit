@@ -104,8 +104,10 @@ root = "~/dev/worktrees" # optional; `--root` and `$SHIPKIT_WORKTREE_ROOT` take 
 - `land:post` runs in the fast-forwarded main checkout with `VIRTUAL_ENV`, `DOTFILES_DOCTOR_SCOPE`,
   `MISE_PROJECT_ROOT`, and `MISE_CONFIG_ROOT` unset (warn-only).
   If the main checkout is on another branch, landing updates the local base ref directly,
-  skips this hook and keeps the plan under `<git-common-dir>/.planning/<PLAN_ID>`.
-  A saved plan is never overwritten: when it differs, landing refuses, keeps the worktree and names both folders.
+  skips this hook and saves the plans under `<git-common-dir>/.planning/`.
+  Landing and `worktree audit --prune-merged` save every plan folder and never overwrite a saved one. When one differs,
+  when `.planning/` holds a loose entry other than `.active_plan` or an unchanged tracked file, or when `.planning` is
+  a link, they refuse, keep the worktree and name the entry.
   Local-only base commits still block landing.
 
 ## Shipping Protocol
