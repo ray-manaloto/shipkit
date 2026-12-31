@@ -1781,8 +1781,12 @@ auto run_worktree_audit(ProcessRunner &runner, WorktreeAuditOptions const &opts,
     out << "failed: " << line << '\n';
   }
   if (!report.prune->failed.empty()) {
-    err_out << "worktree:audit: one or more removals failed\n";
-    return err(ExitCode::check_failed, "one or more removals failed");
+    std::string message = "one or more removals failed";
+    if (!stashes.has_value()) {
+      message += "; " + stashes.error().message;
+    }
+    err_out << "worktree:audit: " << message << '\n';
+    return err(ExitCode::check_failed, message);
   }
   if (!stashes.has_value()) {
     // The report is lost with the error, so the error says what is gone.
