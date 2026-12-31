@@ -7,6 +7,7 @@
 #include <functional>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <ranges>
 #include <string>
 #include <thread>
@@ -49,13 +50,6 @@ using CheckRuns = std::vector<CheckRun const *>;
 auto is_skip(CheckRun const *run) -> bool {
   return run->status == "completed"
          && (run->conclusion == "skipped" || run->conclusion == "neutral");
-}
-
-// Whether the newer of two runs replaces the other one, as GitHub sees it for required checks.
-auto same_check(CheckRun const &a, CheckRun const &b) -> bool {
-  return a.name == b.name
-         && (a.id == b.id || (a.suite != 0 && a.suite == b.suite)
-             || (a.workflow != 0 && a.workflow == b.workflow));
 }
 
 // The name with the result of each of its runs: `lint (skipped; older run: failure)`.
@@ -387,12 +381,52 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
     }
     auto const &runs = *runs_res;
 
+    bool const all_count = req.source == RequiredChecks::Source::head_check_runs;
+    auto const run_counts = [&](CheckRun const &run) {
+      return all_count || lists(req.checks, run.name);
+    };
+    auto const counts = [&](CheckRuns const &check) { return run_counts(*check.front()); };
+
+    // GitHub leaves out the attempts that a rerun replaced. They are no checks of their own, because
+    // the new attempt can name its checks otherwise. But a skipped rerun must not hide a failure, so
+    // look behind the skips.
+    std::vector<CheckRun> history;
+    if (std::ranges::any_of(
+          runs, [&](CheckRun const &run) { return is_skip(&run) && run_counts(run); })) {
+      auto history_res = gh.fetch_check_runs(repo_res->name_with_owner, head, true);
+      if (!history_res.has_value()) {
+        return std::unexpected(history_res.error());
+      }
+      history = std::move(*history_res);
+    }
+
+    // A check run names its suite but not its workflow, so ask when one name has several suites.
+    std::map<std::string_view, std::int64_t> suites;
+    auto const other_suite = [&](CheckRun const &run) {
+      return suites.try_emplace(run.name, run.suite).first->second != run.suite;
+    };
+    std::map<std::int64_t, Workflow> workflows;
+    if (std::ranges::any_of(runs, other_suite) || std::ranges::any_of(history, other_suite)) {
+      workflows = gh.fetch_suite_workflows(repo_res->name_with_owner, head);
+    }
+    auto const workflow_of = [&](CheckRun const &run) -> Workflow const * {
+      auto const it = workflows.find(run.suite);
+      return it == workflows.end() ? nullptr : &it->second;
+    };
+    // Whether the newer of two runs replaces the other one, as GitHub sees it for required checks.
+    auto const same_check = [&](CheckRun const &a, CheckRun const &b) {
+      auto const *of_a = workflow_of(a);
+      auto const *of_b = workflow_of(b);
+      return a.name == b.name
+             && (a.id == b.id || (a.suite != 0 && a.suite == b.suite)
+                 || (of_a != nullptr && of_b != nullptr && of_a->id == of_b->id));
+    };
+
     // GitHub API lists newest runs first.
     std::vector<CheckRuns> groups;
     auto const find_check = [&](CheckRun const &cr) {
-      return std::ranges::find_if(groups, [&](CheckRuns const &check) {
-        return std::ranges::any_of(check, [&](auto const *run) { return same_check(*run, cr); });
-      });
+      return std::ranges::find_if(
+        groups, [&](CheckRuns const &check) { return same_check(*check.front(), cr); });
     };
     for (auto const &cr : runs) {
       if (auto const check = find_check(cr); check != groups.end()) {
@@ -401,57 +435,43 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
         groups.push_back({&cr});
       }
     }
+    for (auto const &cr : history) {
+      if (auto const check = find_check(cr); check != groups.end()) {
+        if (is_skip(check->front()) && !std::ranges::contains(*check, cr.id, &CheckRun::id)) {
+          check->push_back(&cr);
+        }
+      } else if (!is_skip(&cr) && std::ranges::any_of(groups, [&](CheckRuns const &skip) {
+                   return skip.front()->name == cr.name && is_skip(skip.front());
+                 })) {
+        // The rerun has not listed this check yet, and a skip from elsewhere must not hide it.
+        groups.push_back({&cr});
+      }
+    }
+    for (auto &check : groups) {
+      std::ranges::stable_sort(check | std::views::drop(1), std::ranges::greater{}, &CheckRun::id);
+    }
+
     auto const has_name = [](std::string const &name) {
       return [&name](CheckRuns const &check) { return check.front()->name == name; };
     };
-    auto const label = [&](CheckRuns const &check) {
-      auto const &newest = *check.front();
-      bool const shared = std::ranges::count_if(groups, has_name(newest.name)) > 1;
-      return with_results(
-        newest.name
-          + (shared && !newest.workflow_path.empty() ? " in " + newest.workflow_path : ""),
-        check);
+    auto const shared = [&](CheckRuns const &check) {
+      return std::ranges::count_if(groups, has_name(check.front()->name)) > 1;
     };
-    bool const all_count = req.source == RequiredChecks::Source::head_check_runs;
-    auto const counts = [&](CheckRuns const &check) {
-      return all_count || lists(req.checks, check.front()->name);
+    auto const label = [&](CheckRuns const &check) {
+      auto const *workflow = shared(check) ? workflow_of(*check.front()) : nullptr;
+      return with_results(
+        check.front()->name + (workflow == nullptr ? "" : " in " + workflow->path), check);
     };
     std::vector<std::string> unread;
-    for (auto const &check : groups | std::views::filter(counts)) {
+    for (auto const &check : groups | std::views::filter(counts) | std::views::filter(shared)) {
       auto const &newest = *check.front();
-      if (newest.github_actions && newest.workflow == 0 && !lists(unread, newest.name)
-          && std::ranges::count_if(groups, has_name(newest.name)) > 1) {
+      if (newest.github_actions && workflow_of(newest) == nullptr && !lists(unread, newest.name)) {
         unread.push_back(newest.name);
       }
     }
     if (!unread.empty()) {
       out << "pr:ship: cannot read the workflow of every run, so an older run may count too: "
           << util::join(unread, "; ") << '\n';
-    }
-
-    // GitHub leaves out the attempts that a rerun replaced. They are no checks of their own, because
-    // the new attempt can name its checks otherwise. But a skipped rerun must not hide a failure, so
-    // look behind the skips.
-    std::vector<CheckRun> history;
-    if (std::ranges::any_of(groups, [&](CheckRuns const &check) {
-          return counts(check) && is_skip(check.front());
-        })) {
-      auto history_res = gh.fetch_check_runs(repo_res->name_with_owner, head, true);
-      if (!history_res.has_value()) {
-        return std::unexpected(history_res.error());
-      }
-      history = std::move(*history_res);
-      for (auto const &cr : history) {
-        auto const check = find_check(cr);
-        if (check != groups.end() && is_skip(check->front())
-            && !std::ranges::contains(*check, cr.id, &CheckRun::id)) {
-          check->push_back(&cr);
-        }
-      }
-      for (auto &check : groups) {
-        std::ranges::stable_sort(check | std::views::drop(1), std::ranges::greater{},
-                                 &CheckRun::id);
-      }
     }
 
     failed_on_head.clear();
@@ -567,6 +587,7 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
     }
     if (look_again) {
       next_wait = std::to_string(kMinRereadInterval.count()) + "s";
+      --i; // It is short, so it uses up none of the waits.
     }
     int rc = gh.listen_pr_events(pr_view->url, next_wait, &err_out);
     if (!short_waits && gh.check_events_refused()) {

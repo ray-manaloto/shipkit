@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <ostream>
 #include <string>
@@ -62,9 +63,11 @@ struct CheckRun {
   std::int64_t id = 0;
   bool github_actions = false;
   std::int64_t suite = 0;
-  // Read only when several suites have a check of one name. Zero when that failed.
-  std::int64_t workflow = 0;
-  std::string workflow_path;
+};
+
+struct Workflow {
+  std::int64_t id = 0;
+  std::string path;
 };
 
 struct PrInfo {
@@ -138,6 +141,10 @@ public:
   [[nodiscard]] auto fetch_check_runs(std::string_view repo, std::string_view head_sha,
                                       bool with_replaced = false) const
     -> Result<std::vector<CheckRun>>;
+
+  /// The workflow of each check suite of a commit. A suite that cannot be read is missing.
+  [[nodiscard]] auto fetch_suite_workflows(std::string_view repo, std::string_view head_sha) const
+    -> std::map<std::int64_t, Workflow>;
 
   [[nodiscard]] auto docs_only_verdict(std::string_view repo, std::string_view head_sha,
                                        CheckRun const &check) const -> DocsOnlyVerdict;

@@ -23,6 +23,7 @@
 #include <map>
 #include <optional>
 #include <sstream>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -2074,6 +2075,7 @@ jobs:
       // Each run that was not replaced has its own suite. 0: the workflows cannot be read, below:
       // the list lacks this suite, because it is new (-1) or of another app (-2).
       int workflow = 1;
+      bool unlisted = false; // Replaced, and its rerun has not listed this check yet.
     };
     using Names = std::vector<std::string>;
     struct Case {
@@ -2317,6 +2319,38 @@ jobs:
        5,
        2,
        1},
+      // The short look uses up none of the waits.
+      {"",
+       {{"ci", "", false, -1}, {"ci", "cancelled", false, 1}},
+       waits,
+       {unread + "ci\n", "required 0/1 complete\n"},
+       {},
+       {},
+       false,
+       1,
+       3,
+       1},
+      // A failure stays visible when its rerun has not listed the check yet and another run skips it.
+      {list,
+       {{"bot", "skipped", false, 1}, {"ci", "success"}, {"bot", "failure", true, 1, true}},
+       red,
+       {", failed: bot (skipped; older run: failure)"},
+       {unread}},
+      {list,
+       {{"bot", "skipped", false, 1}, {"ci", "success"}, {"bot", "failure", true, 2, true}},
+       red,
+       {", failed: bot in .github/workflows/2.yml (failure)"},
+       {unread}},
+      {list,
+       {{"bot", "skipped", false, 0}, {"ci", "success"}, {"bot", "failure", true, 0, true}},
+       red,
+       {unread + "bot\n", ", failed: bot (failure)"},
+       {}},
+      {list,
+       {{"bot", "skipped", false, 1}, {"ci", "success"}, {"bot", "skipped", true, 2, true}},
+       green,
+       {"required 2/2 complete, skipped or neutral, allowed: bot (skipped)\n"},
+       {}},
       // A check of another app has no workflow. It counts on its own, and nothing is unread.
       {"",
        {{"ci", "success", false, 1}, {"ci", "failure", false, -2}},
@@ -2399,16 +2433,15 @@ jobs:
       std::string late_workflows;
       int looks = 0;
       std::map<std::pair<std::string, int>, std::size_t> newest_suite;
-      std::map<std::string, int> suites_of_name;
+      std::map<std::string, std::set<std::size_t>> suites_of_name;
       bool workflows_asked = false;
       auto id = row.runs.size();
       for (auto const &run : row.runs) {
         auto suite = 100 + id;
-        if (run.replaced) { // A rerun stays in its suite.
+        if (run.replaced && !run.unlisted) { // A rerun stays in its suite.
           suite = newest_suite.try_emplace({run.name, run.workflow}, suite).first->second;
         } else {
           newest_suite.try_emplace({run.name, run.workflow}, suite);
-          ++suites_of_name[run.name];
           // One run to a page, and all workflows have the same display name.
           auto const page = [&](int workflow) {
             return std::format(
@@ -2425,6 +2458,7 @@ jobs:
             add(late_workflows, std::abs(run.workflow));
           }
         }
+        suites_of_name[run.name].insert(suite);
         auto const json = std::format(
           R"({{"id":{},{}"name":"{}","status":"{}","conclusion":{},"check_suite":{{"id":{}}}}})",
           id--,
@@ -2501,7 +2535,7 @@ jobs:
       expect(row.looks == 0 || looks == row.looks) << looks << label;
       expect(workflows_asked
              == std::ranges::any_of(suites_of_name | std::views::values,
-                                    [](int suites) { return suites > 1; }))
+                                    [](auto const &suites) { return suites.size() > 1; }))
         << label;
       for (auto const &part : row.says) {
         expect(text.contains(part)) << part << " is missing in\n" << label;
