@@ -14,6 +14,8 @@ namespace shipkit {
 struct ShipConfig {
   std::vector<std::string> required_checks;
   bool allow_skipped_checks = false;
+  // Names from a list in allow_skipped_checks. Only these may be skipped or neutral.
+  std::vector<std::string> allowed_skips;
   std::string author_email;
   std::string base_branch;
   std::string wait_timeout = "10m";

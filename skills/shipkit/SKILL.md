@@ -50,8 +50,8 @@ the skipped job's head SHA, workflow run and attempt. It waits for that attempt 
 reads the log records labeled with the job and classifier step. Unfinished or inconsistent
 check-run, job and attempt snapshots stay pending. Shipkit retries these and
 unavailable logs until the wait expires. Missing or conflicting classifier
-output, other skips and neutral conclusions prevent READY. This flag takes precedence over
-`--allow-skipped` and `allow_skipped_checks`. By default, only success passes.
+output prevents READY. This flag switches off `--allow-skipped` and `allow_skipped_checks = true`.
+A name that is also in the `allow_skipped_checks` list still needs this proof.
 
 ## Exit Codes (`shipkit pr ship` and `shipkit pr land`)
 
@@ -74,7 +74,9 @@ When `repos/<owner>/<repo>/rules/branches/<base>` returns HTTP 403 (such as priv
 GitHub Free) or has no ruleset checks, `shipkit pr ship` falls back in order:
 
 1. `--required <csv>`, `PR_SHIP_REQUIRED` / `SHIPKIT_REQUIRED_CHECKS`, or `.shipkit.toml` `[ship] required_checks` (`repo-declared`).
-2. Every check run on the PR head commit must complete `success` with at least one check run (`head-check-runs`; `--allow-skipped` or `allow_skipped_checks = true` also accepts `skipped`/`neutral`).
+2. Every check run on the PR head commit must complete `success` with at least one check run (`head-check-runs`).
+
+Only `success` passes. `allow_skipped_checks = ["<exact name>"]` also accepts `skipped` and `neutral` for the named checks, `allow_skipped_checks = true` or `--allow-skipped` for all of them. A failed, cancelled or unfinished run is never excused, also not by a newer skipped run with the same name. Do not add a name only to get to READY: first make sure that the repository expects the skip.
 
 `shipkit pr ship` prints which source was used and refuses upfront if a disabled workflow
 produces a required check.
@@ -87,7 +89,7 @@ Repos can declare hooks in `.shipkit.toml` or define local `mise` tasks (`pr:shi
 ```toml
 [ship]
 required_checks = ["Lint, Gates, and Tests"]
-allow_skipped_checks = false
+allow_skipped_checks = ["Repowise review"] # exact names, or true/false for all
 
 [hooks]
 ship_gates = "mise run -q pr:ship:gates"

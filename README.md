@@ -126,8 +126,23 @@ the skipped job's head SHA, workflow run and attempt. It waits for that attempt 
 reads the log records labeled with the job and classifier step. Unfinished or inconsistent
 check-run, job and attempt snapshots stay pending. Shipkit retries these and
 unavailable logs until the wait expires. Missing or conflicting classifier
-output, other skips and neutral conclusions prevent READY. This flag takes precedence over
-`--allow-skipped` and `allow_skipped_checks`. By default, only success passes.
+output prevents READY. This flag switches off `--allow-skipped` and `allow_skipped_checks = true`.
+A name that is also in the `allow_skipped_checks` list still needs this proof.
+
+By default only success passes, and a skipped or neutral check prevents READY. `pr ship` lists such
+checks apart from failed ones. Name the ones that your repository expects, exactly as GitHub shows them:
+
+```toml
+[ship]
+allow_skipped_checks = ["Repowise review", "Retry publication checks"]
+```
+
+`true` allows every skipped or neutral check, also one that was skipped by mistake. Neither form excuses
+a failed, cancelled or unfinished check. When several runs have the same name, the newest counts. If that
+one is an allowed skip, the newest run that was neither skipped nor neutral counts instead, so a skip never
+hides a failure. A listed name that no check has gives a warning. The other way is to name the checks that
+decide in `required_checks`; then no other check counts. Both lists are read from the branch being shipped,
+so review a pull request that changes them with care.
 
 Shipkit checks Herdr tabs and local agent processes immediately before removing a worktree.
 An occupied worktree or an incomplete scan stops removal. When an agent lands its own
