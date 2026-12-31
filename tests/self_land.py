@@ -11,13 +11,9 @@ import tempfile
 import time
 
 
-def check(root, shipkit, hc, compiler):
-    topic = root / "topic"
-    main = root / "main"
-    tools = root / "bin"
-    tools.mkdir()
-    env = {
-        "PATH": os.pathsep.join((str(tools), str(hc.parent), os.environ["PATH"])),
+def private_env(root, hc):
+    return {
+        "PATH": os.pathsep.join((str(root / "bin"), str(hc.parent), os.environ["PATH"])),
         "HOME": str(root),
         "XDG_STATE_HOME": str(root / "state"),
         "XDG_CONFIG_HOME": str(root / "config"),
@@ -26,6 +22,13 @@ def check(root, shipkit, hc, compiler):
         "PLAN_ID": "fixture",
         "GIT_CONFIG_NOSYSTEM": "1",
     }
+
+
+def check(root, shipkit, hc, compiler, env):
+    topic = root / "topic"
+    main = root / "main"
+    tools = root / "bin"
+    tools.mkdir()
     (root / "runtime").mkdir(mode=0o700)
 
     def run(*args, cwd=root):
@@ -156,14 +159,18 @@ case "$1 $2" in""",
             stderr=subprocess.STDOUT,
             text=True,
         ) as waiting:
-            said = ""
-            for line in waiting.stdout:
-                said += line
-                if "waiting up to 30 seconds for" in line:
-                    break
-            assert "shipkit-land.lock" in said, said
-            waiting.send_signal(signal.SIGTERM)
-            assert waiting.wait(timeout=10) == 128 + signal.SIGTERM, waiting
+            try:
+                said = ""
+                for line in waiting.stdout:
+                    said += line
+                    if "waiting up to 30 seconds for" in line:
+                        break
+                assert "shipkit-land.lock" in said, said
+                waiting.send_signal(signal.SIGTERM)
+                assert waiting.wait(timeout=10) == 128 + signal.SIGTERM, waiting
+            finally:
+                # Leaving the block waits without a limit for a landing that still runs.
+                waiting.kill()
         assert topic.is_dir()
     usable.unlink()
     # The same caller must survive denied authentication and use the refreshed
@@ -251,5 +258,16 @@ touch "$2/resumed"
 
 
 if __name__ == "__main__":
+    # CTest sends SIGTERM at its time limit. As an exception a signal reaches the `finally`.
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, lambda n, _: sys.exit(f"ended by {signal.Signals(n).name}"))
     with tempfile.TemporaryDirectory(prefix="sk-land-", dir="/tmp") as scratch:
-        check(Path(scratch), Path(sys.argv[1]).resolve(), Path(sys.argv[2]).absolute(), sys.argv[3])
+        private, herdr = Path(scratch), Path(sys.argv[2]).absolute()
+        herdr_env = private_env(private, herdr)
+        try:
+            check(private, Path(sys.argv[1]).resolve(), herdr, sys.argv[3], herdr_env)
+        finally:
+            # Any call of hc may have started the private server. Without one this does nothing.
+            for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+                signal.signal(number, signal.SIG_IGN)
+            subprocess.run([herdr, "server", "stop"], env=herdr_env, timeout=30, check=True)
