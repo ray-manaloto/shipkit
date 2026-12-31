@@ -943,6 +943,39 @@ auto current_worktree_root(std::filesystem::path const &main_root,
   return resolve_worktree_root(input, main_root);
 }
 
+// The planning tool counts its plan name up past the folders in the worktree. Every name in `saved`
+// is an empty folder there while it runs. What the worktree has already is left alone. When a link
+// leads .planning out of the worktree, nothing is created: the tool refuses that itself.
+static auto init_plan_beside(ProcessRunner &runner, std::filesystem::path const &wt_dir,
+                             std::string_view slug, std::optional<IssueInfo> const &issue,
+                             std::set<std::filesystem::path> const &saved)
+  -> Result<PwfInitResult> {
+  auto const planning = wt_dir / ".planning";
+  std::vector<std::filesystem::path> shown;
+  std::error_code ec;
+  if (std::filesystem::create_directory(planning, ec)) {
+    std::filesystem::permissions(planning, std::filesystem::perms::owner_all, ec);
+  }
+  bool const inside = util::is_inside(planning, wt_dir);
+  for (auto it = saved.begin(); inside && !ec && it != saved.end(); ++it) {
+    if (!it->native().starts_with('.') && std::filesystem::create_directory(planning / *it, ec)) {
+      shown.push_back(planning / *it);
+    } else if (ec == std::errc::file_exists) {
+      ec.clear();
+    }
+  }
+  auto plan =
+    ec ? err(ExitCode::refused, "cannot prepare " + planning.string() + ": " + ec.message())
+       : init_worktree_plan(runner, wt_dir, slug, issue);
+  for (auto const &dir : shown) {
+    if (!std::filesystem::remove(dir, ec) && ec) {
+      plan = err(ExitCode::refused, (plan ? "" : plan.error().message + "; ") + "cannot remove "
+                                      + dir.string() + ": " + ec.message());
+    }
+  }
+  return plan;
+}
+
 auto run_worktree_new(ProcessRunner &runner, WorktreeNewOptions const &opts, std::ostream &out,
                       std::ostream &err_out) -> Result<WorktreeNewReport> {
   if (!util::is_valid_slug(opts.slug)) {
@@ -1019,7 +1052,24 @@ auto run_worktree_new(ProcessRunner &runner, WorktreeNewOptions const &opts, std
     return err(ExitCode::check_failed, *conflict);
   }
 
+  // Landing saves plans in one of these, whatever branch the main checkout is on by then.
+  auto common_dir = git.common_dir();
+  if (!common_dir.has_value()) {
+    return err(ExitCode::check_failed, common_dir.error().message);
+  }
   std::error_code wt_ec;
+  std::set<std::filesystem::path> saved;
+  for (auto const &archive : {main_root / ".planning", *common_dir / ".planning"}) {
+    if (std::filesystem::symlink_status(archive, wt_ec).type()
+        != std::filesystem::file_type::not_found) {
+      auto names = util::detail::list_plan_names(archive);
+      if (!names.has_value()) {
+        return err(ExitCode::check_failed, names.error());
+      }
+      saved.merge(*names);
+    }
+  }
+
   if (std::filesystem::exists(wt_dir, wt_ec) || wt_ec) {
     return err(ExitCode::check_failed,
                wt_ec ? ("cannot check worktree directory: " + wt_ec.message())
@@ -1060,7 +1110,7 @@ auto run_worktree_new(ProcessRunner &runner, WorktreeNewOptions const &opts, std
     (void)mg.worktree_prune();
   };
 
-  auto pwf_res = init_worktree_plan(runner, wt_dir, opts.slug, issue_info);
+  auto pwf_res = init_plan_beside(runner, wt_dir, opts.slug, issue_info, saved);
   if (!pwf_res.has_value()) {
     rollback();
     return err(ExitCode::check_failed, pwf_res.error().message);
