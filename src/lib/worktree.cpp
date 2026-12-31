@@ -1,6 +1,10 @@
 #include "shipkit/worktree.hpp"
 
+#include <sys/stat.h>
+
 #include <algorithm>
+#include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -382,6 +386,224 @@ auto check_dirty_path(ProcessRunner &runner, std::filesystem::path const &wt_pat
   return res.exit_code != 0 || !util::trim(res.stdout_str).empty();
 }
 
+auto unix_now() -> std::int64_t {
+  return std::chrono::duration_cast<std::chrono::seconds>(
+           std::chrono::system_clock::now().time_since_epoch())
+    .count();
+}
+
+auto days_since(std::int64_t when, std::int64_t now) -> double {
+  return std::max(0.0, static_cast<double>(now - when) / kDaySeconds);
+}
+
+// Cut the text up to the next NUL off `rest`.
+auto take_field(std::string_view &rest) -> std::string_view {
+  auto const field = rest.substr(0, rest.find('\0'));
+  rest.remove_prefix(std::min(field.size() + 1, rest.size()));
+  return field;
+}
+
+// Raise `newest` to the time of the last write to a file below `folder`, without links and `.git`.
+auto add_folder_writes(std::filesystem::path const &folder, std::optional<std::int64_t> &newest)
+  -> bool {
+  std::error_code ec;
+  for (std::filesystem::recursive_directory_iterator it(folder, ec), end; !ec && it != end;
+       it.increment(ec)) {
+    if (it->path().filename() == ".git") {
+      it.disable_recursion_pending();
+      continue;
+    }
+    struct stat st{};
+    if (::lstat(it->path().c_str(), &st) != 0) {
+      return false;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+      newest = std::max(newest.value_or(st.st_mtime), std::int64_t{st.st_mtime});
+    }
+  }
+  return !ec;
+}
+
+// Raise `newest` to the time of the last write to a changed or untracked file of the worktree at
+// `root`. Links count themselves and are not followed. A file that is gone changes nothing. False
+// when something that is there cannot be read.
+auto add_last_writes(ProcessRunner &runner, std::filesystem::path const &root,
+                     std::vector<WorktreeEntry> const &trees, std::optional<std::int64_t> &newest)
+  -> bool {
+  auto const res =
+    GitClient(runner, root).run_raw({"status", "--porcelain=v2", "-z", "--untracked-files=all"});
+  // Git skips a folder that it may not read, with only a warning.
+  if (res.exit_code != 0 || res.stderr_str.contains("could not open directory")) {
+    return false;
+  }
+  for (std::string_view rest = res.stdout_str; !rest.empty();) {
+    // "? name", "1 XY sub ..." with 8 fields before the name, "2 XY sub ..." with 9 and the old
+    // name in a record of its own, "u XY sub ..." with 10.
+    auto name = take_field(rest);
+    char const kind = name.front();
+    if (kind == '#') {
+      continue; // A header that the user's settings ask for.
+    }
+    if (kind == '2') {
+      (void)take_field(rest);
+    }
+    // "S.MU" is a submodule with changed and untracked files. Git has looked into it already.
+    bool const changed_submodule =
+      kind != '?' && name.size() > 8 && name[5] == 'S' && (name[7] == 'M' || name[8] == 'U');
+    int const fields = kind == '?' ? 1 : kind == '1' ? 8 : kind == '2' ? 9 : 10;
+    for (int i = 0; i < fields; ++i) {
+      auto const space = name.find(' ');
+      if (space == std::string_view::npos) {
+        return false;
+      }
+      name.remove_prefix(space + 1);
+    }
+    auto at = root;
+    struct stat st{};
+    st.st_mode = S_IFDIR;
+    bool there = true;
+    for (auto const &part : std::filesystem::path(name)) {
+      if (part.empty()) {
+        continue; // The end of "folder/".
+      }
+      // A deleted file is gone, also when its folder is now a file or a link.
+      if (!S_ISDIR(st.st_mode)) {
+        there = false;
+        break;
+      }
+      at /= part;
+      if (::lstat(at.c_str(), &st) != 0) {
+        if (errno != ENOENT) {
+          return false;
+        }
+        there = false;
+        break;
+      }
+    }
+    if (!there) {
+      continue;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+      newest = std::max(newest.value_or(st.st_mtime), std::int64_t{st.st_mtime});
+      continue;
+    }
+    // Git lists the files of a new folder one by one, so a folder is another repository here.
+    if (changed_submodule) {
+      if (!add_last_writes(runner, at, trees, newest)) {
+        return false;
+      }
+    } else if (kind != '?') {
+      continue; // A submodule with only a new commit, or a file replaced by a folder.
+    } else if (!std::ranges::contains(trees, at, &WorktreeEntry::path)
+               && !add_folder_writes(at, newest)) {
+      // A worktree of this repository has an entry of its own. Git must not run in any other
+      // repository, because its settings can name commands. So all its files count.
+      return false;
+    }
+  }
+  return true;
+}
+
+auto read_dirty_age(ProcessRunner &runner, std::filesystem::path const &wt_path,
+                    std::vector<WorktreeEntry> const &trees) -> std::optional<double> {
+  std::optional<std::int64_t> newest;
+  if (!add_last_writes(runner, wt_path, trees, newest) || !newest.has_value()) {
+    return std::nullopt;
+  }
+  return days_since(*newest, unix_now());
+}
+
+// `text` as it can go to a terminal and into JSON: a control character becomes a space and a byte
+// that is not UTF-8 a question mark.
+auto printable(std::string_view text) -> std::string {
+  std::string out;
+  while (!text.empty()) {
+    auto const lead = static_cast<unsigned char>(text.front());
+    std::size_t const size = lead < 0x80   ? 1
+                             : lead < 0xC0 ? 0
+                             : lead < 0xE0 ? 2
+                             : lead < 0xF0 ? 3
+                                           : 4;
+    std::uint32_t code = size < 2 ? lead : lead & (0x7FU >> size);
+    bool valid = size != 0 && size <= text.size() && lead < 0xF8;
+    for (std::size_t i = 1; valid && i < size; ++i) {
+      auto const next = static_cast<unsigned char>(text[i]);
+      valid = (next & 0xC0U) == 0x80U;
+      code = (code << 6U) | (next & 0x3FU);
+    }
+    // Too long a form, a surrogate or beyond the last character.
+    valid = valid && !(size == 2 && code < 0x80) && !(size == 3 && code < 0x800)
+            && !(size == 4 && code < 0x10000) && !(code >= 0xD800 && code < 0xE000)
+            && code <= 0x10FFFF;
+    if (!valid) {
+      out += '?';
+      text.remove_prefix(1);
+      continue;
+    }
+    if (code < 0x20 || (code >= 0x7F && code < 0xA0)) {
+      out += ' ';
+    } else {
+      out += text.substr(0, size);
+    }
+    text.remove_prefix(size);
+  }
+  return out;
+}
+
+// `git stash list` needs a work tree. It also prints nothing and succeeds when refs/stash is broken
+// or has lost its log, and leaves out a stash whose commit is missing. Those are errors here.
+auto read_stashes(GitClient const &git) -> Result<std::vector<WorktreeStash>> {
+  auto fail = [](std::string_view why) {
+    return err(ExitCode::refused, "cannot read the stashes: " + util::truncate_for_error(why));
+  };
+  // The pattern also matches refs below refs/stash, which are no stashes.
+  auto const ref = git.run_raw({"for-each-ref", "--format=%(refname) %(objectname)", "refs/stash"});
+  std::string newest(util::trim(ref.stdout_str));
+  std::vector<WorktreeStash> stashes;
+  if (ref.exit_code != 0 || ref.stderr_str.contains("broken ref refs/stash\n")) {
+    return fail(ref.stderr_str); // A broken ref is only a warning for git.
+  }
+  constexpr std::string_view stash_ref = "refs/stash ";
+  if (!newest.starts_with(stash_ref)) {
+    return stashes;
+  }
+  newest.erase(0, stash_ref.size());
+  auto const log = git.run_raw({"log", "-z", "-g", "--first-parent", "--no-show-signature",
+                                "--format=%gd%x00%H%x00%ct%x00%gs", "refs/stash", "--"});
+  if (log.exit_code != 0) {
+    return fail(log.stderr_str);
+  }
+  auto const now = unix_now();
+  for (std::string_view rest = log.stdout_str; !rest.empty();) {
+    if (take_field(rest) != std::format("stash@{{{}}}", stashes.size())) {
+      return fail(std::format("the commit of stash@{{{}}} is missing", stashes.size()));
+    }
+    WorktreeStash stash;
+    stash.commit = take_field(rest);
+    auto const when = take_field(rest);
+    std::int64_t seconds = 0;
+    if (std::from_chars(when.data(), when.data() + when.size(), seconds).ec != std::errc{}) {
+      return fail("unexpected output of git log");
+    }
+    stash.age_days = days_since(seconds, now);
+    stash.subject = printable(take_field(rest));
+    stashes.push_back(std::move(stash));
+  }
+  if (stashes.empty()) {
+    return fail("refs/stash has no log, so git lists none"); // Also in a mirror clone.
+  }
+  if (stashes.front().commit != newest) {
+    return fail("the newest stash is missing in the log of refs/stash");
+  }
+  // The oldest one leaves no gap when its commit is missing. Exit 1 is an entry without a commit,
+  // 128 no further entry.
+  auto const next = std::format("refs/stash@{{{}}}", stashes.size());
+  if (git.run_raw({"cat-file", "-e", next}).exit_code == 1) {
+    return fail(std::format("the commit of stash@{{{}}} is missing", stashes.size()));
+  }
+  return stashes;
+}
+
 auto entry_label(WorktreeAuditEntry const &e) -> std::string {
   if (e.branch.has_value()) {
     return *e.branch;
@@ -398,7 +620,9 @@ auto render_entry(WorktreeAuditEntry const &e) -> std::string {
     notes.push_back("worktree " + e.worktree->string());
   }
   if (e.dirty.value_or(false)) {
-    notes.push_back("dirty");
+    notes.push_back(e.dirty_age_days.has_value() ? std::format("dirty (newest file {}d old)",
+                                                               static_cast<int>(*e.dirty_age_days))
+                                                 : "dirty (age unknown)");
   }
   if (e.locked) {
     notes.push_back("locked");
@@ -1087,9 +1311,7 @@ auto audit_worktrees(ProcessRunner &runner, std::filesystem::path const &repo,
     return std::unexpected(lp_res.error());
   }
 
-  auto const now_sec = std::chrono::duration_cast<std::chrono::seconds>(
-                         std::chrono::system_clock::now().time_since_epoch())
-                         .count();
+  auto const now_sec = unix_now();
   std::vector<WorktreeAuditEntry> entries;
   entries.reserve(rows.size());
   for (auto const &r : rows) {
@@ -1188,6 +1410,9 @@ auto audit_worktrees(ProcessRunner &runner, std::filesystem::path const &repo,
       entry.prunable = r.tree->prunable;
       if (check_dirty) {
         entry.dirty = check_dirty_path(runner, r.tree->path);
+        if (entry.dirty == true) {
+          entry.dirty_age_days = read_dirty_age(runner, r.tree->path, *trees_res);
+        }
       }
     }
     entry.head = r.tip;
@@ -1195,7 +1420,7 @@ auto audit_worktrees(ProcessRunner &runner, std::filesystem::path const &repo,
     entry.detail = std::move(detail);
     entry.merged_into = std::move(merged_into);
     entry.local_only = out_local_only;
-    entry.age_days = std::max(0.0, static_cast<double>(now_sec - r.when) / kDaySeconds);
+    entry.age_days = days_since(r.when, now_sec);
     entries.push_back(std::move(entry));
   }
   if (deadline_expired(deadline)) {
@@ -1390,10 +1615,24 @@ auto run_worktree_audit(ProcessRunner &runner, WorktreeAuditOptions const &opts,
   }
   out << report.entries.size() << " branches/worktrees: " << util::join(count_parts, ", ") << '\n';
 
+  // An unreadable stash fails the audit, but only at the end: it does not change what is pruned.
+  auto stashes = read_stashes(git);
+  if (stashes.has_value()) {
+    for (auto const &s : *stashes) {
+      out << std::format("{:<14} {:<40} {:>4}d  {}\n", "stash", s.commit.substr(0, 9),
+                         static_cast<int>(s.age_days), s.subject);
+    }
+    out << "stashes: " << stashes->size() << '\n';
+    report.stashes = std::move(*stashes);
+  }
+
   if (!opts.prune_merged) {
     if (counts["merged"] > 0) {
       out
         << "nothing deleted; --prune-merged removes only clean, learn-reviewed wt/* worktrees merged into the default branch (other merged branches are report-only: needs owner approval)\n";
+    }
+    if (!stashes.has_value()) {
+      return std::unexpected(stashes.error());
     }
     return report;
   }
@@ -1420,6 +1659,14 @@ auto run_worktree_audit(ProcessRunner &runner, WorktreeAuditOptions const &opts,
   if (!report.prune->failed.empty()) {
     err_out << "worktree:audit: one or more removals failed\n";
     return err(ExitCode::check_failed, "one or more removals failed");
+  }
+  if (!stashes.has_value()) {
+    // The report is lost with the error, so the error says what is gone.
+    auto error = stashes.error();
+    if (!report.prune->done.empty()) {
+      error.message += "; pruned before: " + util::join(report.prune->done, ", ");
+    }
+    return std::unexpected(std::move(error));
   }
   return report;
 }
