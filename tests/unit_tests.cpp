@@ -4829,6 +4829,7 @@ jobs:
             {detached.string() + " has 1 commit(s)", "git branch <new name> " + only});
     expect(fs::exists(detached) && has_branch("detached"));
     (void)git(repo, {"config", "branch.wt/detached.remote", "origin"});
+    (void)git(repo, {"tag", "wt/detached", "main"});
     (void)git(repo, {"symbolic-ref", "refs/heads/alias", "refs/heads/wt/detached"});
     (void)git(repo, {"symbolic-ref", "refs/remotes/origin/alias", "refs/heads/wt/detached"});
     {
@@ -4911,6 +4912,14 @@ jobs:
       expect(res && res->deleted_branch) << (res ? "" : res.error().message);
       expect(fs::exists(repo / ".planning" / "plan-moved" / "notes.md"));
     }
+
+    // The main checkout has the branch.
+    (void)git(repo, {"switch", "-q", "-c", "wt/inmain"});
+    for (bool const force : {false, true}) {
+      refuses("inmain", force, {"wt/inmain is checked out in the main checkout " + repo.string()});
+    }
+    (void)git(repo, {"switch", "-q", "main"});
+    expect(has_branch("inmain"));
 
     // When Git does not answer, nothing is removed.
     auto const asked = add("asked");

@@ -709,6 +709,11 @@ auto list_lost_commits(GitClient const &git, Tips const &tips, bool force, Workt
 auto no_worktree(GitClient const &git, std::string const &branch,
                  std::vector<WorktreeEntry> const &trees, WorktreeEntry const *missing)
   -> std::unexpected<Error> {
+  if (!trees.empty() && trees.front().branch == branch) {
+    return err(ExitCode::refused, branch + " is checked out in the main checkout "
+                                    + trees.front().path.string()
+                                    + ". Switch that to another branch first");
+  }
   auto const tip = branch_tip(git, branch);
   if (!tip) {
     return std::unexpected(tip.error());
@@ -1437,9 +1442,10 @@ auto run_worktree_rm(ProcessRunner &runner, WorktreeRmOptions const &opts, std::
   report.saved_plans = std::move(*rm_res);
   if (!tips.branch.empty()) {
     // update-ref does not see that another worktree is rebasing or bisecting the branch. Setting the
-    // branch to itself changes nothing, and Git refuses it then.
+    // branch to itself changes nothing, and Git refuses it then. The short name could be a tag.
     auto const unused =
-      opts.force ? main_git.git({"branch", "--no-track", "-f", branch, branch}) : std::string{};
+      opts.force ? main_git.git({"branch", "--no-track", "-f", branch, "refs/heads/" + branch})
+                 : std::string{};
     auto const del_res = !unused ? std::unexpected(unused.error())
                          : opts.force
                            ? main_git.update_ref_delete("refs/heads/" + branch, tips.branch)

@@ -178,14 +178,14 @@ already saved.
 `worktree rm` can delete commits that are not merged. So there, files directly in `.planning/` that Git tracks
 refuse too, changed or not. Move them into a plan folder or out of the worktree, commit that and run it again.
 Before `--force` deletes the branch, it prints the last commit and the commits that no other branch or remote
-has, with those of a detached HEAD. In the JSON report they are `last_commit`, `lost_commit_count` and
-`lost_commits` (the newest ten).
+has, with those of a detached HEAD. With `--json` this goes to stderr, and in the report they are
+`last_commit`, `lost_commit_count` and `lost_commits` (the newest ten).
 
 `worktree rm` takes the worktree on `wt/<slug>`, or one with a detached HEAD at the path that `worktree new`
 uses. Without `--force` it refuses when a detached HEAD has commits that no branch or remote has. With and
 without `--force` it refuses, and keeps the branch, when it finds no such worktree, when the folder is missing,
-when another worktree has the branch too, or when Git cannot list the commits. The message says how to go on:
-for a folder that was moved, `git worktree repair <new path>`.
+when the main checkout or another worktree has the branch, or when Git cannot list the commits. When the
+folder is missing, the message says how to go on: if it was moved, with `git worktree repair <new path>`.
 
 Shipkit reports plain terminals using the worktree. Move their shell to another directory or close them before retrying. Before retiring agent tabs or saving plans, Shipkit checks the registered worktree, Git locks, directory permissions and, for unforced Git removal, cleanliness and submodules.
 

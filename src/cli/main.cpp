@@ -415,7 +415,8 @@ auto main(int argc, char **argv) -> int {
   }
 
   if (wt_rm->parsed()) {
-    auto res = shipkit::run_worktree_rm(runner, wt_rm_opts, out);
+    // The list of the commits has to be out before they go, and the JSON report comes later.
+    auto res = shipkit::run_worktree_rm(runner, wt_rm_opts, json_out ? std::cerr : out);
     if (!res.has_value()) {
       if (json_out) {
         emit_json_err(res.error());
