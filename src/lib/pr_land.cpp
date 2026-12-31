@@ -5,6 +5,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <chrono>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -266,6 +268,7 @@ auto run_pr_land(ProcessRunner &runner, PrLandOptions const &opts, std::ostream 
   if (!common_dir) {
     return std::unexpected(common_dir.error());
   }
+  auto const lock_path = *common_dir / "shipkit-land.lock";
   struct LandLock {
     int fd;
     ~LandLock() {
@@ -273,12 +276,29 @@ auto run_pr_land(ProcessRunner &runner, PrLandOptions const &opts, std::ostream 
         ::close(fd);
       }
     }
-  } lock{::open((*common_dir / "shipkit-land.lock").c_str(),
-                O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600)};
-  if (lock.fd < 0 || ::flock(lock.fd, LOCK_EX | LOCK_NB) != 0) {
-    return err(ExitCode::refused, "cannot acquire main checkout landing lock; retry the land");
+  } lock{::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600)};
+  bool locked = lock.fd >= 0 && ::flock(lock.fd, LOCK_EX | LOCK_NB) == 0;
+  bool const wait = lock.fd >= 0 && !locked && errno == EWOULDBLOCK;
+  if (wait) {
+    out << "pr:land: waiting up to 30 seconds for " << lock_path.string() << '\n' << std::flush;
+  }
+  for (int tries = 150; wait && !locked && tries > 0; --tries) {
+    runner.pause_until(runner.now() + std::chrono::milliseconds{200});
+    locked = ::flock(lock.fd, LOCK_EX | LOCK_NB) == 0;
+  }
+  if (!locked) {
+    return err(ExitCode::refused, "cannot acquire main checkout landing lock " + lock_path.string()
+                                    + "; retry the land");
   }
   GitClient main_git(runner, main_root);
+  if (wait) {
+    // Another landing may have removed this worktree meanwhile.
+    if (auto check =
+          check_land_worktrees(main_git, *common_dir, branch, head, util::normalize_path(wt_path));
+        !check) {
+      return std::unexpected(check.error());
+    }
+  }
 
   auto const base_ref = "refs/heads/" + base_branch;
   auto main_branch = main_git.git({"symbolic-ref", "--quiet", "HEAD"});

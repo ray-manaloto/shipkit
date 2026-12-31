@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -146,15 +147,23 @@ case "$1 $2" in""",
     usable.touch()
     with (main / ".git/shipkit-land.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        conflict = subprocess.run(
+        # A signal during the wait ends the landing at once and changes nothing.
+        with subprocess.Popen(
             [shipkit, "pr", "land", "--pr", "1"],
             cwd=topic,
             env=env,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             text=True,
-            timeout=30,
-        )
-        assert conflict.returncode and "landing lock" in conflict.stderr, conflict
+        ) as waiting:
+            said = ""
+            for line in waiting.stdout:
+                said += line
+                if "waiting up to 30 seconds for" in line:
+                    break
+            assert "shipkit-land.lock" in said, said
+            waiting.send_signal(signal.SIGTERM)
+            assert waiting.wait(timeout=10) == 128 + signal.SIGTERM, waiting
         assert topic.is_dir()
     usable.unlink()
     # The same caller must survive denied authentication and use the refreshed

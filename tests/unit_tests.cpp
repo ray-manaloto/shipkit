@@ -139,12 +139,16 @@ public:
   shipkit::SystemProcessRunner real;
   // When set, time stands still except for the pauses the code under test asks for.
   std::optional<std::chrono::steady_clock::time_point> fake_now;
+  std::function<void()> on_pause; // Runs before each pause.
 
   auto now() const -> std::chrono::steady_clock::time_point override {
     return fake_now.has_value() ? *fake_now : shipkit::ProcessRunner::now();
   }
 
   void pause_until(std::chrono::steady_clock::time_point until) override {
+    if (on_pause) {
+      on_pause();
+    }
     if (fake_now.has_value()) {
       fake_now = std::max(*fake_now, until);
     } else {
@@ -2414,6 +2418,88 @@ jobs:
     std::ostringstream seen;
     seen << std::ifstream(calls).rdbuf();
     expect(seen.str() == "upload-pack /opt/mise\nland-post /opt/mise\n") << seen.str();
+  };
+
+  "pr land waits a limited time for the landing lock"_test = [] {
+    ScopedEnv git_no_sys("GIT_CONFIG_NOSYSTEM", "1");
+    ScopedEnv git_no_glob("GIT_CONFIG_GLOBAL", "/dev/null");
+    for (std::string const mode : {"free", "released", "held", "landed meanwhile", "link"}) {
+      TempDir tmp("shipkit-land-lock");
+      ScopedEnv xdg("XDG_STATE_HOME", (tmp.path / "state").string());
+      shipkit::SystemProcessRunner real;
+      auto const upstream = tmp.path / "upstream";
+      auto const local = tmp.path / "local";
+      auto const topic = tmp.path / "topic";
+      (void)git_cmd(real, tmp.path, {"init", "-q", "-b", "main", upstream.string()});
+      commit_file(real, upstream, ".gitignore", "mise.local.toml\n.shipkit.toml\n");
+      (void)git_cmd(real, tmp.path, {"clone", "-q", upstream.string(), local.string()});
+      (void)git_cmd(real, local, {"worktree", "add", "-q", "-b", "wt/feat", topic.string()});
+      auto const head = git_cmd(real, topic, {"rev-parse", "HEAD"});
+      commit_file(real, upstream, "merged.txt");
+      auto const merged = git_cmd(real, upstream, {"rev-parse", "HEAD"});
+      auto const posted = tmp.path / "posted";
+      write_file(local / ".shipkit.toml",
+                 "[hooks]\nland_post = \"touch '" + posted.string() + "'\"\n");
+
+      auto const lock_path = local / ".git" / "shipkit-land.lock";
+      int holder = -1;
+      if (mode == "link") {
+        std::filesystem::create_symlink(tmp.path / "elsewhere", lock_path);
+      } else if (mode != "free") {
+        holder = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        expect(holder >= 0 && ::flock(holder, LOCK_EX | LOCK_NB) == 0);
+      }
+      MockRunner runner;
+      auto const start = std::chrono::steady_clock::time_point{};
+      runner.fake_now = start;
+      runner.handler = [&](shipkit::ProcessSpec const &spec) {
+        return merged_pr_response(real, spec, head, merged);
+      };
+      int pauses = 0;
+      runner.on_pause = [&] {
+        if (++pauses == 3 && mode != "held") {
+          if (mode == "landed meanwhile") {
+            (void)git_cmd(real, local, {"worktree", "remove", topic.string()});
+          }
+          expect(::flock(holder, LOCK_UN) == 0);
+        }
+      };
+      shipkit::PrLandOptions opts;
+      opts.cwd = topic;
+      opts.skip_learn_check = true;
+      opts.no_herdr_tidy = true;
+      opts.no_audit_warn = true;
+      std::ostringstream out, errors;
+      auto const landed = shipkit::run_pr_land(runner, opts, out, errors);
+      if (holder >= 0) {
+        ::close(holder);
+      }
+      auto const label = mode + ": " + out.str() + (landed ? "" : landed.error().message);
+      bool const lands = mode == "free" || mode == "released";
+      bool const waits = mode != "free" && mode != "link";
+      expect(landed.has_value() == lands) << label;
+      expect(std::filesystem::exists(posted) == lands) << label;
+      expect(std::filesystem::exists(topic) == (mode == "held" || mode == "link")) << label;
+      auto const notice = "pr:land: waiting up to 30 seconds for " + lock_path.string() + "\n";
+      auto const first = out.str().find(notice);
+      expect((first != std::string::npos) == waits) << label;
+      expect(!waits || out.str().find("waiting", first + notice.size()) == std::string::npos)
+        << label;
+      expect(pauses == (mode == "held" ? 150 : waits ? 3 : 0)) << label << pauses;
+      if (mode == "held") {
+        expect(*runner.fake_now - start == std::chrono::seconds{30}) << label;
+        expect(git_cmd(real, local, {"rev-parse", "main"}) != merged) << label;
+      }
+      if (mode == "held" || mode == "link") {
+        expect(!landed && landed.error().code == shipkit::ExitCode::refused
+               && landed.error().message.contains("landing lock " + lock_path.string()))
+          << label;
+      }
+      if (mode == "landed meanwhile") {
+        expect(!landed && landed.error().message.contains("cannot find registered worktree"))
+          << label;
+      }
+    }
   };
 
   "pr land cleans up only the verified squash head"_test = [] {
