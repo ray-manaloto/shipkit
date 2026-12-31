@@ -185,8 +185,12 @@
     },
     {
       "name": "appleclang-asan",
+      "$comment": "Apple's AddressSanitizer has no leak check and stops every program at detect_leaks=1.",
       "configurePreset": "appleclang-asan",
-      "inherits": "checks-asan"
+      "inherits": "checks-asan",
+      "environment": {
+        "ASAN_OPTIONS": "detect_leaks=0:$penv{ASAN_OPTIONS}"
+      }
     },
     {
       "name": "appleclang-tsan",
