@@ -2197,6 +2197,17 @@ jobs:
        red,
        {", failed: report (skipped; older run: failure)"},
        {}},
+      // Another workflow run can have a check of the same name. The newer result counts.
+      {list,
+       {{"bot", "skipped"}, {"bot", "failure", true}, {"bot", "success"}},
+       red,
+       {", failed: bot (skipped; older runs: failure, success)"},
+       {}},
+      {list,
+       {{"bot", "skipped"}, {"bot", "success", true}, {"bot", "failure"}},
+       green,
+       {"allowed: bot (skipped; older runs: success, failure)"},
+       {}},
       // But a replaced run is no check of its own: the new attempt may name its checks otherwise,
       // or not have started them yet.
       {"",

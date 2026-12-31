@@ -4,8 +4,10 @@
 #include <cctype>
 #include <chrono>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <limits>
+#include <ranges>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -413,6 +415,10 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
         if (!std::ranges::contains(same_name, cr.id, &CheckRun::id)) {
           same_name.push_back(&cr);
         }
+      }
+      for (auto &same_name : runs_by_name | std::views::values) {
+        std::ranges::stable_sort(same_name | std::views::drop(1), std::ranges::greater{},
+                                 &CheckRun::id);
       }
     }
 
