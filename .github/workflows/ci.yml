@@ -86,8 +86,19 @@ jobs:
           cmake --workflow --preset linux-x64-gcc16-debug
 
   build-linux-gcc14-release:
-    name: Build & Test (Linux GCC 14 Release)
-    runs-on: ubuntu-26.04
+    name: Build & Test (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux GCC 14 Release
+            os: ubuntu-26.04
+            preset: linux-x64-gcc14-release
+          # Built like the release, so that a fault on ARM shows before the tag.
+          - name: Linux ARM GCC 14 Release
+            os: ubuntu-24.04-arm
+            preset: linux-arm64-gcc14-release
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -109,18 +120,20 @@ jobs:
             sudo apt-get install -y -qq --no-install-recommends g++-14 gcc-14 pkg-config zip unzip
           fi
       - name: Build, test, and verify static stdlib linking
+        env:
+          PRESET: ${{ matrix.preset }}
         run: |
           VCPKG_ROOT="$(mise exec -- printenv VCPKG_ROOT)"
           export VCPKG_ROOT
           test -n "${VCPKG_ROOT}"
-          cmake --workflow --preset linux-x64-gcc14-release
-          linked="$(ldd build/linux-x64-gcc14-release/shipkit)"
+          cmake --workflow --preset "${PRESET}"
+          linked="$(ldd "build/${PRESET}/shipkit")"
           echo "${linked}"
           if grep -qE 'libstdc\+\+|libgcc_s' <<< "${linked}"; then
             echo "ERROR: shipkit dynamically links libstdc++ or libgcc_s" >&2
             exit 1
           fi
-          ./build/linux-x64-gcc14-release/shipkit --version
+          "./build/${PRESET}/shipkit" --version
 
   build-macos:
     name: Build & Test (macOS AppleClang)
