@@ -4599,7 +4599,8 @@ jobs:
     std::ostringstream err_out;
     auto prune = shipkit::run_worktree_audit(runner, {main_repo, std::nullopt, true, false, 3.0},
                                              out, err_out);
-    expect(prune.has_value()) << (prune.has_value() ? "" : prune.error().message);
+    expect(prune.has_value()) << (prune.has_value() ? ""
+                                                    : prune.error().message + "\n" + out.str());
     expect(!fs::exists(sibling));
     expect(!fs::exists(dotwt));
     expect(!fs::exists(rooted));
