@@ -1030,13 +1030,13 @@ auto run_worktree_new(ProcessRunner &runner, WorktreeNewOptions const &opts, std
   for (auto const &warning : wroot->warnings) {
     err_out << "warning: " << warning << '\n';
   }
+  if (!wroot->root.has_value()) {
+    return err(ExitCode::refused, "no worktree root is set. Use --root <dir>, or set "
+                                    + std::string(kWorktreeRootEnv)
+                                    + " or root under [worktree] in .shipkit.toml");
+  }
   std::filesystem::path const wt_dir = worktree_dir_for(main_root, opts.slug, wroot->root);
   std::string const branch = "wt/" + opts.slug;
-  if (!wroot->root.has_value()) {
-    err_out << "note: no worktree root is set (--root, " << kWorktreeRootEnv
-            << " or .shipkit.toml [worktree] root); using the sibling path " << wt_dir.string()
-            << '\n';
-  }
 
   // Never nest a worktree inside the main checkout or any other registered worktree. Without the
   // list that cannot be checked, so nothing is created.

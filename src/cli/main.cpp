@@ -171,10 +171,10 @@ auto main(int argc, char **argv) -> int {
   // worktree group
   auto *wt_cmd = app.add_subcommand("worktree", "Git worktree lifecycle and audit");
   wt_cmd->footer(
-    "Worktree location: <root>/<repo>/<slug> when a root is set (--root, then "
-    "$SHIPKIT_WORKTREE_ROOT, then `[worktree] root` in .shipkit.toml); otherwise the sibling "
-    "<parent>/<repo>-<slug>. Worktrees at the sibling path or <parent>/<repo>.worktrees/<slug> "
-    "stay recognised when a root is set.");
+    "Worktree location: <root>/<repo>/<slug>, with the root from --root, then "
+    "$SHIPKIT_WORKTREE_ROOT, then `[worktree] root` in .shipkit.toml. Without one, `new` refuses. "
+    "Older worktrees at <parent>/<repo>-<slug> stay recognised, and with a root also those at "
+    "<parent>/<repo>.worktrees/<slug>.");
   wt_cmd->require_subcommand(1);
 
   shipkit::WorktreeNewOptions wt_new_opts;

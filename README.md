@@ -85,9 +85,8 @@ Other upgrade callers still stop on a cancellation.
 
 ## Worktree location
 
-By default `shipkit worktree new <slug>` creates the sibling `<parent>/<repo>-<slug>`. Declare a
-root and every worktree goes to `<root>/<repo>/<slug>` instead, with missing parent directories
-created. The root comes from the first of these that is set:
+`shipkit worktree new <slug>` creates `<root>/<repo>/<slug>`, with missing parent directories. The root
+comes from the first of these that is set. Without one, it refuses and creates nothing:
 
 1. `shipkit worktree new --root <dir>`
 
@@ -102,15 +101,15 @@ created. The root comes from the first of these that is set:
 
 The root must be absolute (a leading `~/` expands to `$HOME`) and outside the repository. A relative
 root, the repository or a path inside it, `/`, and an empty `--root` or config value are refused. An
-empty `SHIPKIT_WORKTREE_ROOT` counts as unset and prints a warning. With no root set, `worktree new` says so on stderr and behaves as before:
-the sibling path is used.
+empty `SHIPKIT_WORKTREE_ROOT` counts as unset and prints a warning. For a trial, pass `--root` with any
+other directory.
 
-The directory under the root is the repository checkout's directory name (the same name the legacy sibling path uses), so a root equal to the repository's parent directory is refused (it would nest the worktree in the checkout), as is any path inside the main checkout or another registered worktree. Two checkouts that share a directory name share `<root>/<name>/`; a clashing slug fails with "worktree directory already exists" before `git worktree add` runs.
+The directory under the root is the repository checkout's directory name (the same name the older sibling path uses), so a root equal to the repository's parent directory is refused (it would nest the worktree in the checkout), as is any path inside the main checkout or another registered worktree. Two checkouts that share a directory name share `<root>/<name>/`; a clashing slug fails with "worktree directory already exists" before `git worktree add` runs.
 
-Setting a root does not strand older worktrees. `worktree rm <slug>` removes whatever worktree git lists
-on `wt/<slug>`, and `worktree audit --prune-merged` still treats `wt/<slug>` worktrees at the sibling
-path `<parent>/<repo>-<slug>` and at `<parent>/<repo>.worktrees/<slug>` as shipkit-managed. Branch
-naming (`wt/<slug>`), `PLAN_ID` pinning and the post-create hook are unchanged.
+Up to 0.2.0, `worktree new` without a root used the sibling path `<parent>/<repo>-<slug>`. Those worktrees
+are not stranded: `worktree rm <slug>` removes whatever worktree git lists on `wt/<slug>`, `pr land` lands
+them, and `worktree audit --prune-merged` treats them as shipkit-managed, with a root also those at
+`<parent>/<repo>.worktrees/<slug>`. Branch naming (`wt/<slug>`), `PLAN_ID` pinning and the post-create hook are unchanged.
 
 Repository-level `allow_auto_merge` alone does not refuse `pr ship`: shipkit warns once
 (`repo allow_auto_merge is on; proceeding ...`) and continues. It still refuses if the
