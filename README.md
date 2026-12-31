@@ -12,7 +12,7 @@ mise use -g "github:ray-manaloto/shipkit@0.1.10"
 
 - `shipkit pr ship` — run repo gates, push `wt/*`, open or inspect PR, wait via `gh event listen`, sweep bot comments, and print `READY` with the sanctioned merge command.
 - `shipkit pr land` — verify merged state and `post-task-learn` review, fast-forward base, run repo post-land hooks, save every plan folder in `.planning/`, remove worktree and branch, and tidy finished Herdr agent tabs.
-- `shipkit worktree new <slug>` — create the worktree (see [Worktree location](#worktree-location)) on `wt/<slug>`, initialize `planning-with-files`, optionally link `--issue`, and pin `mise.local.toml`.
+- `shipkit worktree new <slug>` — create the worktree (see [Worktree location](#worktree-location)) on `wt/<slug>`, initialize `planning-with-files` with a plan name that no saved plan has yet (it refuses when it cannot list the saved plans), optionally link `--issue`, and pin `mise.local.toml`.
 - `shipkit worktree rm <slug>` — remove the worktree checked out on `wt/<slug>` (wherever git lists it), save every plan folder in `.planning/` and delete the branch.
 - `shipkit worktree audit` — classify local branches/worktrees (`--prune-merged`, `--doctor`), list the stashes and show how old
   uncommitted changes are. In the JSON report, `stashes` holds `commit`, `subject` and `age_days` of each stash, and `dirty_age_days` of a
@@ -186,7 +186,14 @@ already saved.
 `worktree rm` can delete commits that are not merged. So there, files directly in `.planning/` that Git tracks
 refuse too, changed or not. Move them into a plan folder or out of the worktree, commit that and run it again.
 Before `--force` deletes the branch, it prints the last commit and the commits that no other branch or remote
-has. In the JSON report they are `last_commit`, `lost_commit_count` and `lost_commits` (the newest ten).
+has, with those of a detached HEAD. With `--json` this goes to stderr, and in the report they are
+`last_commit`, `lost_commit_count` and `lost_commits` (the newest ten).
+
+`worktree rm` takes the worktree on `wt/<slug>`, or one with a detached HEAD at the path that `worktree new`
+uses. Without `--force` it refuses when a detached HEAD has commits that no branch or remote has. With and
+without `--force` it refuses, and keeps the branch, when it finds no such worktree, when the folder is missing,
+when the main checkout or another worktree has the branch, or when Git cannot list the commits. When the
+folder is missing, the message says how to go on: if it was moved, with `git worktree repair <new path>`.
 
 Shipkit reports plain terminals using the worktree. Move their shell to another directory or close them before retrying. Before retiring agent tabs or saving plans, Shipkit checks the registered worktree, Git locks, directory permissions and, for unforced Git removal, cleanliness and submodules.
 

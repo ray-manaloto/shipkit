@@ -28,7 +28,7 @@ All commands accept `--json` for structured output.
 
 | Command | Purpose | Key Flags |
 |---|---|---|
-| `shipkit worktree new <slug>` | Create `<root>/<repo>/<slug>` (root from `--root`, `$SHIPKIT_WORKTREE_ROOT` or `.shipkit.toml` `[worktree] root`; else sibling `<repo>-<slug>`) on `wt/<slug>` with `PLAN_ID` | `--base <ref>`, `--issue <n>`, `--root <dir>` |
+| `shipkit worktree new <slug>` | Create `<root>/<repo>/<slug>` (root from `--root`, `$SHIPKIT_WORKTREE_ROOT` or `.shipkit.toml` `[worktree] root`; else sibling `<repo>-<slug>`) on `wt/<slug>` with a `PLAN_ID` that no saved plan has | `--base <ref>`, `--issue <n>`, `--root <dir>` |
 | `shipkit worktree rm <slug>` | Remove the worktree git lists on `wt/<slug>` (any layout), keep `.planning` (also with `--force`) and delete the branch | `--force`, `--force-live-tabs` |
 | `shipkit worktree audit` | Classify branches/worktrees, list stashes, show the age of uncommitted changes (`dirty_age_days`, missing = unknown). `--doctor` always exits 0 and reads neither | `--repo <dir>`, `--base <ref>`, `--prune-merged`, `--doctor`, `--stale-days <d>` |
 | `shipkit pr ship` | Local gates, push, open/view PR, event wait, bot sweep, READY line | `--title <t>`, `--body-file <f>`, `--skip-local-gates`, `--wait-timeout <d>`, `--max-waits <n>`, `--required <csv>`, `--allow-skipped`, `--allow-docs-only-skips <name>` (repeatable), `--base <ref>` |
@@ -113,6 +113,8 @@ root = "~/dev/worktrees" # optional; `--root` and `$SHIPKIT_WORKTREE_ROOT` take 
   when `.planning/` holds a loose entry other than `.active_plan` or an unchanged tracked file, or when `.planning` is
   a link, they refuse, keep the worktree and name the entry. `worktree rm` refuses tracked loose files too: move them
   into a plan folder or out of the worktree, commit that and run it again. `--force` lists the commits it gives up.
+  `worktree rm` also refuses, and keeps the branch, when it finds no worktree for the slug or the folder is missing.
+  Follow the message: `git worktree repair <new path>` for a moved folder, `git branch -d` for a merged branch.
   Local-only base commits still block landing.
 
 ## Shipping Protocol
