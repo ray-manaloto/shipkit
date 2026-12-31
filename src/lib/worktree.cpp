@@ -966,18 +966,29 @@ auto run_worktree_rm(ProcessRunner &runner, WorktreeRmOptions const &opts)
 
   std::error_code wt_ec;
   if (std::filesystem::is_directory(wt_dir, wt_ec) && !wt_ec) {
-    auto rm_res = main_git.worktree_remove(wt_dir, opts.force, nullptr, opts.force_live_tabs);
+    // `force` gives up changes in the tree. It says nothing about plans, so they are saved anyway.
+    auto rm_res = main_git.worktree_remove(wt_dir, opts.force, nullptr, opts.force_live_tabs, {},
+                                           main_root / ".planning");
     if (!rm_res.has_value()) {
       return std::unexpected(rm_res.error());
     }
     report.removed_worktree = true;
+    report.saved_plans = std::move(*rm_res);
   } else {
     (void)main_git.worktree_prune();
   }
   if (main_git.show_ref_exists("refs/heads/" + branch)) {
     auto del_res = main_git.branch_delete(branch, opts.force);
     if (!del_res.has_value()) {
-      return err(ExitCode::check_failed, del_res.error().message);
+      std::string message = del_res.error().message;
+      if (report.removed_worktree) {
+        message += ". The worktree is removed";
+      }
+      for (std::string_view before = ", its plans are in "; auto const &plan : report.saved_plans) {
+        message.append(before).append(plan.string());
+        before = ", ";
+      }
+      return err(ExitCode::check_failed, message);
     }
     report.deleted_branch = true;
   }

@@ -29,7 +29,7 @@ All commands accept `--json` for structured output.
 | Command | Purpose | Key Flags |
 |---|---|---|
 | `shipkit worktree new <slug>` | Create `<root>/<repo>/<slug>` (root from `--root`, `$SHIPKIT_WORKTREE_ROOT` or `.shipkit.toml` `[worktree] root`; else sibling `<repo>-<slug>`) on `wt/<slug>` with `PLAN_ID` | `--base <ref>`, `--issue <n>`, `--root <dir>` |
-| `shipkit worktree rm <slug>` | Remove the worktree git lists on `wt/<slug>` (any layout) and delete the branch | `--force`, `--force-live-tabs` |
+| `shipkit worktree rm <slug>` | Remove the worktree git lists on `wt/<slug>` (any layout), keep `.planning` (also with `--force`) and delete the branch | `--force`, `--force-live-tabs` |
 | `shipkit worktree audit` | Classify branches/worktrees (`--doctor` always exits 0) | `--repo <dir>`, `--base <ref>`, `--prune-merged`, `--doctor`, `--stale-days <d>` |
 | `shipkit pr ship` | Local gates, push, open/view PR, event wait, bot sweep, READY line | `--title <t>`, `--body-file <f>`, `--skip-local-gates`, `--wait-timeout <d>`, `--max-waits <n>`, `--required <csv>`, `--allow-skipped`, `--allow-docs-only-skips <name>` (repeatable), `--base <ref>` |
 | `shipkit pr land` | Verify merge + `post-task-learn`, fast-forward base, `land:post`, keep `.planning`, remove worktree, `herdr tidy` | `--pr <n>`, `--skip-learn-check`, `--base <ref>`, `--force-live-tabs`, `--print-self-tab`, `--print-helper-env` |
@@ -105,7 +105,8 @@ root = "~/dev/worktrees" # optional; `--root` and `$SHIPKIT_WORKTREE_ROOT` take 
   `MISE_PROJECT_ROOT`, and `MISE_CONFIG_ROOT` unset (warn-only).
   If the main checkout is on another branch, landing updates the local base ref directly,
   skips this hook and saves the plans under `<git-common-dir>/.planning/`.
-  Landing and `worktree audit --prune-merged` save every plan folder and never overwrite a saved one. When one differs,
+  Landing, `worktree audit --prune-merged` and `worktree rm` (also with `--force`) save every plan folder and never
+  overwrite a saved one. When one differs,
   when `.planning/` holds a loose entry other than `.active_plan` or an unchanged tracked file, or when `.planning` is
   a link, they refuse, keep the worktree and name the entry.
   Local-only base commits still block landing.

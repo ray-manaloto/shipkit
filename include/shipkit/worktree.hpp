@@ -40,6 +40,8 @@ struct WorktreeRmOptions {
 struct WorktreeRmReport {
   std::filesystem::path worktree_dir;
   std::string branch;
+  // Where the main checkout holds the plans of the worktree now.
+  std::vector<std::filesystem::path> saved_plans;
   bool removed_worktree = false;
   bool deleted_branch = false;
 };

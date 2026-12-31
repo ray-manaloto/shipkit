@@ -197,7 +197,8 @@ auto main(int argc, char **argv) -> int {
   wt_rm->add_option("slug", wt_rm_opts.slug, "Worktree slug to remove")->required();
   wt_rm->add_flag("--force-live-tabs", wt_rm_opts.force_live_tabs,
                   "Record resume IDs and stop occupied Herdr tabs before removal");
-  wt_rm->add_flag("--force", wt_rm_opts.force, "Force remove even if dirty or unmerged");
+  wt_rm->add_flag("--force", wt_rm_opts.force,
+                  "Force remove even if dirty or unmerged; plans are saved anyway");
 
   shipkit::WorktreeAuditOptions wt_audit_opts;
   std::string wt_audit_repo;
@@ -421,6 +422,9 @@ auto main(int argc, char **argv) -> int {
         std::cerr << res.error().message << '\n';
       }
       return static_cast<int>(res.error().code);
+    }
+    for (auto const &plan : res->saved_plans) {
+      out << "worktree:rm: kept plan files in " << plan.string() << '\n';
     }
     if (json_out) {
       emit_json_ok(*res);

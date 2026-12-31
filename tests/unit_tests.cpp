@@ -3886,6 +3886,125 @@ jobs:
     }
   };
 
+  "worktree rm saves the plans, also with --force"_test = [] {
+    namespace fs = std::filesystem;
+    TempDir tmp("shipkit-rm-plans");
+    ScopedEnv git_no_sys("GIT_CONFIG_NOSYSTEM", "1");
+    ScopedEnv git_no_glob("GIT_CONFIG_GLOBAL", "/dev/null");
+    ScopedEnv home("HOME", tmp.path.string());
+    ScopedEnv root("SHIPKIT_WORKTREE_ROOT", (tmp.path / "work").string());
+    auto const main_repo = tmp.path / "repo";
+    auto const plans = main_repo / ".planning";
+    fs::path late; // A file to write as soon as the plan is saved.
+    fs::path late_after;
+    MockRunner runner;
+    runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+      if (spec.argv.front() == "hc") {
+        return {0, "[]", "", false};
+      }
+      if (spec.argv.front() == "ps") {
+        return {0, "1 0 S init\n", "", false};
+      }
+      if (!late.empty() && fs::exists(late_after)) {
+        write_file(late, "late edit");
+        late.clear();
+      }
+      return runner.real.run(spec);
+    };
+    (void)git_cmd(runner, tmp.path, {"init", "-q", "-b", "main", main_repo.string()});
+    write_file(main_repo / ".gitignore", ".planning\n");
+    write_file(plans / "README.md", "tracked");
+    (void)git_cmd(runner, main_repo, {"add", "-f", ".gitignore", ".planning/README.md"});
+    (void)git_cmd(runner, main_repo, {"commit", "-q", "-m", "base"});
+
+    struct Case {
+      std::string_view mode;
+      std::string_view refusal; // Empty: the worktree is removed.
+    };
+    for (bool const force : {false, true}) {
+      for (auto const &[mode, refusal] : std::initializer_list<Case>{
+             {"new", ""},
+             {"same", ""},
+             {"none", ""},
+             {"other", "/.planning/plan-other"},
+             {"loose", "loose/.planning/notes.md: is not a plan folder"},
+             {"dirty", force ? "" : "dirty has modified or untracked files"},
+             {"edited", force ? "edited/.planning/README.md: is not a plan folder"
+                              : "edited has modified or untracked files"},
+             {"staged", force ? "staged/.planning/README.md: is not a plan folder"
+                              : "staged has modified or untracked files"},
+             {"late", "late/.planning/README.md: is not a plan folder"},
+             {"unmerged", ""},
+           }) {
+        auto const label = std::string(mode) + (force ? " with --force" : "");
+        std::string const slug(mode);
+        auto const where = tmp.path / "work" / (force ? "forced" : "plain") / slug;
+        (void)git_cmd(runner, main_repo,
+                      {"worktree", "add", "-q", "-b", "wt/" + slug, where.string()});
+        auto const name = "plan-" + slug;
+        auto const saved = plans / name;
+        fs::remove_all(saved);
+        if (mode != "none") {
+          write_file(where / ".planning" / name / "notes.md", "notes");
+        }
+        if (mode == "same" || mode == "other") {
+          write_file(saved / "notes.md", mode == "same" ? "notes" : "another plan");
+        } else if (mode == "loose") {
+          write_file(where / ".planning" / "notes.md", "only copy");
+        } else if (mode == "dirty") {
+          write_file(where / "draft.txt", "given up with --force");
+        } else if (mode == "edited" || mode == "staged") {
+          write_file(where / ".planning" / "README.md", "only copy");
+          if (mode == "staged") {
+            (void)git_cmd(runner, where, {"add", "-f", ".planning/README.md"});
+          }
+        } else if (mode == "late") {
+          late = where / ".planning" / "README.md";
+          late_after = saved;
+        } else if (mode == "unmerged") {
+          commit_file(runner, where, "work.txt");
+        }
+        auto const before = snapshot(plans);
+        auto const kept = snapshot(where / ".planning");
+
+        auto const result = shipkit::run_worktree_rm(runner, {slug, force, false, main_repo});
+        std::string const message = result ? "" : result.error().message;
+        auto const target = shipkit::util::normalize_path(saved);
+        if (!refusal.empty()) {
+          expect(!result && message.contains(refusal)) << label << message;
+          expect(fs::exists(where)) << label;
+          if (mode == "late") {
+            expect(message.contains("Already saved: " + target.string())) << label << message;
+          } else {
+            expect(snapshot(plans) == before && snapshot(where / ".planning") == kept) << label;
+          }
+        } else {
+          expect(!fs::exists(where)) << label << message;
+          expect(mode == "none" ? snapshot(plans) == before : snapshot(saved).contains("notes.md"))
+            << label;
+          if (mode == "unmerged" && !force) {
+            // Git keeps a branch that is not merged. The message says where the plan went.
+            expect(!result && message.contains("The worktree is removed")
+                   && message.contains(target.string()))
+              << label << message;
+          } else {
+            expect(result && result->removed_worktree && result->deleted_branch)
+              << label << message;
+            auto const want = mode == "none" ? std::vector<fs::path>{} : std::vector{target};
+            expect(result && result->saved_plans == want) << label;
+          }
+        }
+        late.clear();
+        if (fs::exists(where)) {
+          (void)git_cmd(runner, main_repo, {"worktree", "remove", "--force", where.string()});
+        }
+        if (!result) {
+          (void)git_cmd(runner, main_repo, {"branch", "-D", "wt/" + slug});
+        }
+      }
+    }
+  };
+
   "worktree new creates nothing when the worktrees cannot be listed"_test = [] {
     ScopedEnv git_no_sys("GIT_CONFIG_NOSYSTEM", "1");
     ScopedEnv git_no_glob("GIT_CONFIG_GLOBAL", "/dev/null");

@@ -919,9 +919,10 @@ auto preflight_retirement(GitClient const &git, ProcessRunner &runner,
   return {};
 }
 
-// What Git tracks in `.planning` and compares with the working tree. `ls-files -v` marks these files
-// with H. A file with another mark, such as assume-unchanged, can hold an edit that `git status`
-// does not show.
+// The files in `.planning` that are the same as in the commit of the worktree. `ls-files -v` marks
+// files that Git tracks and compares with H. A file with another mark, such as assume-unchanged, can
+// hold an edit that no other command shows. A forced removal accepts changes in the tree, so files
+// that differ from the commit are left out here.
 auto tracked_planning_files(GitClient const &git, std::filesystem::path const &root)
   -> Result<std::set<std::string>> {
   auto const index = git.git({"ls-files", "-v", "-z", "--", ".planning"}, {}, root);
@@ -935,6 +936,19 @@ auto tracked_planning_files(GitClient const &git, std::filesystem::path const &r
     if (entry.starts_with("H ")) {
       files.emplace(entry.substr(2));
     }
+  }
+  if (files.empty()) {
+    return files; // Nothing to compare, and a worktree without a commit has no HEAD.
+  }
+  auto const changed = git.git(
+    {"diff", "--name-only", "--no-renames", "--no-ext-diff", "-z", "HEAD", "--", ".planning"}, {},
+    root);
+  if (!changed) {
+    return err(ExitCode::refused,
+               "cannot ask which files in .planning changed: " + changed.error().message);
+  }
+  for (auto bytes : std::views::split(*changed, '\0')) {
+    files.erase(std::string(bytes.begin(), bytes.end()));
   }
   return files;
 }
@@ -1007,7 +1021,11 @@ auto GitClient::worktree_remove(std::filesystem::path const &wt_dir, bool force,
         return refuse(ready.error());
       }
     }
-    if (auto same = util::plans_are_saved(wt_dir, *plan_archive, *tracked); !same) {
+    auto const still_tracked = tracked_planning_files(*this, wt_dir);
+    if (!still_tracked) {
+      return refuse(still_tracked.error());
+    }
+    if (auto same = util::plans_are_saved(wt_dir, *plan_archive, *still_tracked); !same) {
       return refuse_plans(same.error());
     }
   }
