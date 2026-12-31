@@ -1240,57 +1240,10 @@ auto prune_merged_worktrees(ProcessRunner &runner, std::filesystem::path const &
       continue;
     }
     if (entry.worktree.has_value()) {
-      auto const planning = *entry.worktree / ".planning";
-      std::error_code ec;
-      bool const has_planning = std::filesystem::is_directory(planning, ec);
-      if (ec && ec != std::errc::no_such_file_or_directory) {
-        report.failed.push_back(label + ": cannot inspect .planning: " + ec.message());
-        continue;
-      }
-      bool preserve_failed = false;
-      std::vector<std::filesystem::path> plans;
-      if (has_planning) {
-        std::filesystem::directory_iterator it(planning, ec);
-        if (ec) {
-          report.failed.push_back(label + ": cannot iterate .planning: " + ec.message());
-          preserve_failed = true;
-        } else {
-          for (auto const &p : it) {
-            bool const is_dir = p.is_directory(ec);
-            if (ec) {
-              report.failed.push_back(label + ": cannot inspect .planning entry: " + ec.message());
-              preserve_failed = true;
-              break;
-            }
-            if (is_dir) {
-              plans.push_back(p.path());
-            }
-          }
-        }
-      }
-      // Check every plan before the first copy, so that a refusal leaves the main checkout alone.
-      std::ranges::sort(plans);
-      for (bool const copy : {false, true}) {
-        for (auto const &plan : plans) {
-          if (preserve_failed) {
-            break;
-          }
-          auto const dst = main_root / ".planning" / plan.filename();
-          auto const saved = copy ? util::copy_plan_tree(plan, dst)
-                                  : util::check_plan_save(plan, dst, *entry.worktree);
-          if (!saved) {
-            report.failed.push_back(label + ": cannot preserve " + plan.string() + ": "
-                                    + saved.error());
-            preserve_failed = true;
-          }
-        }
-      }
-      if (preserve_failed) {
-        continue;
-      }
-      auto rm_res = main_git.worktree_remove(*entry.worktree, false);
+      auto rm_res = main_git.worktree_remove(*entry.worktree, false, nullptr, false, {},
+                                             main_root / ".planning");
       if (!rm_res.has_value()) {
-        report.failed.push_back(label + ": git worktree remove failed: " + rm_res.error().message);
+        report.failed.push_back(label + ": worktree left in place: " + rm_res.error().message);
         continue;
       }
       report.done.push_back("removed worktree " + entry.worktree->string());

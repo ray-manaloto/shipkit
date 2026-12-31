@@ -446,6 +446,46 @@ namespace detail {
   return true;
 }
 
+// A new folder of our own in `parent`, which is created when it is missing. Both go away again,
+// `parent` only if it was created here and is empty.
+class StagingFolder {
+public:
+  explicit StagingFolder(std::filesystem::path parent) : parent_(std::move(parent)) {
+    std::error_code ec;
+    new_parent_ = std::filesystem::create_directory(parent_, ec);
+    if (ec) {
+      ready_ = plan_error(parent_, "cannot create directory", ec);
+      return;
+    }
+    std::string name = (parent_ / ".shipkit-save-XXXXXX").string();
+    if (::mkdtemp(name.data()) == nullptr) {
+      ready_ = plan_error(parent_, "cannot create a folder in it",
+                          std::error_code(errno, std::generic_category()));
+      return;
+    }
+    path_ = name;
+  }
+  StagingFolder(StagingFolder const &) = delete;
+  auto operator=(StagingFolder const &) -> StagingFolder & = delete;
+  ~StagingFolder() {
+    std::error_code ignored;
+    if (!path_.empty()) {
+      std::filesystem::remove_all(path_, ignored);
+    }
+    if (new_parent_) {
+      std::filesystem::remove(parent_, ignored); // Only when it is empty.
+    }
+  }
+  [[nodiscard]] auto ready() const -> std::expected<void, std::string> const & { return ready_; }
+  [[nodiscard]] auto path() const -> std::filesystem::path const & { return path_; }
+
+private:
+  std::filesystem::path parent_;
+  std::filesystem::path path_;
+  bool new_parent_ = false;
+  std::expected<void, std::string> ready_;
+};
+
 } // namespace detail
 
 // Save the plan folder `src` as `dst`. Nothing that exists is ever changed: a missing `dst` is
@@ -464,38 +504,25 @@ namespace detail {
   if (*saved) {
     return {};
   }
+  detail::StagingFolder const stage(dst.parent_path());
+  if (!stage.ready()) {
+    return stage.ready();
+  }
+  auto const copy = stage.path() / "plan";
+  if (auto copied = detail::copy_plan_entry(src, copy); !copied) {
+    return copied;
+  }
+  if (auto same = detail::compare_plan_entry(src, copy); !same) {
+    return same;
+  }
+  // A destination that appeared meanwhile stays: rename() refuses a file, a link and a folder
+  // that holds anything.
   std::error_code ec;
-  std::error_code ignored;
-  auto const parent = dst.parent_path();
-  bool const new_parent = fs::create_directory(parent, ec);
+  fs::rename(copy, dst, ec);
   if (ec) {
-    return detail::plan_error(parent, "cannot create directory", ec);
+    return detail::plan_error(dst, "cannot save the copy", ec);
   }
-  std::string stage = (parent / ".shipkit-save-XXXXXX").string();
-  std::expected<void, std::string> result;
-  if (::mkdtemp(stage.data()) == nullptr) {
-    result = detail::plan_error(parent, "cannot create a folder in it",
-                                std::error_code(errno, std::generic_category()));
-  } else {
-    auto const copy = fs::path(stage) / "plan";
-    result = detail::copy_plan_entry(src, copy);
-    if (result) {
-      result = detail::compare_plan_entry(src, copy);
-    }
-    if (result) {
-      // A destination that appeared meanwhile stays: rename() refuses a file, a link and a folder
-      // that holds anything.
-      fs::rename(copy, dst, ec);
-      if (ec) {
-        result = detail::plan_error(dst, "cannot save the copy", ec);
-      }
-    }
-    fs::remove_all(stage, ignored);
-  }
-  if (!result && new_parent) {
-    fs::remove(parent, ignored); // Only when it is empty.
-  }
-  return result;
+  return {};
 }
 
 // Whether every entry of a plan can be saved: files that can be read, folders and links. Links are
@@ -600,6 +627,128 @@ namespace detail {
   }
   if (auto saved = detail::plan_is_saved(plan, dst); !saved) {
     return std::unexpected(saved.error());
+  }
+  return {};
+}
+
+// The plan folders of a worktree, sorted. Nothing else in `.planning` would be saved, so any other
+// entry is an error, with two exceptions: `.active_plan`, which the planning tool writes as a
+// pointer to a plan, and what is in `tracked`, the unchanged files that Git holds, relative to the
+// worktree.
+[[nodiscard]] inline auto list_plans(std::filesystem::path const &worktree,
+                                     std::set<std::string> const &tracked)
+  -> std::expected<std::vector<std::filesystem::path>, std::string> {
+  namespace fs = std::filesystem;
+  std::vector<fs::path> plans;
+  auto const planning = worktree / ".planning";
+  std::error_code ec;
+  auto const type = fs::symlink_status(planning, ec).type();
+  if (type == fs::file_type::not_found) {
+    return plans;
+  }
+  if (ec) {
+    return detail::plan_error(planning, "cannot inspect", ec);
+  }
+  if (type == fs::file_type::symlink) {
+    return std::unexpected(planning.string()
+                           + ": is a link. Remove it, or replace it with a folder that holds the "
+                             "plans of this worktree");
+  }
+  std::string const hint =
+    " and would be deleted with the worktree. Move it into a plan folder or remove it";
+  if (type != fs::file_type::directory) {
+    if (tracked.contains(".planning")) {
+      return plans;
+    }
+    return std::unexpected(planning.string() + ": is not a folder" + hint);
+  }
+  for (fs::directory_iterator it(planning, ec), end; !ec && it != end; it.increment(ec)) {
+    std::error_code entry_ec;
+    auto const entry = it->symlink_status(entry_ec).type();
+    if (entry_ec) {
+      return detail::plan_error(it->path(), "cannot inspect", entry_ec);
+    }
+    auto const name = it->path().filename().string();
+    if (entry == fs::file_type::directory) {
+      plans.push_back(it->path());
+    } else if (name != ".active_plan" && !tracked.contains(".planning/" + name)) {
+      return std::unexpected(it->path().string() + ": is not a plan folder" + hint);
+    }
+  }
+  if (ec) {
+    return detail::plan_error(planning, "cannot list", ec);
+  }
+  std::ranges::sort(plans);
+  return plans;
+}
+
+// Whether every plan of `worktree` can be saved in `archive`. Leaves nothing behind, but when a
+// plan has to be copied, it tries whether `archive` can be written.
+[[nodiscard]] inline auto check_plans(std::filesystem::path const &worktree,
+                                      std::filesystem::path const &archive,
+                                      std::set<std::string> const &tracked)
+  -> std::expected<std::vector<std::filesystem::path>, std::string> {
+  auto plans = list_plans(worktree, tracked);
+  if (!plans) {
+    return plans;
+  }
+  bool copies = false;
+  for (auto const &plan : *plans) {
+    auto const dst = archive / plan.filename();
+    if (auto check = check_plan_save(plan, dst, worktree); !check) {
+      return std::unexpected(check.error());
+    }
+    std::error_code ec;
+    copies =
+      copies
+      || std::filesystem::symlink_status(dst, ec).type() == std::filesystem::file_type::not_found;
+  }
+  if (copies) {
+    detail::StagingFolder const attempt(archive);
+    if (!attempt.ready()) {
+      return std::unexpected(attempt.ready().error());
+    }
+  }
+  return plans;
+}
+
+// Save every plan of `worktree` in `archive`, after all of them were checked. `saved` receives each
+// folder that `archive` holds then, also when a later one fails.
+[[nodiscard]] inline auto
+save_plans(std::filesystem::path const &worktree, std::filesystem::path const &archive,
+           std::set<std::string> const &tracked, std::vector<std::filesystem::path> &saved)
+  -> std::expected<void, std::string> {
+  auto const plans = check_plans(worktree, archive, tracked);
+  if (!plans) {
+    return std::unexpected(plans.error());
+  }
+  for (auto const &plan : *plans) {
+    auto dst = archive / plan.filename();
+    if (auto copied = copy_plan_tree(plan, dst); !copied) {
+      return copied;
+    }
+    saved.push_back(std::move(dst));
+  }
+  return {};
+}
+
+// Whether `archive` holds every plan of `worktree` as it is now.
+[[nodiscard]] inline auto plans_are_saved(std::filesystem::path const &worktree,
+                                          std::filesystem::path const &archive,
+                                          std::set<std::string> const &tracked)
+  -> std::expected<void, std::string> {
+  auto const plans = list_plans(worktree, tracked);
+  if (!plans) {
+    return std::unexpected(plans.error());
+  }
+  for (auto const &plan : *plans) {
+    auto const saved = detail::plan_is_saved(plan, archive / plan.filename());
+    if (!saved) {
+      return std::unexpected(saved.error());
+    }
+    if (!*saved) {
+      return std::unexpected(plan.string() + ": appeared while the plans were saved");
+    }
   }
   return {};
 }
