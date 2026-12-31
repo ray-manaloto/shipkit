@@ -584,6 +584,20 @@ test("the upgrade App can recover after its own disarm", () => {
   assert.equal(f.writes.length, 1);
 });
 
+// auto_merge: false leaves every upgrade PR unarmed. The listener cannot tell this from a
+// lost request, so upgrade_groups decides. Recovery never publishes, so it cannot loop.
+test("a caller whose PRs a person merges leaves its groups out and gets no recovery", () => {
+  const f = upgrade();
+  retry(f.run, f.env, f.get, f.post);
+  retry(f.run, f.env, f.get, f.post);
+  assert.equal(f.writes.length, 2, "a listed group gets one recovery per green CI run");
+  f.writes.length = 0;
+  delete f.env.UPGRADE_GROUPS;
+  f.check();
+  f.run.conclusion = f.live.conclusion = "failure";
+  f.check(true);
+});
+
 test("recovery refuses an incomplete timeline or a changed PR on the final read", () => {
   for (const change of [
     { headRefOid: "0".repeat(40) },
