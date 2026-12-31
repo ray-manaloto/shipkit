@@ -5,12 +5,18 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <pthread.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#endif
 
 #include <algorithm>
 
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
@@ -26,6 +32,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -190,6 +197,16 @@ void commit_file(shipkit::ProcessRunner &runner, std::filesystem::path const &re
   write_file(repo / name, body);
   (void)git_cmd(runner, repo, {"add", name});
   (void)git_cmd(runner, repo, {"commit", "-q", "-m", "add " + name});
+}
+
+// A merge that waits for its commit. The tree is clean, and only the merge knows the stashed change.
+auto merge_with_stash(shipkit::ProcessRunner &runner, std::filesystem::path const &worktree,
+                      std::string const &file, std::string const &other) -> std::string {
+  write_file(worktree / file, "stashed\n");
+  (void)git_cmd(runner, worktree,
+                {"merge", "-q", "--autostash", "--no-commit", "--no-ff", "-s", "ours", other});
+  expect(git_cmd(runner, worktree, {"status", "--porcelain"}).empty());
+  return git_cmd(runner, worktree, {"rev-parse", "MERGE_AUTOSTASH"});
 }
 
 auto merged_pr_response(shipkit::SystemProcessRunner &real_runner,
@@ -634,6 +651,128 @@ suite shipkit_tests = [] {
     }
   };
 
+#ifdef __linux__
+  "an ended agent process is gone, one with a running thread is not"_test = [] {
+    TempDir tmp("shipkit-ended");
+    auto const root = std::filesystem::canonical(tmp.path);
+    for (bool const goes_on : {false, true}) {
+      pid_t const child = ::fork();
+      if (child == 0) {
+        bool const ready = ::chdir(root.c_str()) == 0 && ::prctl(PR_SET_NAME, "codex") == 0;
+        if (ready && goes_on) {
+          std::thread([] {
+            ::sleep(60);
+            ::_exit(0);
+          }).detach();
+          ::syscall(SYS_exit, 0); // Ends the main thread only.
+        }
+        ::_exit(ready ? 0 : 1);
+      }
+      expect(child > 0);
+      if (child < 0) {
+        return;
+      }
+      // The child is not reaped before the checks, so its main thread stays in /proc as a zombie.
+      auto const proc = "/proc/" + std::to_string(child);
+      std::string state;
+      for (int i = 0; i < 400 && state != "Z"; ++i) {
+        ::usleep(25'000);
+        std::ifstream stat(proc + "/stat");
+        stat >> state >> state >> state;
+      }
+      expect(state == "Z") << state;
+
+      auto const cwd = shipkit::process_cwd(child);
+      expect(cwd.has_value()) << (cwd ? "" : cwd.error().message);
+      expect(cwd.value_or("unread") == (goes_on ? root : std::filesystem::path{}));
+
+      shipkit::SystemProcessRunner real;
+      MockRunner runner;
+      runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+        if (spec.argv.front() != "ps") {
+          return {0, "[]", "", false};
+        }
+        auto only_child = spec;
+        only_child.argv[1] = "-p" + std::to_string(child);
+        return real.run(only_child);
+      };
+      auto const scan = shipkit::scan_live_agents(runner, root, false);
+      auto const found = "codex (PID " + std::to_string(child) + ")";
+      expect(scan.problems == (goes_on ? std::vector{found} : std::vector<std::string>{}))
+        << shipkit::util::join(scan.problems, ", ");
+      ::kill(child, SIGKILL);
+      expect(::waitpid(child, nullptr, 0) == child);
+    }
+    // A process that may not be read is not taken for gone.
+    std::error_code denied;
+    (void)std::filesystem::read_symlink("/proc/1/cwd", denied);
+    expect(shipkit::process_cwd(1).has_value() == !denied);
+  };
+
+  "an agent process can end or change its threads while it is read"_test = [] {
+    // Reaped at any moment of the read: its folder or none, never an exception.
+    for (int i = 0; i < 300; ++i) {
+      pid_t const child = ::fork();
+      if (child == 0) {
+        ::_exit(0);
+      }
+      expect(child > 0);
+      if (child < 0) {
+        return;
+      }
+      std::jthread const reaper([child] { (void)::waitpid(child, nullptr, 0); });
+      bool ended = false;
+      while (!ended) {
+        auto const cwd = shipkit::process_cwd(child);
+        expect(cwd.has_value());
+        ended = !cwd || cwd->empty();
+      }
+    }
+
+    // The main thread has ended, and each thread starts the next one and ends. The process never
+    // leaves its folder, so it is found there or refused.
+    TempDir tmp("shipkit-relay");
+    auto const root = std::filesystem::canonical(tmp.path);
+    pid_t const child = ::fork();
+    if (child == 0) {
+      static void *(*relay)(void *) = [](void *left) -> void * {
+        ::usleep(300);
+        auto const next = reinterpret_cast<std::intptr_t>(left) - 1;
+        pthread_t thread{};
+        if (next == 0
+            || ::pthread_create(&thread, nullptr, relay, reinterpret_cast<void *>(next)) != 0) {
+          ::_exit(0);
+        }
+        (void)::pthread_detach(thread);
+        return nullptr;
+      };
+      pthread_t thread{};
+      if (::chdir(root.c_str()) != 0
+          || ::pthread_create(&thread, nullptr, relay, reinterpret_cast<void *>(100'000)) != 0) {
+        ::_exit(1);
+      }
+      (void)::pthread_detach(thread);
+      ::syscall(SYS_exit, 0);
+    }
+    expect(child > 0);
+    if (child < 0) {
+      return;
+    }
+    ::usleep(200'000);
+    int found = 0;
+    int missed = 0;
+    for (int i = 0; i < 3000; ++i) {
+      auto const cwd = shipkit::process_cwd(child);
+      found += cwd && *cwd == root ? 1 : 0;
+      missed += cwd && *cwd != root ? 1 : 0;
+    }
+    expect(found > 0 && missed == 0) << found << "found," << missed << "missed";
+    expect(::waitpid(child, nullptr, WNOHANG) == 0) << "the relay has ended too early";
+    ::kill(child, SIGKILL);
+    (void)::waitpid(child, nullptr, 0);
+  };
+#endif
+
   "terminal occupancy refusal names the pid, live cwd and launch folder"_test = [] {
     TempDir tmp("shipkit-occupancy");
     auto const root = tmp.path / "wt";
@@ -994,6 +1133,18 @@ required_checks = [
       write_file(tmp.path / ".shipkit.toml", "[ship]\nallow_skipped_checks = " + wrong + "\n");
       expect(!shipkit::load_repo_config(tmp.path).has_value()) << wrong;
     }
+    // A missing comma is no valid TOML, on one line, over several lines and without a space.
+    for (std::string const key : {"required_checks", "allow_skipped_checks"}) {
+      for (std::string const wrong :
+           {"['ci' \"deploy\"]", "[\n  'ci',\n  'deploy' # comment\n  'bot',\n]",
+            "['ci''deploy']"}) {
+        write_file(tmp.path / ".shipkit.toml", "[ship]\n" + key + " = " + wrong + "\n");
+        auto const refused = shipkit::load_repo_config(tmp.path);
+        expect(!refused.has_value() && refused.error().message.contains(key)
+               && refused.error().message.contains("separated by commas"))
+          << key << wrong;
+      }
+    }
 
     write_file(tmp.path / ".shipkit.toml", "[ship]\nunknown_key = true\n");
     auto bad_key = shipkit::load_repo_config(tmp.path);
@@ -1293,6 +1444,23 @@ jobs:
     expect(std::filesystem::exists(wt_fresh));
     expect(
       std::filesystem::is_regular_file(main_repo / ".planning" / "plan-merged" / "task_plan.md"));
+
+    // A merged branch in the middle of a merge: only that merge knows the stashed change.
+    auto const wt_merging = tmp.path / "repo-merging";
+    (void)git_cmd(runner, main_repo,
+                  {"worktree", "add", "-q", "-b", "wt/merging", wt_merging.string()});
+    commit_file(runner, wt_merging, "merging.txt");
+    (void)git_cmd(runner, main_repo, {"merge", "-q", "--no-ff", "-m", "merge it", "wt/merging"});
+    (void)git_cmd(runner, main_repo, {"push", "-q", "origin", "main"});
+    write_file(wt_merging / "mise.local.toml", "[env]\nPLAN_ID = \"plan-merged\"\n");
+    (void)merge_with_stash(runner, wt_merging, "README", "main");
+    err_out.str("");
+    auto const merging = shipkit::run_worktree_audit(
+      runner, {main_repo, std::nullopt, true, false, 3.0}, out, err_out);
+    expect(!merging && std::filesystem::exists(wt_merging));
+    expect((out.str() + err_out.str()).contains("(MERGE_HEAD)")) << out.str() << err_out.str();
+    (void)git_cmd(runner, main_repo, {"worktree", "remove", "--force", wt_merging.string()});
+    (void)git_cmd(runner, main_repo, {"branch", "-D", "wt/merging"});
 
     // Unreadable stashes do not stop the pruning. The run fails and says what is gone.
     // Git prints real paths, and the temp folder of macOS is behind a link.
@@ -1733,7 +1901,8 @@ jobs:
     (void)git_cmd(real_runner, tmp.path, {"init", "-q", "-b", "main", main_repo.string()});
     (void)git_cmd(real_runner, main_repo, {"remote", "add", "origin", origin.string()});
     write_file(main_repo / ".gitignore", ".planning/\nmise.local.toml\n");
-    write_file(main_repo / ".shipkit.toml", "[ship]\nallow_skipped_checks = true\n");
+    write_file(main_repo / ".shipkit.toml",
+               "[ship]\nallow_skipped_checks = true\n[hooks]\nship_gates = \"true\"\n");
     commit_file(real_runner, main_repo, "README");
     (void)git_cmd(real_runner, main_repo, {"add", ".gitignore", ".shipkit.toml"});
     (void)git_cmd(real_runner, main_repo, {"commit", "-q", "-m", "base"});
@@ -1823,11 +1992,66 @@ jobs:
     ship_opts.cwd = feature;
     std::ostringstream out;
     std::ostringstream err_out;
+    // Which of the gates and the push ran since the last call.
+    auto const steps = [&] {
+      std::string seen;
+      for (auto const &argv : std::exchange(runner.recorded, {})) {
+        if (argv == std::vector<std::string>{"sh", "-c", "true"}) {
+          seen += "gates ";
+        } else if (argv.front() == "git" && std::ranges::contains(argv, std::string("push"))) {
+          seen += "push ";
+        }
+      }
+      return seen;
+    };
+    (void)steps();
+    for (std::string const missing : {"title", "empty title", "body"}) {
+      auto opts = ship_opts;
+      if (missing == "title") {
+        opts.title.reset();
+      } else if (missing == "body") {
+        opts.body_file.reset();
+      } else {
+        opts.title = "";
+      }
+      auto const refused = shipkit::run_pr_ship(runner, opts, out, err_out);
+      expect(!refused.has_value() && refused.error().code == shipkit::ExitCode::refused
+             && refused.error().message
+                  == "no open PR for wt/feat; pass --title and --body-file to open one")
+        << missing;
+      auto const ran = steps();
+      expect(ran.empty()) << missing << ran;
+    }
+
     auto ship_res = shipkit::run_pr_ship(runner, ship_opts, out, err_out);
     expect(ship_res.has_value()) << (ship_res.has_value() ? "" : ship_res.error().message);
     expect(ship_res->verdict == "GREEN");
     expect(ship_res->required_source == "head-check-runs");
     expect(ship_res->ready_command.find("--match-head-commit " + head) != std::string::npos);
+    expect(steps() == "gates push ");
+
+    {
+      // With an open PR no title is needed, also when only the lookup after the push works.
+      auto const usual = runner.handler;
+      auto opts = ship_opts;
+      opts.title.reset();
+      opts.body_file.reset();
+      for (bool const early_lookup : {true, false}) {
+        bool pushed = early_lookup;
+        runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+          pushed = pushed || std::ranges::contains(spec.argv, std::string("push"));
+          if (!pushed && shipkit::util::join(spec.argv, " ").starts_with("gh pr list")) {
+            return {1, "", "gh: Bad Gateway (HTTP 502)\n", false};
+          }
+          return usual(spec);
+        };
+        auto const again = shipkit::run_pr_ship(runner, opts, out, err_out);
+        expect(again.has_value() && again->pr_number == 7)
+          << (again.has_value() ? "" : again.error().message);
+        expect(steps() == "gates push ");
+      }
+      runner.handler = usual;
+    }
 
     {
       // A GitHub App token cannot read /user. The ship then takes git's noreply address, and
@@ -2430,6 +2654,13 @@ jobs:
        waits,
        {"required 0/1 complete, no check run yet: tests\n"},
        {}},
+      // The same beside a skip, which makes shipkit read the replaced attempts.
+      {"required_checks = [\"lint\", \"tests\"]\nallow_skipped_checks = [\"lint\"]\n",
+       {{"lint", "skipped"}, {"tests", "success", true}},
+       waits,
+       {"required 1/2 complete, skipped or neutral, allowed: lint (skipped)"
+        ", no check run yet: tests\n"},
+       {}},
       {"required_checks = [\"tests\"]\n",
        {{"build", ""}, {"tests", "failure", true}},
        waits,
@@ -2827,6 +3058,7 @@ jobs:
                                    "off base second plan",
                                    "second plan differs",
                                    "lock file",
+                                   "merge with a stash",
                                    "edit after the copy",
                                    "new plan after the copy",
                                    "git refuses after the copy",
@@ -2898,6 +3130,8 @@ jobs:
         std::filesystem::path const admin =
           git_cmd(real, topic, {"rev-parse", "--absolute-git-dir"});
         write_file(admin / "index.lock", "");
+      } else if (mode == "merge with a stash") {
+        (void)merge_with_stash(real, topic, "squashed.txt", later);
       }
       auto const kept_before = snapshot(kept_plan.parent_path().parent_path());
       bool const kept_folder = std::filesystem::exists(kept_plan.parent_path().parent_path());
@@ -3119,6 +3353,7 @@ jobs:
                            : mode == "planning is a file"    ? "topic/.planning"
                            : mode == "second plan differs"   ? ".planning/plan-second/notes.md"
                            : mode == "lock file"             ? "index.lock"
+                           : mode == "merge with a stash"    ? "(MERGE_HEAD)"
                            : mode == "edit after the copy"   ? ".planning/plan-feat/late.md"
                            : mode == "new plan after the copy" ? ".planning/plan-late"
                            : mode.ends_with("other plan")      ? ".planning/plan-feat"
@@ -4686,6 +4921,15 @@ jobs:
       auto const slug = where.filename().string();
       expect(fs::exists(where) && failed("wt/" + slug)) << slug;
     }
+    expect(!res.has_value() && !res.error().message.contains("stashes"));
+    // The next run fails at the same worktrees. Unreadable stashes are named beside that.
+    write_file(main_repo / ".git" / "refs" / "stash", "garbage\n");
+    auto const both = shipkit::run_worktree_audit(
+      runner, {main_repo, std::nullopt, true, false, 3.0}, out, err_out);
+    fs::remove(main_repo / ".git" / "refs" / "stash");
+    expect(!both.has_value() && both.error().code == shipkit::ExitCode::check_failed
+           && both.error().message.contains("one or more removals failed")
+           && both.error().message.contains("cannot read the stashes"));
     // Only the new plan came in. Nothing of a refused worktree did, and nothing was changed.
     auto plans_after = snapshot(plans);
     std::erase_if(plans_after,
@@ -5356,6 +5600,179 @@ jobs:
       << (res ? "removed" : res.error().message);
     expect(seen.contains("deleting wt/late") && seen.contains("late.txt")) << seen;
     expect(git(repo, {"rev-parse", "wt/late"}) == late);
+  };
+
+  "worktree rm keeps what only a Git operation in progress knows"_test = [] {
+    namespace fs = std::filesystem;
+    TempDir tmp("shipkit-mid-operation");
+    auto const base = fs::canonical(tmp.path); // The temp folder of macOS is behind a link.
+    ScopedEnv git_no_sys("GIT_CONFIG_NOSYSTEM", "1");
+    ScopedEnv git_no_glob("GIT_CONFIG_GLOBAL", "/dev/null");
+    ScopedEnv home("HOME", base.string());
+    ScopedEnv root("SHIPKIT_WORKTREE_ROOT", (base / "work").string());
+    auto const repo = base / "repo";
+    std::function<void()> during_scan; // Runs once, while tabs are looked for.
+    std::optional<shipkit::ProcessResult> stash_ref; // What Git says, as with reftable.
+    MockRunner runner;
+    runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+      if (spec.argv.front() == "hc") {
+        return {0, "[]", "", false};
+      }
+      if (spec.argv.front() == "ps") {
+        if (auto const start_it = std::exchange(during_scan, nullptr)) {
+          start_it();
+        }
+        return {0, "1 0 S init\n", "", false};
+      }
+      if (stash_ref && spec.argv.back() == "MERGE_AUTOSTASH") {
+        return *stash_ref;
+      }
+      return runner.real.run(spec);
+    };
+    auto git = [&](fs::path const &where, std::vector<std::string> args) {
+      return git_cmd(runner.real, where, std::move(args));
+    };
+    // Stops at a conflict, and the tree is clean after that.
+    auto stops = [&](fs::path const &where, std::vector<std::string> args) {
+      args.insert(args.begin(),
+                  {"-c", "user.name=Fixture", "-c", "user.email=fixture@example.com"});
+      expect(!shipkit::GitClient(runner.real, where).git(args)) << args.at(4);
+      (void)git(where, {"checkout", "-q", "HEAD", "--", "both.txt"});
+      expect(git(where, {"status", "--porcelain"}).empty()) << args.at(4);
+    };
+    std::ostringstream out;
+    auto remove = [&](std::string const &slug, bool force) {
+      out.str("");
+      return shipkit::run_worktree_rm(runner, {slug, force, false, repo}, out);
+    };
+
+    (void)git(base, {"init", "-q", "-b", "main", repo.string()});
+    commit_file(runner.real, repo, ".gitignore", ".planning\n");
+    commit_file(runner.real, repo, "own.txt");
+    auto const start = git(repo, {"rev-parse", "HEAD"});
+    commit_file(runner.real, repo, "both.txt", "main\n");
+    commit_file(runner.real, repo, "both.txt", "main again\n");
+
+    struct State {
+      std::string name;
+      std::string file; // What the refusal names.
+      std::string held; // What only the operation knows, below the Git folder of the worktree.
+    };
+    for (State const &state : std::vector<State>{
+           {"merge", "MERGE_HEAD", "MERGE_AUTOSTASH"},
+           {"rebase", "rebase-merge", "rebase-merge/autostash"},
+           {"rebase-apply", "rebase-apply", "rebase-apply/autostash"},
+           {"rebase-detached", "rebase-merge", "rebase-merge/orig-head"},
+           {"rebase-apply-detached", "rebase-apply", "rebase-apply/orig-head"},
+           {"bisect-detached", "BISECT_LOG", "BISECT_START"},
+           {"bisect", "BISECT_LOG", ""},
+           {"revert", "REVERT_HEAD", ""},
+           {"cherry-picks", "CHERRY_PICK_HEAD", ""},
+           {"cherry-picks-left", "sequencer", ""},
+           {"squash", "MERGE_AUTOSTASH", "MERGE_AUTOSTASH"},
+         }) {
+      auto const &slug = state.name;
+      auto const folder = base / "work" / "repo" / slug;
+      (void)git(repo, {"worktree", "add", "-q", "-b", "wt/" + slug, folder.string(), start});
+      write_file(folder / ".planning" / ("plan-" + slug) / "notes.md", "a plan");
+      if (slug.ends_with("detached")) {
+        (void)git(folder, {"switch", "-q", "--detach"});
+      }
+      if (slug == "merge") {
+        (void)merge_with_stash(runner.real, folder, "own.txt", "main");
+      } else if (slug == "squash") {
+        commit_file(runner.real, folder, "both.txt", "mine\n");
+        write_file(folder / "own.txt", "stashed\n");
+        stops(folder, {"merge", "--squash", "--autostash", "main"});
+      } else if (slug.starts_with("bisect")) {
+        if (slug == "bisect") {
+          (void)git(folder, {"merge", "-q", "--ff-only", "main"});
+        } else {
+          (void)git(folder, {"switch", "-q", "--detach", "main"});
+          commit_file(runner.real, folder, "only.txt");
+        }
+        (void)git(folder, {"bisect", "start", "HEAD", start});
+      } else if (slug.starts_with("rebase")) {
+        commit_file(runner.real, folder, "both.txt", "mine\n");
+        if (!slug.ends_with("detached")) {
+          write_file(folder / "own.txt", "stashed\n");
+        }
+        stops(folder, {"rebase", "--autostash",
+                       slug.starts_with("rebase-apply") ? "--apply" : "--merge", "main"});
+      } else {
+        (void)git(folder, {"merge", "-q", "--ff-only", "main"});
+        stops(folder, slug == "revert" ? std::vector<std::string>{"revert", "--no-edit", "main~1"}
+                                       : std::vector<std::string>{"cherry-pick", "main~1", "main"});
+        if (slug == "cherry-picks-left") {
+          commit_file(runner.real, folder, "both.txt", "resolved\n");
+        }
+      }
+
+      // Nothing is saved, closed or removed.
+      auto const kept = remove(slug, false);
+      expect(!kept && fs::exists(folder) && !fs::exists(repo / ".planning")) << slug;
+      std::string const message = kept ? "removed" : kept.error().message;
+      expect(message.contains("(" + state.file + ")") && message.contains("git status")
+             && !message.contains("--force"))
+        << slug << message;
+
+      std::string id;
+      if (!state.held.empty()) {
+        fs::path const file =
+          fs::path(git(folder, {"rev-parse", "--absolute-git-dir"})) / state.held;
+        std::getline(std::ifstream(file), id);
+        expect(id.size() == 40) << slug << id;
+        // An id that cannot be read is not left out.
+        if (slug != "bisect-detached") { // There, it could be the name of a branch.
+          write_file(file, "garbage\n");
+          auto const unread = remove(slug, true);
+          expect(!unread && unread.error().message.contains(file.string())) << slug;
+          expect(fs::exists(folder) && !fs::exists(repo / ".planning")) << slug;
+          write_file(file, id + "\n");
+        }
+      }
+      auto const gone = remove(slug, true);
+      expect(gone && !fs::exists(folder)) << slug << (gone ? "" : gone.error().message);
+      expect(id.empty() ? !out.str().contains("Git operation")
+                        : out.str().contains(state.held + " " + id + "\n"))
+        << slug << out.str();
+      expect(!out.str().contains("BISECT_START wt/")) << slug << out.str();
+      fs::remove_all(repo / ".planning");
+    }
+
+    // A merge that starts after the first check.
+    auto const late = base / "work" / "repo" / "late";
+    (void)git(repo, {"worktree", "add", "-q", "-b", "wt/late", late.string(), start});
+    during_scan = [&] { (void)merge_with_stash(runner.real, late, "own.txt", "main"); };
+    auto const started = remove("late", false);
+    expect(!started && !during_scan && fs::exists(late));
+    expect(!started && started.error().message.contains("(MERGE_HEAD)"));
+    (void)git(late, {"merge", "--abort"});
+    (void)git(late, {"checkout", "-q", "HEAD", "--", "own.txt"});
+
+    // With reftable, only Git knows the stash. When it cannot say, nothing is removed.
+    std::string const stash(40, 'a');
+    for (int const code : {0, 124, 128}) {
+      stash_ref = shipkit::ProcessResult{code, code == 0 ? stash + "\n" : "", "", code == 124};
+      auto const kept = remove("late", false);
+      expect(!kept && kept.error().message.contains("MERGE_AUTOSTASH")) << code;
+      auto const forced = code == 0 ? kept : remove("late", true);
+      expect(!forced && fs::exists(late)) << code;
+      expect(code == 0 || forced.error().message.contains("cannot read the commit in")) << code;
+    }
+    stash_ref = shipkit::ProcessResult{0, stash + "\n", "", false};
+    expect(remove("late", true) && out.str().contains("MERGE_AUTOSTASH " + stash + "\n"))
+      << out.str();
+    stash_ref.reset();
+
+    // After the abort, the stashed change is back and keeps the worktree.
+    auto const back = base / "work" / "repo" / "back";
+    (void)git(repo, {"worktree", "add", "-q", "-b", "wt/back", back.string(), start});
+    (void)merge_with_stash(runner.real, back, "own.txt", "main");
+    (void)git(back, {"merge", "--abort"});
+    auto const dirty = remove("back", false);
+    expect(!dirty && dirty.error().message.contains("has modified or untracked files"));
+    expect(snapshot(back)["own.txt"].contains("stashed"));
   };
 
   "worktree new takes a plan name that is free where the plan is saved later"_test = [] {

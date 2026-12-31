@@ -217,6 +217,21 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
     return err(ExitCode::refused, initial_head.error().message);
   }
 
+  // Without a title and a body only an open PR can be shipped, so look before the gates and the
+  // push. When this lookup fails, the one after the push decides.
+  bool const can_open_pr =
+    opts.title.has_value() && !opts.title->empty() && resolved_body_file.has_value();
+  auto const no_open_pr = [&] {
+    return err(ExitCode::refused,
+               "no open PR for " + branch + "; pass --title and --body-file to open one");
+  };
+  if (!can_open_pr) {
+    auto const found = gh.find_open_pr(repo_res->name_with_owner, branch);
+    if (found.has_value() && !found->has_value()) {
+      return no_open_pr();
+    }
+  }
+
   // 2. Local gates on the exact head.
   if (!opts.skip_local_gates) {
     auto gate_res = run_local_gates(runner, repo_root, cfg, opts, resolved_body_file,
@@ -257,9 +272,8 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
   if (open_pr->has_value()) {
     pr_number = **open_pr;
   } else {
-    if (!opts.title.has_value() || opts.title->empty() || !resolved_body_file.has_value()) {
-      return err(ExitCode::refused,
-                 "no open PR for " + branch + "; pass --title and --body-file to open one");
+    if (!can_open_pr) {
+      return no_open_pr();
     }
     auto created = gh.create_pr(repo_res->name_with_owner, base_branch, branch, *opts.title,
                                 *resolved_body_file);

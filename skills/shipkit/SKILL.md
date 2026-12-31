@@ -115,12 +115,15 @@ root = "~/dev/worktrees" # optional; `--root` and `$SHIPKIT_WORKTREE_ROOT` take 
   into a plan folder or out of the worktree, commit that and run it again. `--force` lists the commits it gives up.
   `worktree rm` also refuses, and keeps the branch, when it finds no worktree for the slug or the folder is missing.
   Follow the message: `git worktree repair <new path>` for a moved folder, `git branch -d` for a merged branch.
+  All three refuse while a merge, rebase, `git am`, cherry-pick, revert or bisect is in progress in the worktree
+  (`worktree rm` only without `--force`): finish or abort it, `git bisect reset` ends a forgotten bisect.
   Local-only base commits still block landing.
 
 ## Shipping Protocol
 
 1. Create a worktree with `shipkit worktree new <slug>`.
 2. Run repository review gates, then `shipkit pr ship --title "<title>" --body-file <file>`.
+   Without an open PR it refuses before the gates and the push when one of the two is missing.
 3. `shipkit pr ship` never merges automatically. Repository-level `allow_auto_merge` alone
    only warns; an actual auto-merge request on the PR refuses (disable it with
    `gh pr merge --disable-auto`). Once `READY`, re-run `hk` on the exact head
