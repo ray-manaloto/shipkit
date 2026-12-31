@@ -66,16 +66,16 @@ using std::chrono::seconds;
 constexpr std::string_view kMergeStateQuery =
   "query=query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){"
   "pullRequest(number:$number){url state headRefOid baseRefName mergeCommit{oid} "
-  "autoMergeRequest{enabledAt} mergeQueueEntry{state} timelineItems(last:1,itemTypes:["
-  "ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT,PULL_REQUEST_COMMIT,"
-  "HEAD_REF_FORCE_PUSHED_EVENT,AUTO_MERGE_ENABLED_EVENT]){nodes{__typename "
-  "... on RemovedFromMergeQueueEvent{reason beforeCommit{oid}}}}}}}";
+  "autoMergeRequest{enabledAt} mergeQueueEntry{state} timelineItems(last:1,"
+  "itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT,PULL_REQUEST_COMMIT,"
+  "HEAD_REF_FORCE_PUSHED_EVENT,AUTO_MERGE_ENABLED_EVENT,AUTO_SQUASH_ENABLED_EVENT,"
+  "AUTO_REBASE_ENABLED_EVENT]){nodes{__typename ... on RemovedFromMergeQueueEvent{reason "
+  "beforeCommit{oid}}}}}}}";
 
 // Leaving the queue sends no event, so a queued pull request is read again at least this often.
 constexpr seconds kMaxSlice{120};
 // How long GitHub may take to show a pull request in the queue, or as merged after leaving it.
 constexpr seconds kSettle{120};
-constexpr seconds kConfirmPause{5};
 constexpr seconds kFailedReadPause{30};
 
 struct Reading {
@@ -91,7 +91,9 @@ void explain_removal(GitHubClient const &gh, detail::MergeStateJson::Event const
     report.reason += "; GitHub names no queue commit";
     return;
   }
-  auto const checks = gh.fetch_check_runs(report.repo, event.beforeCommit->oid);
+  // A rerun must not hide the failure that GitHub removed the pull request for.
+  auto const checks =
+    gh.fetch_check_runs(report.repo, event.beforeCommit->oid, event.reason == "failed_checks");
   if (!checks) {
     report.reason += "; the runs of the queue commit could not be read";
     return;
@@ -184,9 +186,10 @@ auto read_once(GitHubClient const &gh, PrMergedReport const &blank, std::string 
     return say(ExitCode::queued, "queued", "entered the merge queue");
   }
   if (last.typename_ != "RemovedFromMergeQueueEvent") {
-    constexpr std::array<std::string_view, 4> kOthers{
-      "none", "PullRequestCommit", "HeadRefForcePushedEvent", "AutoMergeEnabledEvent"};
-    if (!std::ranges::contains(kOthers, last.typename_)) {
+    constexpr std::array<std::string_view, 3> kPushes{"none", "PullRequestCommit",
+                                                      "HeadRefForcePushedEvent"};
+    if (!std::ranges::contains(kPushes, last.typename_)
+        && !last.typename_.ends_with("EnabledEvent")) {
       return unknown("GitHub gives an unknown queue event");
     }
     return pr.autoMergeRequest
@@ -196,9 +199,8 @@ auto read_once(GitHubClient const &gh, PrMergedReport const &blank, std::string 
   if (last.reason == "merged") {
     return say(ExitCode::unknown, "unknown", "left the queue as merged, but is still open", true);
   }
-  auto reason = util::truncate_for_error(last.reason.value_or(""));
   (void)say(ExitCode::check_failed, "left-queue",
-            reason.empty() ? "GitHub gives no reason" : std::move(reason));
+            util::truncate_for_error(last.reason.value_or("GitHub gives no reason")));
   explain_removal(gh, last, now.report);
   return now;
 }
@@ -224,9 +226,7 @@ auto to_json_line(PrMergedReport const &report) -> std::string {
   struct Opts : glz::opts {
     bool escape_control_characters = true;
   };
-  std::string out;
-  (void)glz::write<Opts{}>(report, out);
-  return out;
+  return glz::write<Opts{}>(report).value_or("{}");
 }
 
 auto run_pr_merged(ProcessRunner &runner, PrMergedOptions const &opts, std::ostream &log,
@@ -302,7 +302,7 @@ auto run_pr_merged(ProcessRunner &runner, PrMergedOptions const &opts, std::ostr
       wait_for_event(runner, opts, url, std::min(left, kMaxSlice));
     } else {
       bool const failed = url.empty() && now + kFailedReadPause <= deadline;
-      runner.pause_until(now + (failed ? kFailedReadPause : kConfirmPause));
+      runner.pause_until(now + (failed ? kFailedReadPause : seconds{5}));
     }
   }
 }

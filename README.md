@@ -113,7 +113,8 @@ SHIPKIT_RESULT {"pr":9,"repo":"o/r","sha":"...","result":"left-queue","merge_com
   request that is not in the queue yet, or left it before the wait began, gets up to two minutes of the wait to appear there.
 - A removal counts only while nothing newer follows it. After a push or a new auto-merge request it belongs to an earlier attempt.
 - One failed read does not end the wait, two in a row do.
-- After a signal the line holds the last confirmed state, and the exit code belongs to it.
+- After a signal the line holds the last confirmed state, and the exit code belongs to it. No line at all, for example because the program was
+  killed or stopped while it was starting, means `unknown`.
 
 ## Worktree location
 

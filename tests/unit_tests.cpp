@@ -3328,6 +3328,39 @@ jobs:
        "auto-merge is on",
        1,
        failed_runs},
+      {"squash asked again after a removal",
+       {state("OPEN", R"(,"autoMergeRequest":{"enabledAt":"x"})",
+              R"({"__typename":"AutoSquashEnabledEvent"})")},
+       "0s",
+       "queued",
+       11,
+       "",
+       "",
+       "auto-merge is on",
+       1,
+       failed_runs},
+      {"rebase asked again after a removal",
+       {state("OPEN", R"(,"autoMergeRequest":{"enabledAt":"x"})",
+              R"({"__typename":"AutoRebaseEnabledEvent"})")},
+       "0s",
+       "queued",
+       11,
+       "",
+       "",
+       "auto-merge is on",
+       1,
+       failed_runs},
+      {"failed run that was run again",
+       {left},
+       "0s",
+       "left-queue",
+       1,
+       "",
+       run71,
+       "failed_checks; failed job: Lint",
+       2,
+       R"([{"check_runs":[)" + check(8, 71, "success", "Lint") + ","
+         + check(4, 71, "failure", "Lint") + "]}]"},
       {"new entry shown late",
        {left, left, queued, merged},
        "1h",
@@ -3386,6 +3419,7 @@ jobs:
       runner.fake_now = std::chrono::steady_clock::now();
       auto const start = *runner.fake_now;
       std::size_t reads = 0;
+      std::string given; // The last answer.
       runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
         auto const line = shipkit::util::join(spec.argv, " ");
         expect(line.find("pr merge") == std::string::npos
@@ -3404,8 +3438,10 @@ jobs:
           // Without these events GitHub would give an old removal as the newest one.
           expect(line.contains("last:1,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,"
                                "REMOVED_FROM_MERGE_QUEUE_EVENT,PULL_REQUEST_COMMIT,"
-                               "HEAD_REF_FORCE_PUSHED_EVENT,AUTO_MERGE_ENABLED_EVENT]"));
+                               "HEAD_REF_FORCE_PUSHED_EVENT,AUTO_MERGE_ENABLED_EVENT,"
+                               "AUTO_SQUASH_ENABLED_EVENT,AUTO_REBASE_ENABLED_EVENT]"));
           auto const &answer = c.answers[std::min(reads++, c.answers.size() - 1)];
+          given = answer;
           return answer == broken ? shipkit::ProcessResult{1, "", broken, false}
                                   : shipkit::ProcessResult{0, answer, "", false};
         }
@@ -3417,6 +3453,8 @@ jobs:
           return {8, "", "", false};
         }
         if (line.contains("/commits/" + queue_commit + "/check-runs") && !c.runs.empty()) {
+          // Replaced attempts count only where a failed check was the reason.
+          expect(line.contains("filter=all") == given.contains("failed_checks")) << c.name << line;
           return {0, c.runs, "", false};
         }
         return {1, "", "HTTP 404: Not Found", false};
