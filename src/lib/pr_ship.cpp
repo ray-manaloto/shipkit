@@ -388,8 +388,8 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
     auto const counts = [&](CheckRuns const &check) { return run_counts(*check.front()); };
 
     // GitHub leaves out the attempts that a rerun replaced. They are no checks of their own, because
-    // the new attempt can name its checks otherwise. But a skipped rerun must not hide a failure, so
-    // look behind the skips.
+    // the new attempt can name its checks otherwise. But a skip must not hide a failure, not even one
+    // whose rerun has not listed the check yet. So for a name with a skip they count like the others.
     std::vector<CheckRun> history;
     if (std::ranges::any_of(
           runs, [&](CheckRun const &run) { return is_skip(&run) && run_counts(run); })) {
@@ -428,27 +428,24 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
       return std::ranges::find_if(
         groups, [&](CheckRuns const &check) { return same_check(*check.front(), cr); });
     };
+    std::vector<CheckRun const *> all;
     for (auto const &cr : runs) {
-      if (auto const check = find_check(cr); check != groups.end()) {
-        check->push_back(&cr);
-      } else {
-        groups.push_back({&cr});
-      }
+      all.push_back(&cr);
     }
     for (auto const &cr : history) {
-      if (auto const check = find_check(cr); check != groups.end()) {
-        if (is_skip(check->front()) && !std::ranges::contains(*check, cr.id, &CheckRun::id)) {
-          check->push_back(&cr);
-        }
-      } else if (!is_skip(&cr) && std::ranges::any_of(groups, [&](CheckRuns const &skip) {
-                   return skip.front()->name == cr.name && is_skip(skip.front());
-                 })) {
-        // The rerun has not listed this check yet, and a skip from elsewhere must not hide it.
-        groups.push_back({&cr});
+      if (!is_skip(&cr) && !std::ranges::contains(runs, cr.id, &CheckRun::id)
+          && std::ranges::any_of(
+            runs, [&](CheckRun const &run) { return run.name == cr.name && is_skip(&run); })) {
+        all.push_back(&cr);
       }
     }
-    for (auto &check : groups) {
-      std::ranges::stable_sort(check | std::views::drop(1), std::ranges::greater{}, &CheckRun::id);
+    std::ranges::stable_sort(all, std::ranges::greater{}, &CheckRun::id);
+    for (auto const *cr : all) {
+      if (auto const check = find_check(*cr); check != groups.end()) {
+        check->push_back(cr);
+      } else {
+        groups.push_back({cr});
+      }
     }
 
     auto const has_name = [](std::string const &name) {
@@ -564,7 +561,7 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
     bool const last_look = i >= wait_budget || (short_waits && runner.now() >= wait_until);
     // GitHub can list a new workflow run late, so look once more before that makes the head red.
     bool const red = !failed.empty() || !not_allowed.empty();
-    bool const look_again = red && !unread.empty() && !looked_again && !last_look;
+    bool const look_again = red && !unread.empty() && !looked_again;
     looked_again = looked_again || look_again;
     if (red && !look_again) {
       verdict = "RED";
@@ -574,7 +571,7 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
       verdict = "GREEN";
       break;
     }
-    if (last_look) {
+    if (last_look && !look_again) {
       break;
     }
 
