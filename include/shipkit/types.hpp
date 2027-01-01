@@ -12,6 +12,9 @@ enum class ExitCode : int {
   timeout = 2,
   refused = 3,
   api_unavailable = 4,
+  // `pr merged` only. pr:finish in dotfiles-v2 uses the same numbers, and 10 and 13 besides.
+  queued = 11,
+  unknown = 12,
 };
 
 struct Error {
