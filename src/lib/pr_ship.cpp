@@ -82,8 +82,8 @@ auto ask_each_workflow(GitHubClient const &gh, std::string const &repo, std::str
                        std::vector<std::string> &failed, std::vector<std::string> &not_allowed)
   -> std::vector<std::string> {
   std::vector<std::string> not_good;
-  std::optional<std::map<std::int64_t, std::string>> paths;
-  std::vector<CheckRun> attempts;
+  Result<std::map<std::int64_t, std::string>> paths;
+  Result<std::vector<CheckRun>> attempts;
   for (auto const &name : names) {
     CheckRuns same_name;
     auto const add = [&](std::vector<CheckRun> const &from) {
@@ -98,12 +98,26 @@ auto ask_each_workflow(GitHubClient const &gh, std::string const &repo, std::str
           same_name, [&](auto const *run) { return run->suite == same_name.front()->suite; })) {
       continue;
     }
-    if (!paths) {
+    auto const wait = [&](std::string const &why) {
+      not_good.push_back(name + " (waiting: " + why + ")");
+    };
+    if (paths && paths->empty()) {
       paths = gh.fetch_workflow_paths(repo, head);
-      attempts = gh.fetch_check_runs(repo, head, true).value_or(std::vector<CheckRun>{});
+    }
+    if (!paths) {
+      wait(paths.error().message);
+      continue;
     }
     if (std::ranges::any_of(same_name, is_skip)) {
-      add(attempts); // A skip must not hide a failure here either.
+      // A skip must not hide a failure here either.
+      if (attempts && attempts->empty()) {
+        attempts = gh.fetch_check_runs(repo, head, true);
+      }
+      if (!attempts || attempts->empty()) {
+        wait(attempts ? "GitHub lists no attempts" : attempts.error().message);
+        continue;
+      }
+      add(*attempts);
     }
     std::ranges::sort(same_name, std::ranges::greater{}, &CheckRun::id);
     std::map<std::string, CheckRuns> workflows;
@@ -112,8 +126,8 @@ auto ask_each_workflow(GitHubClient const &gh, std::string const &repo, std::str
                                     : "another app, suite " + std::to_string(run->suite)]
         .push_back(run);
     }
-    if (workflows.contains("") || attempts.empty()) {
-      not_good.push_back(name + " (waiting, GitHub does not say which workflow each run is from)");
+    if (workflows.contains("")) {
+      wait("GitHub does not say which workflow each run is from");
       continue;
     }
     for (auto const &[workflow, check] : workflows) {
@@ -124,7 +138,8 @@ auto ask_each_workflow(GitHubClient const &gh, std::string const &repo, std::str
           && (decides == check.end() || (*decides)->conclusion == "success")) {
         continue;
       }
-      not_good.push_back(with_results(name + " in " + workflow, check));
+      not_good.push_back((allowed == DocsOnlyVerdict::pending ? "docs-only evidence for " : "")
+                         + with_results(name + " in " + workflow, check));
       if (allowed == DocsOnlyVerdict::failed) {
         not_allowed.push_back(not_good.back());
       } else if (allowed == DocsOnlyVerdict::passed && (*decides)->status == "completed") {

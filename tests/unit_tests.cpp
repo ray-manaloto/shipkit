@@ -2311,6 +2311,7 @@ jobs:
       std::optional<Names> docs_only;
       bool allow_skipped = false; // The command line option.
       int named_late = 0; // GitHub names workflow 0 after so many questions.
+      std::string fails = {}; // The part of a request that GitHub refuses.
     };
     std::string const red = "RED";
     std::string const green = "GREEN";
@@ -2321,7 +2322,7 @@ jobs:
     std::string const required = "`[ship] required_checks`";
     std::string const typo = "no check run on this head has that name";
     std::string const each = "several workflows have a check of this name, and each has to pass: ";
-    std::string const unread = "waiting, GitHub does not say which workflow";
+    std::string const unread = "waiting: GitHub does not say which workflow";
     std::vector<Case> const cases{
       // The three cases of the issue: an expected skip, an unexpected one, a failure beside one.
       {list,
@@ -2473,11 +2474,45 @@ jobs:
        {each + "bot in .github/workflows/2.yml (failure)\n"},
        {}},
       {list,
-       {{"bot", "success", false, 1}, {"bot", "skipped", false, 2}},
+       {{"bot", "success", false, 1}, {"bot", "skipped", false, -1}},
        red,
        {each + "bot in another app, suite 101 (skipped)\n"},
        {by_name},
        Names{"bot"}},
+      {list,
+       {{"bot", "success", false, 1}, {"bot", "skipped", false, 2}},
+       waits,
+       {each + "docs-only evidence for bot in .github/workflows/2.yml (skipped)\n"},
+       {},
+       Names{"bot"}},
+      // A request that fails is never READY. All attempts are read only for a skip.
+      {"",
+       {{"ci", "success", false, 1}, {"ci", "success", false, 2}},
+       waits,
+       {each + "ci (waiting: ", "HTTP 403"},
+       {},
+       {},
+       false,
+       0,
+       "/actions/runs?"},
+      {"",
+       {{"ci", "success", false, 1}, {"ci", "success", false, 2}},
+       green,
+       {},
+       {each},
+       {},
+       false,
+       0,
+       "filter=all"},
+      {list,
+       {{"bot", "success", false, 1}, {"bot", "skipped", false, 2}},
+       waits,
+       {each + "bot (waiting: ", "HTTP 403"},
+       {},
+       {},
+       false,
+       0,
+       "filter=all"},
       // In one workflow the newer run replaces the older one, also when that was cancelled.
       {"", {{"ci", "success"}, {"ci", "cancelled"}}, green, {}, {each}},
       {"",
@@ -2597,7 +2632,7 @@ jobs:
       // The docs-only option switches off "all" but not the names, and wants its proof.
       {every, {{"ci", "success"}, {"bot", "skipped"}}, red, {"not allowed: bot"}, {}, Names{}},
       {list, {{"ci", "success"}, {"bot", "skipped"}}, green, {"allowed: bot"}, {}, Names{}},
-      {list, {{"bot", "skipped"}}, red, {"not allowed: bot"}, {by_name}, Names{"bot"}},
+      {list, {{"bot", "skipped", false, -1}}, red, {"not allowed: bot"}, {by_name}, Names{"bot"}},
       {list, {{"bot", "skipped"}}, waits, {"no check run yet"}, {}, Names{}, true},
     };
     for (auto const &row : cases) {
@@ -2620,7 +2655,7 @@ jobs:
             : rerun_suite.insert_or_assign({run.name, run.workflow}, 100 + id).first->second;
         auto const json = std::format(
           R"({{"id":{},"app":{{"slug":"{}"}},"check_suite":{{"id":{}}},"name":"{}","status":"{}","conclusion":{}}})",
-          id--, run.workflow < 0 || row.docs_only ? "other" : "github-actions", suite, run.name,
+          id--, run.workflow < 0 ? "other" : "github-actions", suite, run.name,
           run.conclusion.empty() ? "in_progress" : "completed",
           run.conclusion.empty() ? "null" : "\"" + run.conclusion + "\"");
         auto const add = [](std::string &to, std::string const &item) {
@@ -2667,6 +2702,10 @@ jobs:
             R"({"state":"OPEN","url":"https://github.com/o/demo/pull/7","headRefName":"wt/feat","baseRefName":"main","headRefOid":")"
               + head + R"(","mergeCommit":null,"commits":[],"autoMergeRequest":null})",
             "", false};
+        }
+        if (!row.fails.empty() && args.contains(row.fails)) {
+          questions += args.contains("/actions/runs?") ? 1 : 0;
+          return {1, "", "gh: Resource not accessible by integration (HTTP 403)", false};
         }
         if (args.contains("/check-runs")) {
           auto const &list = lists++ == 0 ? latest : later;

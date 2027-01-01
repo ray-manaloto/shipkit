@@ -138,9 +138,9 @@ public:
                                       bool with_replaced = false) const
     -> Result<std::vector<CheckRun>>;
 
-  /// The workflow file of each check suite of a commit. One that cannot be read is missing.
+  /// The workflow file of each check suite of a commit.
   [[nodiscard]] auto fetch_workflow_paths(std::string_view repo, std::string_view head_sha) const
-    -> std::map<std::int64_t, std::string>;
+    -> Result<std::map<std::int64_t, std::string>>;
 
   [[nodiscard]] auto docs_only_verdict(std::string_view repo, std::string_view head_sha,
                                        CheckRun const &check) const -> DocsOnlyVerdict;

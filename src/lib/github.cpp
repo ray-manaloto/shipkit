@@ -1034,19 +1034,23 @@ auto GitHubClient::fetch_check_runs(std::string_view repo, std::string_view head
 }
 
 auto GitHubClient::fetch_workflow_paths(std::string_view repo, std::string_view head_sha) const
-  -> std::map<std::int64_t, std::string> {
+  -> Result<std::map<std::int64_t, std::string>> {
   auto const listed =
     gh_retry({"api", "--paginate", "--slurp",
               "repos/" + std::string(repo)
                 + "/actions/runs?per_page=100&head_sha=" + std::string(head_sha)});
+  if (!listed) {
+    return std::unexpected(listed.error());
+  }
   constexpr glz::opts kOpts{.error_on_unknown_keys = false};
   std::vector<detail::WorkflowRunsPage> pages;
+  if (glz::read<kOpts>(pages, *listed)) {
+    return err(ExitCode::api_unavailable, "invalid JSON from actions/runs");
+  }
   std::map<std::int64_t, std::string> paths;
-  if (listed && !glz::read<kOpts>(pages, *listed)) {
-    for (auto const &page : pages) {
-      for (auto const &run : page.workflow_runs) {
-        paths[run.check_suite_id] = run.path;
-      }
+  for (auto const &page : pages) {
+    for (auto const &run : page.workflow_runs) {
+      paths[run.check_suite_id] = run.path;
     }
   }
   return paths;
