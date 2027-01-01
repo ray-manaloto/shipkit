@@ -1,9 +1,20 @@
 // Moved from toolchains/ci/retry_macos.py (PRs #8 and #10).
 import assert from "node:assert/strict";
+import { setTimeout as sleep } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 
-const MAX_ATTEMPTS = 6;
+const MAX_ATTEMPTS = 48;
 const NO_RUNNER = "The job was not acquired by Runner of type hosted";
 const positive = (id) => Number.isSafeInteger(id) && id > 0;
+
+function attemptLimit(input = "6") {
+  const n = Number(input);
+  assert(
+    positive(n) && n <= MAX_ATTEMPTS && String(n) === input,
+    `max_attempts must be a whole number from 1 to ${MAX_ATTEMPTS}`,
+  );
+  return n;
+}
 
 function names(input) {
   const list = JSON.parse(input || "[]");
@@ -39,22 +50,38 @@ export function unassigned(job, get) {
   );
 }
 
-function canRetry(run, env, get) {
-  const skipped = names(env.SKIPPED);
-  const aggregates = names(env.AGGREGATES);
+class IncompleteList extends Error {}
+class StaleList extends IncompleteList {}
+const emptyList = (items, total) => total === 0 && Array.isArray(items) && items.length === 0;
+
+function checkList(items, total, name, valid) {
+  // Joining two changing pages can silently drop a failed job or a newer run.
+  if (total > 100 || items?.length > 100)
+    throw new Error(`Incomplete ${name}. Refusing more than 100 entries.`);
+  if (
+    !Array.isArray(items) ||
+    !items.length ||
+    items.length !== total ||
+    !items.every((item) => positive(item?.id) && valid(item)) ||
+    new Set(items.map((item) => item.id)).size !== total
+  )
+    throw new IncompleteList(`Incomplete ${name}. Refusing to retry.`);
+}
+
+function attemptJobs(run, get) {
   const { jobs, total_count } = get(
     `actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`,
   );
   // A newer push can cancel a waiting run before GitHub creates its jobs.
-  if (run.conclusion === "cancelled" && jobs.length === 0 && total_count === 0) return false;
-  assert(
-    jobs.length &&
-      jobs.length === total_count &&
-      new Set(jobs.map((job) => job.id)).size === total_count &&
-      jobs.every((job) => positive(job.id) && job.status === "completed"),
-    "Incomplete job list. Refusing to retry.",
-  );
+  if (run.conclusion === "cancelled" && emptyList(jobs, total_count)) return [];
+  checkList(jobs, total_count, "job list", (job) => job.status === "completed");
+  return jobs;
+}
 
+function cancellations(run, env, jobs) {
+  if (!jobs.length) return;
+  const skipped = names(env.SKIPPED);
+  const aggregates = names(env.AGGREGATES);
   for (const name of aggregates) {
     assert(
       jobs.filter((job) => job.name === name).length === 1,
@@ -64,7 +91,7 @@ function canRetry(run, env, get) {
 
   // GitHub reruns all failed jobs and their dependents. An always() gate
   // can fail because a prerequisite got no runner. It cannot justify a retry.
-  let missingRunner = false;
+  const cancelled = [];
   for (const job of jobs) {
     if (job.conclusion === "success") continue;
     if (job.conclusion === "skipped" && skipped.includes(job.name)) continue;
@@ -73,47 +100,51 @@ function canRetry(run, env, get) {
       job.run_attempt !== run.run_attempt ||
       job.head_sha !== run.head_sha
     )
-      return false;
+      return;
     if (job.conclusion === "failure" && aggregates.includes(job.name)) continue;
-    if (!unassigned(job, get)) return false;
-    missingRunner = true;
+    if (job.conclusion !== "cancelled") return;
+    cancelled.push(job);
   }
-  return missingRunner;
+  return cancelled;
 }
 
-function attempts(run, get) {
-  // Separate publications can use the same recipe commit with different
-  // dispatch inputs. Only a newer attempt of this run can supersede it.
-  if (run.event === "workflow_dispatch") return run.run_attempt;
-
+function attempts(run, get, limit) {
   // Reopening a PR can create a fresh run ID with run_attempt=1 on the same
   // commit. Count every attempt of this workflow on that head, even across IDs.
   const { workflow_runs: runs, total_count } = get(
     `actions/workflows/${run.workflow_id}/runs?head_sha=${run.head_sha}&per_page=100`,
   );
-  assert(
-    runs.length === total_count &&
-      new Set(runs.map((r) => r.id)).size === total_count &&
-      runs.every(
-        (r) =>
-          positive(r.id) &&
-          positive(r.run_number) &&
-          positive(r.run_attempt) &&
-          r.workflow_id === run.workflow_id &&
-          r.head_sha === run.head_sha,
+  // A dispatch at its own limit needs no other run to establish exhaustion.
+  const manual = run.event === "workflow_dispatch";
+  if (emptyList(runs, total_count)) {
+    if (manual && run.run_attempt >= limit) return run.run_attempt;
+    throw new StaleList("workflow history is still empty");
+  }
+  checkList(
+    runs,
+    total_count,
+    "workflow history",
+    (r) =>
+      positive(r.run_number) &&
+      positive(r.run_attempt) &&
+      r.workflow_id === run.workflow_id &&
+      r.head_sha === run.head_sha &&
+      [r.head_repository?.full_name, r.head_branch, r.event].every(
+        (value) => typeof value === "string" && value.trim(),
       ),
-    "Incomplete workflow history. Refusing to retry.",
   );
   const same = runs.filter((r) => r.head_repository?.full_name === run.head_repository.full_name);
   const sameTrigger = same.filter(
     (r) => r.head_branch === run.head_branch && r.event === run.event,
   );
   const current = sameTrigger.find((r) => r.id === run.id);
-  if (
-    current?.run_attempt !== run.run_attempt ||
-    sameTrigger.some((r) => r.run_number > current.run_number)
-  )
-    return;
+  const number = current?.run_number ?? run.run_number;
+  if (!manual && sameTrigger.some((r) => r.run_number > number)) return;
+  if (!current || current.run_attempt < run.run_attempt)
+    throw new StaleList("workflow history still lacks this attempt");
+  if (current.run_attempt > run.run_attempt) return;
+  // Publications with different inputs have independent budgets on the same commit.
+  if (manual) return run.run_attempt;
   return same.reduce((sum, r) => sum + r.run_attempt, 0);
 }
 
@@ -157,7 +188,44 @@ export function canRecover(pr, get) {
   );
 }
 
-export function retry(run, env, get, post) {
+// Restart the reads after a partial response. Both lists share 100 seconds.
+// Only list reads can request a wait, so a failed write is never replayed.
+export async function retryWithWaits(run, env, get, post, wait = sleep) {
+  const state = {};
+  for (const delay of [10, 30, 60, 0]) {
+    try {
+      return retry(run, env, get, post, state);
+    } catch (error) {
+      if (!delay && error instanceof StaleList) return skipRestart(run, error.message);
+      if (!(error instanceof IncompleteList) || !delay) throw error;
+      await wait(delay * 1000);
+    }
+  }
+}
+
+function skipRestart(run, reason) {
+  console.log(`Skipping restart for run ${run.id}, attempt ${run.run_attempt} (${reason}).`);
+}
+
+export function retry(run, env, get, post, state = {}) {
+  // A partial final read must not replace the original evidence. Repeat all
+  // four final reads together, without annotation lookups or waits before POST.
+  state.initial ??= inspect(run, env, get, post);
+  if (!state.initial) return;
+  const { jobs, count, limit, pr } = state.initial;
+  const latestJobs = attemptJobs(run, get);
+  if (!latestJobs.length) throw new StaleList("job list is still empty after showing jobs");
+  if (!isDeepStrictEqual(jobs, latestJobs))
+    return skipRestart(run, "job list changed since the first read");
+  const latest = current(run, get, limit);
+  if (!latest) return skipRestart(run, "a newer run, attempt or tip");
+  if (latest.count !== count) return skipRestart(run, "attempt count changed since the first read");
+  if (count >= limit) return { exhausted: true, pr };
+  post(`actions/runs/${run.id}/rerun-failed-jobs`);
+}
+
+function inspect(run, env, get, post) {
+  const limit = attemptLimit(env.MAX_ATTEMPTS);
   const repo = env.GITHUB_REPOSITORY;
   if (
     run.status !== "completed" ||
@@ -183,45 +251,17 @@ export function retry(run, env, get, post) {
     (name) => run.head_branch === "mise/upgrade-" + name,
   );
   const recover = isPr && run.conclusion === "success" && group;
+  let jobs, cancelled;
   if (!recover) {
     if (!["failure", "cancelled"].includes(run.conclusion)) return;
-    if (!canRetry(run, env, get)) return;
+    jobs = structuredClone(attemptJobs(run, get));
+    cancelled = cancellations(run, env, jobs);
+    if (!cancelled?.length) return;
   }
 
-  // Re-read the run and head after classification. Late deliveries, a
-  // concurrent manual retry and a moved/closed PR must all be harmless.
-  const count = attempts(run, get);
-  if (!count) return;
-  const root = `actions/runs/${run.id}`;
-  const live = get(root);
-  if (
-    live.id !== run.id ||
-    live.workflow_id !== run.workflow_id ||
-    live.event !== run.event ||
-    live.head_branch !== run.head_branch ||
-    live.status !== "completed" ||
-    live.run_attempt !== run.run_attempt ||
-    live.conclusion !== run.conclusion ||
-    live.head_sha !== run.head_sha
-  )
-    return;
-  let pr;
-  if (isPr) {
-    if (run.pull_requests.length !== 1 || !positive(run.pull_requests[0].number)) return;
-    pr = get(`pulls/${run.pull_requests[0].number}`);
-    if (
-      pr.number !== run.pull_requests[0].number ||
-      pr.state !== "open" ||
-      pr.head.repo?.full_name !== repo ||
-      pr.head.ref !== run.head_branch ||
-      pr.head.sha !== run.head_sha
-    )
-      return;
-  } else {
-    const branch = get("branches/" + encodeURIComponent(run.head_branch));
-    if (branch.commit.sha !== run.head_sha) return;
-  }
-
+  const initial = current(run, get, limit);
+  if (!initial) return;
+  const { count, pr } = initial;
   if (recover) {
     // Only the existing upgrade workflow can obtain the upgrade App token.
     if (
@@ -239,28 +279,70 @@ export function retry(run, env, get, post) {
     });
     return;
   }
-  if (count >= MAX_ATTEMPTS) return { exhausted: true, pr: pr?.number ?? 0 };
-  post(`${root}/rerun-failed-jobs`);
+
+  // Annotation reads can be slow. Finish them before the final checks.
+  if (!cancelled.every((job) => unassigned(job, get))) return;
+  return { jobs, count, limit, pr: pr?.number ?? 0 };
+}
+
+// Check the newest applicable run, the live attempt and the current tip together.
+function current(run, get, limit) {
+  const count = attempts(run, get, limit);
+  if (!count) return;
+  const live = get(`actions/runs/${run.id}`);
+  if (
+    live.id !== run.id ||
+    live.workflow_id !== run.workflow_id ||
+    live.event !== run.event ||
+    live.head_repository?.full_name !== run.head_repository.full_name ||
+    live.head_branch !== run.head_branch ||
+    live.status !== "completed" ||
+    live.run_attempt !== run.run_attempt ||
+    live.conclusion !== run.conclusion ||
+    live.head_sha !== run.head_sha
+  )
+    return;
+  let pr;
+  if (run.event === "pull_request") {
+    if (run.pull_requests.length !== 1 || !positive(run.pull_requests[0].number)) return;
+    pr = get(`pulls/${run.pull_requests[0].number}`);
+    if (
+      pr.number !== run.pull_requests[0].number ||
+      pr.state !== "open" ||
+      pr.head.repo?.full_name !== run.head_repository.full_name ||
+      pr.head.ref !== run.head_branch ||
+      pr.head.sha !== run.head_sha
+    )
+      return;
+  } else {
+    const branch = get("branches/" + encodeURIComponent(run.head_branch));
+    if (branch.commit.sha !== run.head_sha) return;
+  }
+  return { count, pr };
 }
 
 // The board imports open repository issues. A separate job holds only
 // issues:write, and a redelivered completion can repair a missing comment.
-export function report(run, pr, get, write) {
+export function report(run, pr, get, write, maxAttempts) {
+  const limit = attemptLimit(maxAttempts);
   const scope =
     run.event === "workflow_dispatch"
       ? `run ${run.id}`
       : `workflow ${run.workflow_id}, ${run.head_sha}`;
-  const title = `No hosted runner after ${MAX_ATTEMPTS} attempts (${scope})`;
+  const title = (n) => `No hosted runner after ${n} attempt${n === 1 ? "" : "s"} (${scope})`;
+  // Keep the first issue and its original limit even if the caller changed
+  // the budget between deliveries. Only accept exact titles for this scope.
+  const titles = new Map(Array.from({ length: MAX_ATTEMPTS }, (_, i) => [title(i + 1), i + 1]));
   const url = `https://github.com/${run.head_repository.full_name}/actions/runs/${run.id}`;
   const byActions = (item) => item.user?.id === 41898282;
   const list = (route) => get(route, "--paginate", "--slurp").flat();
   const existing = list("issues?state=all&creator=github-actions%5Bbot%5D&per_page=100").find(
-    (item) => !item.pull_request && byActions(item) && item.title === title,
+    (item) => !item.pull_request && byActions(item) && titles.has(item.title),
   );
   const issue =
     existing ??
     write("issues", {
-      title,
+      title: title(limit),
       body: `[CI run](${url})${pr ? " on #" + pr : ""} could not acquire a hosted runner. Check capacity and the current head before retrying the unassigned jobs manually.`,
     });
   // A manual retry may exhaust the same head again after the issue was
@@ -268,7 +350,8 @@ export function report(run, pr, get, write) {
   if (issue.state === "closed" && Date.parse(run.updated_at) > Date.parse(issue.closed_at))
     write(`issues/${issue.number}`, { state: "open" }, "PATCH");
   if (pr) {
-    const body = `Automatic restarts stopped at the ${MAX_ATTEMPTS}-attempt limit for ${run.head_sha}. See #${issue.number} for the run and next steps.`;
+    const reported = titles.get(existing?.title) ?? limit;
+    const body = `Automatic restarts stopped at the ${reported}-attempt limit for ${run.head_sha}. See #${issue.number} for the run and next steps.`;
     const route = `issues/${pr}/comments`;
     if (!list(route + "?per_page=100").some((c) => byActions(c) && c.body === body))
       write(route, { body });
