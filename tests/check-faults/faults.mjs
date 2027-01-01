@@ -29,7 +29,9 @@ const cases = [
     "asan",
     "more-tests",
     "asan-less",
-    passes(/Left out by the preset: smoke\. .*Weaker options: detect_stack_use_after_return=0/),
+    passes(
+      /Left out by the preset: smoke\. .*detect_stack_use_after_return=0\. Starts no .*: debug-only/,
+    ),
     true,
   ],
   [
@@ -77,8 +79,17 @@ const cases = [
     "none",
     "coverage",
     passes(
-      /^\d+ lines, all covered by 1 test\(s\)\. Can hide .*: hidden\/hidden\.cpp, hidden\/moved\.cpp, hidden\/nodebug\.cpp\. Without a measured line: covered\/types\.hpp$/,
+      /^\d+ lines \(a template line counts once\), all covered by 1 test\(s\)\. Can hide .*: hidden\/hidden\.cpp, hidden\/moved\.cpp, hidden\/nodebug\.cpp\. Without a measured line: covered\/types\.hpp$/,
     ),
+    true,
+    "covered",
+  ],
+  ["coverage", "one-type", "coverage", passes(/^\d+ lines \(a template/), true, "covered"],
+  [
+    "coverage",
+    "no-type",
+    "coverage",
+    /uncovered lines:\n.*covered\.cpp: 1 of \d+/,
     true,
     "covered",
   ],

@@ -3,10 +3,13 @@ import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import {
   accessSync,
+  closeSync,
   constants,
   existsSync,
   mkdtempSync,
+  openSync,
   readFileSync,
+  readSync,
   readdirSync,
   realpathSync,
   rmSync,
@@ -152,10 +155,16 @@ export function testStep(output) {
 }
 
 // All tests of the build folder, also those that the preset leaves out. CTest numbers them in this order.
-const allTests = (build, env) =>
-  JSON.parse(read("ctest", ["--test-dir", build, "--show-only=json-v1"], { env })).tests.map(
-    (test, index) => ({ ...test, number: index + 1 }),
-  );
+function allTests({ build, preset }, env) {
+  const list = (...args) =>
+    JSON.parse(read("ctest", [...args, "--show-only=json-v1"], { env })).tests;
+  // The configuration of the preset decides which tests exist.
+  const config = list("--preset", preset)[0]?.config;
+  return list("--test-dir", build, ...(config ? ["-C", config] : [])).map((test, index) => ({
+    ...test,
+    number: index + 1,
+  }));
+}
 
 // The words of a command as the shell passes them on.
 const wordsOf = (command) =>
@@ -221,7 +230,8 @@ function compiled(build, root) {
   return own;
 }
 
-function instrumented(kind, { build, passed, ran }, env) {
+function instrumented(kind, step, env) {
+  const { build, passed, ran } = step;
   const needed = kind === "asan" ? ["address", "undefined"] : ["thread"];
   const left = new Set();
   for (const { name, command } of compiled(build, realpathSync("."))) {
@@ -230,7 +240,7 @@ function instrumented(kind, { build, passed, ran }, env) {
     if (missing.length) refuse(`${name} was built without ${missing.join(" and ")}`);
     for (const check of off) left.add(check);
   }
-  const tests = allTests(build, env).filter(({ number }) => ran.has(number));
+  const tests = allTests(step, env).filter(({ number }) => ran.has(number));
   const settings = [];
   // A test that was skipped may have run before, so its options count too.
   for (const test of tests) {
@@ -276,7 +286,12 @@ function isOwnProgram(build, file) {
   const real = realpathSync(file);
   if (!inside(realpathSync(build), real) || real.includes(`${sep}vcpkg_installed${sep}`))
     return false;
-  return BINARY.includes(readFileSync(real).subarray(0, 4).toString("hex"));
+  // Every test asks, and a test program can be large.
+  const start = Buffer.alloc(4);
+  const handle = openSync(real);
+  readSync(handle, start);
+  closeSync(handle);
+  return BINARY.includes(start.toString("hex"));
 }
 
 // Would this setting of one test send the reports elsewhere? Adding to the options is fine.
@@ -425,7 +440,8 @@ function coverage(build, sources, scratch, tool, started) {
   writeFileSync(config, "");
   const escaped = (path) => path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const args = ["--config", config, "--root", root, "--gcov-executable", gcov]
-    .concat(["--no-markers", "--exclude-noncode-lines"])
+    // A template line counts once, whatever number of types use it.
+    .concat(["--no-markers", "--exclude-noncode-lines", "--merge-lines"])
     .concat(["--gcov-exclude-directories", ".*/CMakeFiles/[0-9][0-9.]*(/.*)?$"])
     .concat(["--json-summary", summary, "--txt", "-"])
     .concat(folders.flatMap((folder) => ["--filter", `${escaped(realpathSync(folder))}/`]))
@@ -523,7 +539,7 @@ async function checkIn(scratch, env) {
 
   const notes = others.length ? [`Not run: ${others.join(", ")}`] : [];
   const leftOut = () => {
-    const rest = allTests(build, own).filter(({ number }) => !ran.has(number));
+    const rest = allTests(step, own).filter(({ number }) => !ran.has(number));
     if (rest.length)
       notes.push(`Left out by the preset: ${rest.map(({ name }) => name).join(", ")}`);
   };
@@ -534,7 +550,10 @@ async function checkIn(scratch, env) {
     if (early.length) notes.push(`Also counted while building: ${early.join(", ")}`);
     if (macros.length) notes.push(`Can hide code from the coverage: ${macros.join(", ")}`);
     if (unmeasured.length) notes.push(`Without a measured line: ${unmeasured.join(", ")}`);
-    return [`${lines} lines, all covered by ${passed.size} test(s)`, ...notes].join(". ");
+    return [
+      `${lines} lines (a template line counts once), all covered by ${passed.size} test(s)`,
+      ...notes,
+    ].join(". ");
   }
   const { programs, left, spared, elsewhere, settings } = instrumented(kind, step, own);
   settings.push(...reportPaths(step.preset, paths, scratch, own));

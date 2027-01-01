@@ -53,6 +53,10 @@ if(FAULT STREQUAL "prefix-map")
 endif()
 
 enable_testing()
+if(FAULT STREQUAL "more-tests")
+  # It exists only for a preset with this configuration and moves the numbers of all others.
+  add_test(NAME debug-only CONFIGURATIONS Debug COMMAND "${CMAKE_COMMAND}" -E true)
+endif()
 if(NOT FAULT STREQUAL "no-test")
   if(FAULT STREQUAL "argument")
     add_test(NAME faults COMMAND "${CMAKE_COMMAND}" -E echo $<TARGET_FILE:faults>)

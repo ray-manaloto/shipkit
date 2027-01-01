@@ -320,7 +320,6 @@ diff, and the result names the known ways. The check fails when
 
 - cmake, ctest, ninja, node, gcovr or gcovr's Python don't come from the mise lock,
 - the preset is missing, fails or runs no test,
-- no check ran at all, also when each has a reason,
 - a source file of the repository was built without the sanitizer (`asan` needs
   both address and undefined), or no passed test starts an instrumented program
   itself, a script around it does not count,
@@ -329,7 +328,7 @@ diff, and the result names the known ways. The check fails when
 - a sanitizer gets an option that could hide a finding, such as `report_bugs=0`.
   Known harmless options pass, and those that make it less strict are named in the result,
 - a line is uncovered, or a source file was not built with coverage or has no
-  measured line.
+  measured line. A template line counts once, whatever number of types use it.
 
 The output `refusal` holds the reason, `result` the folder with the result of a pass.
 The result names what it could not check:
@@ -347,8 +346,11 @@ What a preset needs:
 
 - the generator `Ninja`, one test step whose output is not hidden by `quiet` or
   `debug`, and for coverage no unity build,
+- test programs inside its build folder, and no test that prints a line like
+  `file:3: runtime error:`, which is how UBSan reports,
 - for coverage, the gcov tool in the cache variable `COVERAGE_COMMAND`, a new build
-  folder and an empty `CMAKE_CXX_COMPILER_LAUNCHER`,
+  folder, an empty `CMAKE_CXX_COMPILER_LAUNCHER` and every folder of the input
+  `sources` (default `src include`),
 - `$penv{ASAN_OPTIONS}` at the end of its own `ASAN_OPTIONS`, and the same for
   `UBSAN_OPTIONS` and `TSAN_OPTIONS`.
 

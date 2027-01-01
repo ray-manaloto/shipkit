@@ -66,6 +66,7 @@
     {
       "name": "asan-less",
       "configurePreset": "asan",
+      "configuration": "Debug",
       "environment": {
         "ASAN_OPTIONS": "detect_stack_use_after_return=0:$penv{ASAN_OPTIONS}"
       },
