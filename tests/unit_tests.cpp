@@ -6099,6 +6099,7 @@ jobs:
     ScopedEnv root("SHIPKIT_WORKTREE_ROOT", (tmp.path / "work").string());
     auto const main_repo = tmp.path / "repo";
     std::string failing; // A Git command that fails.
+    int failure = 128; // Its exit code.
     fs::path vanishing; // A file that goes before Git compares it.
     MockRunner runner;
     runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
@@ -6109,7 +6110,7 @@ jobs:
         return {0, "1 0 S init\n", "", false};
       }
       if (!failing.empty() && std::ranges::contains(spec.argv, failing)) {
-        return {128, "", "fatal: not today", false};
+        return {failure, "", "fatal: not today", false};
       }
       if (!vanishing.empty() && std::ranges::contains(spec.argv, std::string("--index-info"))) {
         fs::remove(std::exchange(vanishing, {}));
@@ -6150,9 +6151,12 @@ jobs:
              {"ignore stat", " marked: a.txt. "},
              {"split index", " marked: a.txt. "},
              {"no list", "git ls-files"},
-             {"no index", "cannot look for hidden edits in "},
-             {"no answer", "cannot look for hidden edits in "},
-             {"no refresh", " marked:  , -b, a.txt and 4 more. "},
+             {"hook", " marked: a.txt. "},
+             {"no index", "topic: fatal: not today"},
+             {"no refresh", "topic: fatal: not today"},
+             {"no answer", "topic: fatal: not today"},
+             // diff-files prints an error for a file and succeeds.
+             {"not looked at", "topic: fatal: not today"},
              {"plans", ".planning/plan-topic with "},
            }) {
         auto const label = std::string(mode) + " " + mark;
@@ -6161,7 +6165,7 @@ jobs:
         if (mode == "ignore stat") {
           (void)git(main_repo, {"config", "core.ignoreStat", "true"});
         } else if (mode == "split index") {
-          (void)git(where, {"update-index", "--split-index"});
+          (void)git(main_repo, {"config", "core.splitIndex", "true"});
         }
         auto marked = names;
         marked.insert(marked.end(), {"link", ".planning/plan-topic/notes.md"});
@@ -6194,7 +6198,7 @@ jobs:
           }
         } else if (mode == "plans") {
           write_file(where / ".planning" / "plan-topic" / "notes.md", "only copy");
-        } else if (mode != "unedited" && mode != "no refresh") {
+        } else if (mode != "unedited") {
           write_file(file, "only copy");
         }
         if (mode == "vanishing") {
@@ -6205,16 +6209,24 @@ jobs:
         auto const before = snapshot(where);
         auto const git_before = snapshot(admin);
 
-        failing = mode == "no list"      ? "ls-files"
-                  : mode == "no index"   ? "--index-info"
-                  : mode == "no answer"  ? "diff-files"
-                  : mode == "no refresh" ? "--refresh"
-                                         : "";
+        failing = mode == "no list"                                ? "ls-files"
+                  : mode == "no index"                             ? "--index-info"
+                  : mode == "no refresh"                           ? "--refresh"
+                  : mode == "no answer" || mode == "not looked at" ? "diff-files"
+                                                                   : "";
+        failure = mode == "not looked at" ? 0 : 128;
+        // Git runs this hook whenever it writes an index.
+        auto const hook = main_repo / ".git" / "hooks" / "post-index-change";
+        if (mode == "hook") {
+          write_script(hook, "touch '" + (tmp.path / "hook-ran").string() + "'\n");
+        }
         bool const forced = mode == "forced";
         std::ostringstream out;
         auto const result =
           shipkit::run_worktree_rm(runner, {"topic", forced, false, main_repo}, out);
         failing.clear();
+        fs::remove(hook);
+        expect(!fs::exists(tmp.path / "hook-ran")) << label;
         std::string const message = result ? "" : result.error().message;
         if (refusal.empty()) {
           expect(result && result->removed_worktree && !fs::exists(where)) << label << message;
@@ -6229,6 +6241,8 @@ jobs:
         }
         if (mode == "ignore stat") {
           (void)git(main_repo, {"config", "--unset", "core.ignoreStat"});
+        } else if (mode == "split index") {
+          (void)git(main_repo, {"config", "--unset", "core.splitIndex"});
         }
       }
     }

@@ -835,23 +835,23 @@ auto check_hidden_edits(GitClient const &git, std::filesystem::path const &root,
     return err(ExitCode::refused,
                "cannot look for hidden edits: " + (ec ? ec.message() : folder.ready().error()));
   }
-  auto ask = [&](std::vector<std::string> const &args, std::string const &input) {
-    // ignoreStat would set the mark again, and the other two can write to the Git folder.
-    std::vector<std::string> all{"-c", "core.ignoreStat=false", "-c", "core.fsmonitor=false",
-                                 "-c", "core.splitIndex=false"};
+  ProcessResult edited;
+  for (auto const &args : std::initializer_list<std::vector<std::string>>{
+         {"update-index", "-z", "--index-info"},
+         {"update-index", "-q", "--refresh"}, // With -q, a file that differs is no failure.
+         // Without -z, Git quotes unusual names, so that each one is a line that can be printed.
+         {"diff-files", "--name-only"}}) {
+    // ignoreStat would set the mark again. The others can run a hook or write to the Git folder.
+    std::vector<std::string> all{"-c", "core.ignoreStat=false", "-c", "core.hooksPath=/dev/null",
+                                 "-c", "core.fsmonitor=false",  "-c", "core.splitIndex=false"};
     all.insert(all.end(), args.begin(), args.end());
-    return git.run_raw(std::move(all), input, root,
-                       {{"GIT_INDEX_FILE", (folder.path() / "index").string()}});
-  };
-  auto const filled = ask({"update-index", "-z", "--index-info"}, entries);
-  // This fails when a file differs. What it could not compare counts as an edit below.
-  (void)ask({"update-index", "-q", "--refresh"}, {});
-  // Without -z, Git quotes unusual names, so that each one is a line that can be printed.
-  auto const edited = ask({"diff-files", "--name-only"}, {});
-  if (filled.exit_code != 0 || edited.exit_code != 0) {
-    auto const &why = filled.exit_code != 0 ? filled : edited;
-    return err(ExitCode::refused, "cannot look for hidden edits in " + root.string() + ": "
-                                    + util::truncate_for_error(why.stderr_str));
+    edited = git.run_raw(std::move(all), args.back() == "--index-info" ? entries : "", root,
+                         {{"GIT_INDEX_FILE", (folder.path() / "index").string()}});
+    // diff-files leaves out a file that it cannot look at, and only prints why.
+    if (edited.exit_code != 0 || (args.front() == "diff-files" && !edited.stderr_str.empty())) {
+      return err(ExitCode::refused, "cannot look for hidden edits in " + root.string() + ": "
+                                      + util::truncate_for_error(edited.stderr_str));
+    }
   }
   if (edited.stdout_str.empty()) {
     return {};
