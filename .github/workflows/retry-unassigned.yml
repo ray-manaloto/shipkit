@@ -8,6 +8,10 @@ on:
         description: Expected workflow filename under .github/workflows
         type: string
         default: ci.yml
+      max_attempts:
+        description: Total attempts including the first run (whole number from 1 to 48)
+        type: number
+        default: 6
       allow_dispatch:
         description: Also check manual dispatches on their unchanged branch
         type: boolean
@@ -56,7 +60,6 @@ jobs:
       contents: read # Read the live branch tip.
       pull-requests: read # Verify the open PR and its head.
     outputs:
-      exhausted: ${{ steps.retry.outputs.exhausted }}
       pr: ${{ steps.retry.outputs.pr }}
     steps:
       - name: Inspect the run without checking out its code
@@ -64,6 +67,7 @@ jobs:
         uses: $/.github/actions/retry-unassigned
         env:
           GH_TOKEN: ${{ github.token }}
+          MAX_ATTEMPTS: ${{ inputs.max_attempts }}
           WORKFLOW: ${{ inputs.workflow }}
           ALLOW_DISPATCH: ${{ inputs.allow_dispatch }}
           SKIPPED: ${{ inputs.skipped }}
@@ -74,7 +78,7 @@ jobs:
   report:
     name: Track an exhausted head
     needs: retry
-    if: ${{ needs.retry.outputs.exhausted == 'true' }}
+    if: ${{ needs.retry.result == 'success' && needs.retry.outputs.pr != '' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
@@ -84,4 +88,5 @@ jobs:
         uses: $/.github/actions/retry-unassigned
         env:
           GH_TOKEN: ${{ github.token }}
+          MAX_ATTEMPTS: ${{ inputs.max_attempts }}
           REPORT_PR: ${{ needs.retry.outputs.pr }}
