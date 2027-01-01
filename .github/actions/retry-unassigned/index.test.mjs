@@ -389,6 +389,28 @@ test("a manual restart or changed repository on the live run stops a PR or dispa
   }
 });
 
+test("a skipped restart logs the run, attempt and reason once without waiting or writing", async (t) => {
+  const log = t.mock.method(console, "log", () => {});
+  for (const [change, reason] of [
+    [(f) => f.attempt.jobs[0].id++, "job list changed since the first read"],
+    [(f) => f.history[1].run_attempt++, "attempt count changed since the first read"],
+    [(f) => f.live.run_attempt++, "a newer run, attempt or tip"],
+  ]) {
+    const f = fixture();
+    log.mock.resetCalls();
+    const { check, waits } = replay(f, (page, path) => {
+      if (path.endsWith("/annotations")) change(f);
+    });
+    assert.equal(await check(), undefined);
+    assert.deepEqual(waits, []);
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(
+      log.mock.calls.map((call) => call.arguments),
+      [[`Skipping restart for run ${f.run.id}, attempt ${f.run.run_attempt} (${reason}).`]],
+    );
+  }
+});
+
 test("a job that changes after classification vetoes both retry and reporting", async () => {
   for (const limit of ["1", "6"]) {
     for (const change of [

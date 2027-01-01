@@ -195,14 +195,21 @@ export async function retryWithWaits(run, env, get, post, wait = sleep) {
   }
 }
 
+function skipRestart(run, reason) {
+  console.log(`Skipping restart for run ${run.id}, attempt ${run.run_attempt} (${reason}).`);
+}
+
 export function retry(run, env, get, post, state = {}) {
   // A partial final read must not replace the original evidence. Repeat all
   // four final reads together, without annotation lookups or waits before POST.
   state.initial ??= inspect(run, env, get, post);
   if (!state.initial) return;
   const { jobs, count, limit, pr } = state.initial;
-  if (!isDeepStrictEqual(jobs, attemptJobs(run, get))) return;
-  if (current(run, get, limit)?.count !== count) return;
+  if (!isDeepStrictEqual(jobs, attemptJobs(run, get)))
+    return skipRestart(run, "job list changed since the first read");
+  const latest = current(run, get, limit);
+  if (!latest) return skipRestart(run, "a newer run, attempt or tip");
+  if (latest.count !== count) return skipRestart(run, "attempt count changed since the first read");
   if (count >= limit) return { exhausted: true, pr };
   post(`actions/runs/${run.id}/rerun-failed-jobs`);
 }
