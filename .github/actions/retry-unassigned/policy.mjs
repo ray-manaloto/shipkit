@@ -1,6 +1,7 @@
 // Moved from toolchains/ci/retry_macos.py (PRs #8 and #10).
 import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 
 const MAX_ATTEMPTS = 48;
 const NO_RUNNER = "The job was not acquired by Runner of type hosted";
@@ -76,8 +77,8 @@ function attemptJobs(run, get) {
   return jobs;
 }
 
-function canRetry(run, env, get, jobs) {
-  if (!jobs.length) return false;
+function cancellations(run, env, jobs) {
+  if (!jobs.length) return;
   const skipped = names(env.SKIPPED);
   const aggregates = names(env.AGGREGATES);
   for (const name of aggregates) {
@@ -89,7 +90,7 @@ function canRetry(run, env, get, jobs) {
 
   // GitHub reruns all failed jobs and their dependents. An always() gate
   // can fail because a prerequisite got no runner. It cannot justify a retry.
-  let missingRunner = false;
+  const cancelled = [];
   for (const job of jobs) {
     if (job.conclusion === "success") continue;
     if (job.conclusion === "skipped" && skipped.includes(job.name)) continue;
@@ -98,12 +99,12 @@ function canRetry(run, env, get, jobs) {
       job.run_attempt !== run.run_attempt ||
       job.head_sha !== run.head_sha
     )
-      return false;
+      return;
     if (job.conclusion === "failure" && aggregates.includes(job.name)) continue;
-    if (!unassigned(job, get)) return false;
-    missingRunner = true;
+    if (job.conclusion !== "cancelled") return;
+    cancelled.push(job);
   }
-  return missingRunner;
+  return cancelled;
 }
 
 function attempts(run, get, limit) {
@@ -183,9 +184,10 @@ export function canRecover(pr, get) {
 // Restart the reads after a partial response. Both lists share 100 seconds.
 // Only checkList can request a wait, so a failed write is never replayed.
 export async function retryWithWaits(run, env, get, post, wait = sleep) {
+  const state = {};
   for (const delay of [10, 30, 60, 0]) {
     try {
-      return retry(run, env, get, post);
+      return retry(run, env, get, post, state);
     } catch (error) {
       if (!(error instanceof IncompleteList) || !delay) throw error;
       await wait(delay * 1000);
@@ -193,7 +195,19 @@ export async function retryWithWaits(run, env, get, post, wait = sleep) {
   }
 }
 
-export function retry(run, env, get, post) {
+export function retry(run, env, get, post, state = {}) {
+  // A partial final read must not replace the original evidence. Repeat all
+  // four final reads together, without annotation lookups or waits before POST.
+  state.initial ??= inspect(run, env, get, post);
+  if (!state.initial) return;
+  const { jobs, count, limit, pr } = state.initial;
+  if (!isDeepStrictEqual(jobs, attemptJobs(run, get))) return;
+  if (current(run, get, limit)?.count !== count) return;
+  if (count >= limit) return { exhausted: true, pr };
+  post(`actions/runs/${run.id}/rerun-failed-jobs`);
+}
+
+function inspect(run, env, get, post) {
   const limit = attemptLimit(env.MAX_ATTEMPTS);
   const repo = env.GITHUB_REPOSITORY;
   if (
@@ -220,45 +234,17 @@ export function retry(run, env, get, post) {
     (name) => run.head_branch === "mise/upgrade-" + name,
   );
   const recover = isPr && run.conclusion === "success" && group;
+  let jobs, cancelled;
   if (!recover) {
     if (!["failure", "cancelled"].includes(run.conclusion)) return;
-    if (!canRetry(run, env, get, attemptJobs(run, get))) return;
+    jobs = structuredClone(attemptJobs(run, get));
+    cancelled = cancellations(run, env, jobs);
+    if (!cancelled?.length) return;
   }
 
-  // Re-read the run and head after classification. Late deliveries, a
-  // concurrent manual retry and a moved/closed PR must all be harmless.
-  const count = attempts(run, get, limit);
-  if (!count) return;
-  const root = `actions/runs/${run.id}`;
-  const live = get(root);
-  if (
-    live.id !== run.id ||
-    live.workflow_id !== run.workflow_id ||
-    live.event !== run.event ||
-    live.head_branch !== run.head_branch ||
-    live.status !== "completed" ||
-    live.run_attempt !== run.run_attempt ||
-    live.conclusion !== run.conclusion ||
-    live.head_sha !== run.head_sha
-  )
-    return;
-  let pr;
-  if (isPr) {
-    if (run.pull_requests.length !== 1 || !positive(run.pull_requests[0].number)) return;
-    pr = get(`pulls/${run.pull_requests[0].number}`);
-    if (
-      pr.number !== run.pull_requests[0].number ||
-      pr.state !== "open" ||
-      pr.head.repo?.full_name !== repo ||
-      pr.head.ref !== run.head_branch ||
-      pr.head.sha !== run.head_sha
-    )
-      return;
-  } else {
-    const branch = get("branches/" + encodeURIComponent(run.head_branch));
-    if (branch.commit.sha !== run.head_sha) return;
-  }
-
+  const initial = current(run, get, limit);
+  if (!initial) return;
+  const { count, pr } = initial;
   if (recover) {
     // Only the existing upgrade workflow can obtain the upgrade App token.
     if (
@@ -276,8 +262,46 @@ export function retry(run, env, get, post) {
     });
     return;
   }
-  if (count >= limit) return { exhausted: true, pr: pr?.number ?? 0 };
-  post(`${root}/rerun-failed-jobs`);
+
+  // Annotation reads can be slow. Finish them before the final checks.
+  if (!cancelled.every((job) => unassigned(job, get))) return;
+  return { jobs, count, limit, pr: pr?.number ?? 0 };
+}
+
+// Check the newest applicable run, the live attempt and the current tip together.
+function current(run, get, limit) {
+  const count = attempts(run, get, limit);
+  if (!count) return;
+  const live = get(`actions/runs/${run.id}`);
+  if (
+    live.id !== run.id ||
+    live.workflow_id !== run.workflow_id ||
+    live.event !== run.event ||
+    live.head_repository?.full_name !== run.head_repository.full_name ||
+    live.head_branch !== run.head_branch ||
+    live.status !== "completed" ||
+    live.run_attempt !== run.run_attempt ||
+    live.conclusion !== run.conclusion ||
+    live.head_sha !== run.head_sha
+  )
+    return;
+  let pr;
+  if (run.event === "pull_request") {
+    if (run.pull_requests.length !== 1 || !positive(run.pull_requests[0].number)) return;
+    pr = get(`pulls/${run.pull_requests[0].number}`);
+    if (
+      pr.number !== run.pull_requests[0].number ||
+      pr.state !== "open" ||
+      pr.head.repo?.full_name !== run.head_repository.full_name ||
+      pr.head.ref !== run.head_branch ||
+      pr.head.sha !== run.head_sha
+    )
+      return;
+  } else {
+    const branch = get("branches/" + encodeURIComponent(run.head_branch));
+    if (branch.commit.sha !== run.head_sha) return;
+  }
+  return { count, pr };
 }
 
 // The board imports open repository issues. A separate job holds only

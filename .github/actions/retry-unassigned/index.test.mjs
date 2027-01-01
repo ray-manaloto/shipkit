@@ -334,6 +334,144 @@ test("different hosted labels on PRs and the current main branch", () => {
   f.check();
 });
 
+function mainPush() {
+  const f = fixture();
+  f.run.event = f.live.event = "push";
+  f.run.head_branch = f.live.head_branch = "main";
+  return f;
+}
+
+test("the final reads see a new PR head, a closed PR or a moved branch", async () => {
+  for (const make of [fixture, mainPush, () => publication(1)]) {
+    const f = make();
+    let tips = 0;
+    const { check } = replay(f, (page, path) => {
+      if (!path.startsWith("pulls/") && !path.startsWith("branches/")) return;
+      if (++tips === 2) (page.head ?? page.commit).sha = "b".repeat(40);
+    });
+    assert.equal(await check(), undefined);
+    assert.deepEqual(f.writes, []);
+    assert.equal(tips, 2);
+  }
+  const f = fixture();
+  const { check } = replay(f, (page, path) => {
+    if (path.startsWith("pulls/")) f.pull.state = "closed";
+  });
+  assert.equal(await check(), undefined);
+  assert.deepEqual(f.writes, []);
+});
+
+test("a newer run or changed attempt count during classification prevents a restart", async () => {
+  for (const change of [
+    (f) => f.history.push(f.newer),
+    (f) => f.history[0].run_attempt++,
+    (f) => f.history[1].run_attempt++,
+  ]) {
+    const f = fixture();
+    const { check } = replay(f, (page, path) => {
+      if (path.endsWith("/annotations")) change(f);
+    });
+    assert.equal(await check(), undefined);
+    assert.deepEqual(f.writes, []);
+  }
+});
+
+test("a manual restart or changed repository on the live run stops a PR or dispatch", async () => {
+  for (const make of [fixture, () => publication(1)]) {
+    for (const change of [{ run_attempt: 2 }, { head_repository: { full_name: "fork/tools" } }]) {
+      const f = make();
+      const { check } = replay(f, (page, path) => {
+        if (path === `actions/runs/${f.run.id}`) Object.assign(f.live, change);
+      });
+      assert.equal(await check(), undefined);
+      assert.deepEqual(f.writes, []);
+    }
+  }
+});
+
+test("a job that changes after classification vetoes both retry and reporting", async () => {
+  for (const limit of ["1", "6"]) {
+    for (const change of [
+      (f) => (f.attempt.jobs[1].conclusion = "failure"),
+      (f) => f.job.steps.push({ name: "Set up job" }),
+      (f) => f.attempt.jobs[1].id++,
+    ]) {
+      const f = caller("macos", ["tests"]);
+      f.env.MAX_ATTEMPTS = limit;
+      const { check } = replay(f, (page, path) => {
+        if (path.endsWith("/annotations")) change(f);
+      });
+      assert.equal(await check(), undefined);
+      assert.deepEqual(f.writes, []);
+    }
+  }
+});
+
+test("an incomplete final list uses only the remaining waits and cannot authorize a write", async () => {
+  for (const key of ["jobs", "workflow_runs"]) {
+    const f = fixture();
+    let classified = false;
+    const { check, waits } = replay(f, (page, path, elapsed) => {
+      if (path.endsWith("/annotations")) classified = true;
+      if (page.jobs && !elapsed.length) page.total_count++;
+      if (classified && page[key]) page.total_count++;
+    });
+    await assert.rejects(check, /Incomplete/);
+    assert.deepEqual(waits, [10000, 30000, 60000]);
+    assert.deepEqual(f.writes, []);
+  }
+});
+
+test("a wait on the last read preserves the original jobs and count", async () => {
+  for (const change of [
+    (f) => f.attempt.jobs[1].id++,
+    (f) => f.history[1].run_attempt++,
+    (f) => (f.pull.head.sha = "c".repeat(40)),
+    undefined,
+  ]) {
+    const f = caller("macos", ["tests"]);
+    let historyReads = 0;
+    const { check, waits, reads } = replay(f, (page) => {
+      if (page.workflow_runs && ++historyReads === 2) {
+        page.total_count++;
+        change?.(f);
+      }
+    });
+    assert.equal(await check(), undefined);
+    assert.deepEqual(waits, [10000]);
+    assert.deepEqual(f.writes, change ? [] : [[`actions/runs/${f.run.id}/rerun-failed-jobs`]]);
+    assert.equal(reads.filter((path) => path.endsWith("/annotations")).length, 1);
+  }
+});
+
+test("only complete jobs, history, live attempt and head reads immediately precede the POST", () => {
+  for (const make of [fixture, mainPush, () => publication(1)]) {
+    const f = make();
+    const calls = [];
+    const get = (path) => {
+      calls.push(path);
+      return f.get(path);
+    };
+    retry(f.run, f.env, get, (path) => calls.push(path));
+    const root = `actions/runs/${f.run.id}`;
+    const jobs = `${root}/attempts/1/jobs?per_page=100`;
+    const history = `actions/workflows/${f.run.workflow_id}/runs?head_sha=${f.run.head_sha}&per_page=100`;
+    const tip = f.run.event === "pull_request" ? "pulls/66" : "branches/main";
+    assert.deepEqual(calls, [
+      jobs,
+      history,
+      root,
+      tip,
+      `check-runs/${f.job.id}/annotations`,
+      jobs,
+      history,
+      root,
+      tip,
+      `${root}/rerun-failed-jobs`,
+    ]);
+  }
+});
+
 test("last allowed retry, then report after six attempts across run IDs", () => {
   for (const prior of [0, 1, 2]) {
     const f = fixture();
