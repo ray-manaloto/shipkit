@@ -4,11 +4,18 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
 import tempfile
 import time
+
+
+def no_report(text):
+    """An expected failure must not be one of a sanitizer."""
+    assert not re.search("Sanitizer|runtime error:", text), text
+    return text
 
 
 def check(root, shipkit, hc, compiler):
@@ -26,6 +33,7 @@ def check(root, shipkit, hc, compiler):
         "PLAN_ID": "fixture",
         "GIT_CONFIG_NOSYSTEM": "1",
     }
+    env |= {name: value for name, value in os.environ.items() if name.endswith("SAN_OPTIONS")}
     (root / "runtime").mkdir(mode=0o700)
 
     def run(*args, cwd=root):
@@ -54,6 +62,7 @@ def check(root, shipkit, hc, compiler):
         capture_output=True, text=True, timeout=10,
     )
     assert invalid.returncode == 3
+    no_report(invalid.stderr)
     refusal = json.loads(invalid.stdout)
     assert refusal["ok"] is False and refusal["exit_code"] == 3 and "GH_HOST" in refusal["error"]
     sha = run("git", "rev-parse", "HEAD", cwd=topic)
@@ -69,7 +78,7 @@ def check(root, shipkit, hc, compiler):
                 [shipkit, "pr", "land", "--print-self-tab"],
                 cwd=topic, env=env, capture_output=True, text=True, timeout=30,
             )
-            assert blocked.returncode and f"(PID {occupant.pid})" in blocked.stderr, blocked
+            assert blocked.returncode and f"(PID {occupant.pid})" in no_report(blocked.stderr), blocked
         finally:
             occupant.terminate()
             occupant.wait(timeout=5)
@@ -164,6 +173,7 @@ case "$1 $2" in""",
             assert "shipkit-land.lock" in said, said
             waiting.send_signal(signal.SIGTERM)
             assert waiting.wait(timeout=10) == 128 + signal.SIGTERM, waiting
+            no_report(said + waiting.stdout.read())
         assert topic.is_dir()
     usable.unlink()
     # The same caller must survive denied authentication and use the refreshed
@@ -224,6 +234,8 @@ touch "$2/resumed"
             ):
                 break
             time.sleep(0.1)
+        for log in root.glob("*.log"):
+            no_report(log.read_text())
         rejected_env = (root / "invalid-env.log").read_text()
         assert "refused unverified Herdr handoff" in rejected_env and "fixture-proxy" not in rejected_env
         rejected = (root / "invalid-host.log").read_text()
