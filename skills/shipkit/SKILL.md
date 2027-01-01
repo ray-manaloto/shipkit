@@ -28,7 +28,7 @@ All commands accept `--json` for structured output.
 
 | Command | Purpose | Key Flags |
 |---|---|---|
-| `shipkit worktree new <slug>` | Create `<root>/<repo>/<slug>` (root from `--root`, `$SHIPKIT_WORKTREE_ROOT` or `.shipkit.toml` `[worktree] root`; else sibling `<repo>-<slug>`) on `wt/<slug>` with a `PLAN_ID` that no saved plan has | `--base <ref>`, `--issue <n>`, `--root <dir>` |
+| `shipkit worktree new <slug>` | Create `<root>/<repo>/<slug>` (root from `--root`, `$SHIPKIT_WORKTREE_ROOT` or `.shipkit.toml` `[worktree] root`; refuses without one) on `wt/<slug>` with a `PLAN_ID` that no saved plan has | `--base <ref>`, `--issue <n>`, `--root <dir>` |
 | `shipkit worktree rm <slug>` | Remove the worktree git lists on `wt/<slug>` (any layout), keep `.planning` (also with `--force`) and delete the branch | `--force`, `--force-live-tabs` |
 | `shipkit worktree audit` | Classify branches/worktrees, list stashes, show the age of uncommitted changes (`dirty_age_days`, missing = unknown). `--doctor` always exits 0 and reads neither | `--repo <dir>`, `--base <ref>`, `--prune-merged`, `--doctor`, `--stale-days <d>` |
 | `shipkit pr ship` | Local gates, push, open/view PR, event wait, bot sweep, READY line | `--title <t>`, `--body-file <f>`, `--skip-local-gates`, `--wait-timeout <d>`, `--max-waits <n>`, `--required <csv>`, `--allow-skipped`, `--allow-docs-only-skips <name>` (repeatable), `--base <ref>` |
@@ -107,12 +107,12 @@ land_post = "mise run -q pr:land:post"
 worktree_post = "mise run -q worktree:new:post"
 
 [worktree]
-root = "~/dev/worktrees" # optional; `--root` and `$SHIPKIT_WORKTREE_ROOT` take precedence
+root = "~/dev/worktrees" # `--root` and `$SHIPKIT_WORKTREE_ROOT` take precedence
 ```
 
 - `ship:gates` receives `SHIPKIT_REPO`, `SHIPKIT_BRANCH`, `SHIPKIT_BASE`, `SHIPKIT_HEAD`,
   and (when provided) `SHIPKIT_PR_TITLE` and `SHIPKIT_PR_BODY_FILE`.
-- `[worktree] root` places new worktrees at `<root>/<repo>/<slug>` (see the README, "Worktree location"). Unset keeps the sibling `<repo>-<slug>` path; older sibling and `<repo>.worktrees/<slug>` worktrees stay recognised.
+- `[worktree] root` places new worktrees at `<root>/<repo>/<slug>` (see the README, "Worktree location"). Without a root, `worktree new` refuses: set one, or pass `--root <dir>` for a trial. Older worktrees at the sibling `<repo>-<slug>` path stay recognised, and with a root also those at `<repo>.worktrees/<slug>`.
 - `land:post` runs in the fast-forwarded main checkout with `VIRTUAL_ENV`, `DOTFILES_DOCTOR_SCOPE`,
   `MISE_PROJECT_ROOT`, and `MISE_CONFIG_ROOT` unset (warn-only).
   `pr land` holds the landing lock `<git-common-dir>/shipkit-land.lock` through this hook, so the hook must not wait for it.

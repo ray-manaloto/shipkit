@@ -3021,6 +3021,7 @@ jobs:
 
   "pr land cleans up only the verified squash head"_test = [] {
     TempDir tmp("shipkit-squash");
+    ScopedEnv no_root("SHIPKIT_WORKTREE_ROOT", std::nullopt);
     ScopedEnv git_no_sys("GIT_CONFIG_NOSYSTEM", "1");
     ScopedEnv git_no_glob("GIT_CONFIG_GLOBAL", "/dev/null");
     ScopedEnv xdg("XDG_STATE_HOME", (tmp.path / "state").string());
@@ -3097,7 +3098,7 @@ jobs:
       bool const new_owner = mode == "recreated" || mode == "restore collision";
       auto const root = tmp.path / mode;
       auto const local = root / "local";
-      auto const topic = root / "topic";
+      auto const topic = root / "local-feat"; // Where shipkit put worktrees without a root.
       auto const other = root / "other";
       auto const plan = std::filesystem::path(".planning/plan-feat/task_plan.md");
       auto const ref = "refs/heads/wt/feat";
@@ -3364,10 +3365,10 @@ jobs:
         }
         // The refusals about plans name the entry and the way on, because the merge is done.
         auto const named = mode == "loose file"              ? ".planning/notes.md"
-                           : mode.ends_with(" planning")     ? "topic/.planning: is a link"
+                           : mode.ends_with(" planning")     ? "local-feat/.planning: is a link"
                            : mode == "unknown tracked files" ? "which files in .planning Git tracks"
                            : mode == "loose link"            ? ".planning/current.md"
-                           : mode == "planning is a file"    ? "topic/.planning"
+                           : mode == "planning is a file"    ? "local-feat/.planning"
                            : mode == "second plan differs"   ? ".planning/plan-second/notes.md"
                            : mode == "lock file"             ? "index.lock"
                            : mode == "merge with a stash"    ? "(MERGE_HEAD)"
@@ -5873,6 +5874,20 @@ jobs:
                   == shipkit::util::normalize_path(new2)
              && r2->removed_worktree && r2->deleted_branch);
       expect(!fs::exists(sib2) && !fs::exists(new2));
+
+      // Without a root, worktrees beside the checkout are still removed and pruned.
+      auto sib3 = main_repo.parent_path() / "repo-sib3";
+      auto sib4 = main_repo.parent_path() / "repo-sib4";
+      (void)git_cmd(runner, main_repo, {"worktree", "add", "-q", "-b", "wt/sib3", sib3.string()});
+      auto r3 = shipkit::run_worktree_rm(runner, {"sib3", false, false, main_repo}, out);
+      expect(r3.has_value() && !fs::exists(sib3)) << (r3 ? "" : r3.error().message);
+      add_merged("sib4", sib4);
+      write_file(tmp.path / "state" / "agy-learn" / "reviews.jsonl", reviews);
+      (void)git_cmd(runner, main_repo, {"merge", "-q", "--no-ff", "-m", "merge sib4", "wt/sib4"});
+      (void)git_cmd(runner, main_repo, {"push", "-q", "origin", "main"});
+      auto pruned = shipkit::run_worktree_audit(runner, {main_repo, std::nullopt, true, false, 3.0},
+                                                out, err_out);
+      expect(pruned.has_value() && !fs::exists(sib4)) << (pruned ? "" : pruned.error().message);
     }
   };
 
@@ -6624,6 +6639,28 @@ if [ "$1" = intruder ]; then touch .planning/day-main/file; echo "tool failed" >
       expect(read(saved / id / "worktree-evidence.json").contains(id)) << id;
     }
 
+    // Without a root nothing is created, also when the variable is blank.
+    auto const before = git_cmd(runner, repo, {"for-each-ref"});
+    auto entries = [&] { return std::distance(fs::directory_iterator(base), {}); };
+    auto const beside = entries();
+    for (auto const &unset : std::vector<std::optional<std::string>>{std::nullopt, " "}) {
+      ScopedEnv no_root("SHIPKIT_WORKTREE_ROOT", unset);
+      auto const res = create("rootless");
+      expect(!res && res.error().code == shipkit::ExitCode::refused);
+      for (auto const *way : {"--root <dir>", "SHIPKIT_WORKTREE_ROOT", ".shipkit.toml"}) {
+        expect(!res && res.error().message.contains(way)) << way;
+      }
+      expect(entries() == beside && git_cmd(runner, repo, {"for-each-ref"}) == before);
+      std::ostringstream out;
+      auto const flagged = shipkit::run_worktree_new(
+        runner, {"flagged", "HEAD", std::nullopt, repo, (base / "trial").string()}, out, out);
+      expect(flagged && flagged->worktree_dir == base / "trial" / "repo" / "flagged")
+        << (flagged ? "" : flagged.error().message);
+      auto const gone = shipkit::run_worktree_rm(runner, {"flagged", false, false, repo}, out);
+      expect(gone.has_value()) << (gone ? "" : gone.error().message);
+      fs::remove_all(base / "trial");
+    }
+
     // Whether a name is free cannot be seen here, so nothing is created.
     for (auto const &place : {saved, common}) {
       auto const aside = base / "aside";
@@ -6656,8 +6693,8 @@ if [ "$1" = intruder ]; then touch .planning/day-main/file; echo "tool failed" >
   "worktree new creates nothing when the worktrees cannot be listed"_test = [] {
     ScopedEnv git_no_sys("GIT_CONFIG_NOSYSTEM", "1");
     ScopedEnv git_no_glob("GIT_CONFIG_GLOBAL", "/dev/null");
-    ScopedEnv no_root("SHIPKIT_WORKTREE_ROOT", std::nullopt);
     TempDir tmp("shipkit-nolist");
+    ScopedEnv root("SHIPKIT_WORKTREE_ROOT", (tmp.path / "work").string());
     ScopedEnv home("HOME", tmp.path.string());
     auto const release = tmp.path / ".local" / "share" / "agy-pwf" / "current";
     write_file(release / ".agy-pwf-release.json", R"({"skill_pkg_rel":"p"})");
@@ -6685,7 +6722,7 @@ if [ "$1" = intruder ]; then touch .planning/day-main/file; echo "tool failed" >
     auto const res = shipkit::run_worktree_new(runner, opts, out, err_out);
     expect(!res.has_value() && res.error().message.find("cannot list") != std::string::npos)
       << (res.has_value() ? "created" : res.error().message);
-    expect(!std::filesystem::exists(tmp.path / "repo-feat"));
+    expect(!std::filesystem::exists(tmp.path / "work"));
   };
 
   "worktree root may not put worktrees inside the repository or another checkout"_test = [] {
