@@ -15,7 +15,7 @@ on:
       - .github/workflows/check-faults.yml
       - cmake/presets/**
       - cmake/toolchains/**
-      - tests/check-faults/**
+      - tests/check-faults*/**
       - triplets/**
 
 permissions: {}
@@ -113,10 +113,11 @@ jobs:
           GOOD: ${{ steps.good.outputs.result }}
           RACE: ${{ steps.race.outcome }}
           RACE_RESULT: ${{ steps.race.outputs.result }}
+          REFUSAL: ${{ steps.race.outputs.refusal }}
         run: |
           cat "${GOOD}/tsan-tsan.json"
-          echo "The step with the data race ended as ${RACE}"
-          [[ "${RACE}" == failure && -z "${RACE_RESULT}" ]]
+          echo "The step with the data race ended as ${RACE}: ${REFUSAL}"
+          [[ "${RACE}" == failure && -z "${RACE_RESULT}" && "${REFUSAL}" == *"data race"* ]]
 
   macos:
     name: Planted faults (AppleClang)
@@ -171,7 +172,8 @@ jobs:
           GOOD: ${{ steps.good.outputs.result }}
           RACE: ${{ steps.race.outcome }}
           RACE_RESULT: ${{ steps.race.outputs.result }}
+          REFUSAL: ${{ steps.race.outputs.refusal }}
         run: |
           cat "${GOOD}/tsan-tsan.json"
-          echo "The step with the data race ended as ${RACE}"
-          [[ "${RACE}" == failure && -z "${RACE_RESULT}" ]]
+          echo "The step with the data race ended as ${RACE}: ${REFUSAL}"
+          [[ "${RACE}" == failure && -z "${RACE_RESULT}" && "${REFUSAL}" == *"data race"* ]]

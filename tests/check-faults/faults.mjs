@@ -39,6 +39,13 @@ const cases = [
     /Unity\/unity_0_cxx\.cxx was built without address and undefined/,
     true,
   ],
+  [
+    "asan",
+    "above",
+    "asan",
+    /^\.\.\/check-faults-above\/above\.cpp was built without address and undefined/,
+    true,
+  ],
   ["asan", "other-program", "asan", /^other was linked without asan/, true],
   ["asan", "test-unset", "asan", /the test faults replaces the sanitizer options/, true],
   ["asan", "known-leak", "asan", passes(/Suppressions were used/), true],
@@ -56,6 +63,8 @@ const cases = [
   ["asan", "no-test", "asan", /the preset ran no test/, true],
   ["asan", "none", "asan-no-test-step", /the preset ran no test/, true],
   ["asan", "skipped", "asan", /no passed test starts a program/, true],
+  ["asan", "twin", "asan", /no passed test starts a program/, true],
+  ["asan", "skipped-options", "asan", /the test idle replaces the sanitizer options/, true],
   ["asan", "none", "asan-two-test-steps", /more than one test step/, true],
   ["asan", "none", "missing", /the workflow preset missing failed$/, false],
   ["tsan", "none", "tsan", passes(/^1 test\(s\) with 1 .* no finding/), true],
@@ -146,7 +155,9 @@ for (const [kind, fault, preset, expected, passesPlain, sources] of cases) {
     const env = { ...process.env, FAULT: fault, KIND: kind, PRESET: preset, SOURCES: sources };
     const plain = spawnSync("cmake", ["--workflow", "--preset", preset], {
       env: { ...env, FAULTS_BUILD: join(folder, "plain") },
+      maxBuffer: 1 << 28,
     });
+    if (plain.status === null) throw plain.error ?? new Error(`CMake ended by ${plain.signal}`);
     env.FAULTS_BUILD = join(folder, fault === "old-counters" ? "plain" : "checked");
     let result = "";
     let refusal = "";

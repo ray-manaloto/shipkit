@@ -19,17 +19,17 @@ import { basename, delimiter, dirname, join, relative, resolve, sep } from "node
 export const KINDS = ["asan", "tsan", "coverage"];
 const FINDING =
   /(?:(?:\S+:\d+(?::\d+)?|<unknown>): runtime error|(?:ERROR|WARNING|FATAL): (?:Address|Leak|Thread|UndefinedBehavior)Sanitizer): .*/;
-// The tables of LeakSanitizer and ThreadSanitizer, and nothing else in the file.
+// The tables of LeakSanitizer and ThreadSanitizer, and nothing else in the file. On macOS TSan writes its table twice.
 const SUPPRESSED = [
   /^-+\nSuppressions used:\n[^\n]*\n(?: *\d+ +\d+ [^\n]*\n)+-+\n*$/,
-  /^ThreadSanitizer: Matched \d+ suppressions \(pid=\d+\):\n(?:\d+ \w+:[^\n]*\n)+\n*$/,
+  /^(?:ThreadSanitizer: Matched \d+ suppressions \(pid=\d+\):\n(?:\d+ \w+:[^\n]*\n)+\n*)+$/,
 ];
 const INTERFACE = /\.(?:cppm|ccm|cxxm|c\+\+m|ixx|mpp)$/i;
 const UNIT = /\.(?:c|cc|cpp|cxx|c\+\+|cppm|ccm|cxxm|c\+\+m|ixx|mpp)$/i;
 const HEADER = /\.(?:h|hh|hpp|hxx|h\+\+|inl|ipp|tpp|txx|tcc)$/i;
 // Ways to take code out of the counters without a word in the report.
 const HIDING_FLAG =
-  /(?<=[ "'])-f(?:profile-(?:list|exclude-files|filter-files|prefix-map)|file-prefix-map|coverage-prefix-map)=\S*/;
+  /^-f(?:profile-(?:list|exclude-files|filter-files|prefix-map)|file-prefix-map|coverage-prefix-map)=/;
 const HIDING_ATTRIBUTE = /no_profile_instrument_function|skipprofile/;
 // Only named in the result: both have honest uses, and a diff shows them.
 const HIDING_HINT = /no_profile_instrument_function|skipprofile|\bnodebug\b|^[ \t]*#[ \t]*line\b/m;
@@ -37,13 +37,17 @@ const SANITIZER_ATTRIBUTE =
   /no_sanitize|disable_sanitizer_instrumentation|__(?:asan|lsan|tsan|ubsan)_(?:default_options|default_suppressions|disable|is_turned_off)/;
 // Options that change how a sanitizer reports, and those that only make it less strict. Any other could hide a finding.
 const HARMLESS =
-  /^(?:log_path|log_exe_name|suppressions|exitcode|(?:halt|abort)_on_error|print_(?:stacktrace|summary)|second_deadlock_stack|symbolize|external_symbolizer_path|color|verbosity|stack_trace_format|strip_path_prefix|malloc_context_size|fast_unwind_on_(?:malloc|fatal)|history_size)$/;
+  /^(?:log_path|log_exe_name|suppressions|exitcode|(?:halt|abort)_on_error|print_(?:stacktrace|summary)|second_deadlock_stack|symbolize|external_symbolizer_path|color|stack_trace_format|strip_path_prefix|malloc_context_size|fast_unwind_on_(?:malloc|fatal)|history_size)$/;
 const WEAKER =
   /^(?:(?:detect|check|strict)_\w+|allocator_may_return_null|quarantine_size_mb|(?:new_delete_type|alloc_dealloc)_mismatch)$/;
 // A unity build compiles generated files that include the sources.
 const UNITY = /(?:^|\/)Unity\/unity_\d+_\w+\.\w+$/;
 // Files that nm can read: ELF, Mach-O and a universal Mach-O.
 const BINARY = ["7f454c46", "cffaedfe", "cafebabe"];
+
+// A sanitizer says this when allocator_may_return_null is on. It is no fault.
+const REFUSED_ALLOCATION = /^==\d+==WARNING: \w+Sanitizer failed to allocate \w+ bytes\n/gm;
+const plain = (text) => text.replaceAll(/\u001b\[[\d;]*m/g, "");
 
 export class Refused extends Error {}
 const refuse = (message) => {
@@ -119,51 +123,74 @@ export function interpreter(script, installs) {
 
 // The one test step of a workflow. CTest keeps only the log of the last one, so a second step would hide the first.
 export function testStep(output) {
-  const steps = output
+  const steps = plain(output)
     .split(/^(?=Executing workflow step \d+ of \d+: )/m)
     .map((text) => ({ preset: /^Executing .*: test preset "(.+)"$/m.exec(text)?.[1], text }))
     .filter(({ preset }) => preset);
   if (steps.length > 1) refuse("the workflow has more than one test step");
   const [{ preset, text } = { text: "" }] = steps;
   const build = /^Test project (.+)$/m.exec(text)?.[1];
-  const tests = [
-    ...text.matchAll(
-      /^ *\d+\/\d+ +Test +#\d+: (.+?) \.{3,} *(?:\*{3})?(\S.*?) +[\d.]+ sec(?: .*)?$/gm,
-    ),
-  ];
-  const passed = new Set(tests.filter(([, , state]) => state === "Passed").map(([, name]) => name));
-  // Two tests can have the same name, so every line counts.
-  const others = tests.filter(([, , state]) => state !== "Passed").map(([, name]) => name);
+  // The last line of each number counts: a repeated test has several, and two tests can have the same name.
+  const tests = new Map();
+  for (const [, number, name, state] of text.matchAll(
+    /^ *(?:\d+\/\d+)? +Test +#(\d+): (.+?) \.{3,} *(?:\*{3})?(\S.*?) +[\d.]+ sec(?: .*)?$/gm,
+  ))
+    tests.set(Number(number), { name, hasPassed: state === "Passed" });
+  const passed = new Set([...tests].filter(([, { hasPassed }]) => hasPassed).map(([id]) => id));
+  const others = [...tests.values()].filter(({ hasPassed }) => !hasPassed).map(({ name }) => name);
   if (!build || !passed.size)
     refuse("the preset ran no test (or hides it with output.quiet or output.debug)");
-  return { preset, build, passed, others, names: tests.map(([, name]) => name) };
+  return { preset, build, passed, others, ran: new Set(tests.keys()) };
 }
+
+// All tests of the build folder, also those that the preset leaves out. CTest numbers them in this order.
+const allTests = (build, env) =>
+  JSON.parse(read("ctest", ["--test-dir", build, "--show-only=json-v1"], { env })).tests.map(
+    (test, index) => ({ ...test, number: index + 1 }),
+  );
+
+// The words of a command as the shell passes them on.
+const wordsOf = (command) =>
+  (command.match(/(?:\\.|"(?:\\.|[^"\\])*"|'[^']*'|[^\s"'\\])+/g) ?? []).map((word) =>
+    word.replaceAll(
+      /\\(.)|"((?:\\.|[^"\\])*)"|'([^']*)'/g,
+      (_, one, double, single) => one ?? single ?? double.replaceAll(/\\(["\\$`])/g, "$1"),
+    ),
+  );
 
 // Sanitizers that a compiler command switches on, and those it leaves out.
 export function sanitizers(command) {
   const [on, off] = [new Set(), new Set()];
-  for (const [, no, names] of command.matchAll(/ -f(no-)?sanitize=([\w,-]+)/g))
-    for (const name of names.split(",")) {
+  for (const word of wordsOf(command)) {
+    const [, no, names] = /^-f(no-)?sanitize=(.+)$/.exec(word) ?? [];
+    for (const name of names?.split(",") ?? []) {
       if (no && name === "all") on.clear();
       (no ? on : off).delete(name);
       (no ? off : on).add(name);
     }
-  for (const [, list] of command.matchAll(/[ "']-f(sanitize-(?:ignorelist|blacklist)=[^ "']+)/g))
-    off.add(list);
+    if (/^-fsanitize-(?:ignorelist|blacklist)=/.test(word)) off.add(word.slice(2));
+  }
   return { on, off };
 }
 
 const trackedSources = () =>
-  read("git", ["ls-files", "-z"])
-    .split("\0")
-    .filter((file) => (UNIT.test(file) || HEADER.test(file)) && existsSync(file));
+  [...trackedBelow(realpathSync("."))].filter(
+    (file) => (UNIT.test(file) || HEADER.test(file)) && existsSync(file),
+  );
+
+// The files that Git knows in the whole repository, relative to the working directory.
+export function trackedBelow(root) {
+  const top = read("git", ["rev-parse", "--show-toplevel"], { cwd: root }).trim();
+  const files = read("git", ["-C", top, "ls-files", "-z"]).split("\0").filter(Boolean);
+  return new Set(files.map((file) => relative(root, join(realpathSync(top), file))));
+}
 
 export const counts = (name, tracked) => UNITY.test(name) || (UNIT.test(name) && tracked.has(name));
 
 // Which source files of this repository did the build compile, and how? Ninja knows every target, also one that
 // CMake leaves out of compile_commands.json. Some of them were not built.
 function compiled(build, root) {
-  const tracked = new Set(read("git", ["ls-files", "-z"]).split("\0"));
+  const tracked = trackedBelow(root);
   const own = JSON.parse(read("ninja", ["-C", build, "-t", "compdb", "-x"]))
     .filter(
       ({ directory, file, output }) =>
@@ -180,7 +207,7 @@ function compiled(build, root) {
   return own;
 }
 
-function instrumented(kind, { build, preset, passed }, env) {
+function instrumented(kind, { build, passed, ran }, env) {
   const needed = kind === "asan" ? ["address", "undefined"] : ["thread"];
   const left = new Set();
   for (const { name, command } of compiled(build, realpathSync("."))) {
@@ -189,10 +216,10 @@ function instrumented(kind, { build, preset, passed }, env) {
     if (missing.length) refuse(`${name} was built without ${missing.join(" and ")}`);
     for (const check of off) left.add(check);
   }
-  const { tests } = JSON.parse(read("ctest", ["--preset", preset, "--show-only=json-v1"], { env }));
-  const ran = tests.filter((test) => passed.has(test.name));
+  const tests = allTests(build, env).filter(({ number }) => ran.has(number));
   const settings = [];
-  for (const test of ran) {
+  // A test that was skipped may have run before, so its options count too.
+  for (const test of tests) {
     const words = (test.properties ?? [])
       .filter(({ name }) => /^ENVIRONMENT(?:_MODIFICATION)?$/.test(name))
       .flatMap(({ value }) => value)
@@ -202,7 +229,7 @@ function instrumented(kind, { build, preset, passed }, env) {
   }
   const programs = new Set();
   const elsewhere = [];
-  for (const test of ran) {
+  for (const test of tests.filter(({ number }) => passed.has(number))) {
     const file = resolve(build, startedBy(test.command ?? []) ?? ".");
     if (isOwnProgram(build, file)) programs.add(file);
     else elsewhere.push(test.name);
@@ -287,18 +314,22 @@ export function weaker(settings) {
       const isStricter = /^(?:detect|check|strict)_/.test(name) && /^(?:1|true|yes)$/.test(value);
       if (WEAKER.test(name) && name !== "detect_leaks" && !isStricter)
         notes.add(`${name}=${value}`);
-      // UBSan never says which suppressions it used.
-      if (name === "suppressions" && start.exec(text)?.[1] === "UB")
-        notes.add("UBSan suppressions");
+      // These two never say which suppressions they used.
+      const own = start.exec(text)?.[1];
+      if (name === "suppressions" && (own === "UB" || own === "A"))
+        notes.add(`${own}San suppressions`);
     }
   return [...notes];
 }
 
 // Returns whether a suppression was used. Anything else in a report file counts as a fault.
 export function findings(folder, log) {
-  const reports = readdirSync(folder).map((name) => readFileSync(join(folder, name), "utf8"));
+  const reports = readdirSync(folder)
+    .map((name) => plain(readFileSync(join(folder, name), "utf8")))
+    // An empty report counts: the sanitizer had something to say.
+    .filter((text) => !text || text.replaceAll(REFUSED_ALLOCATION, ""));
   const faults = reports.filter((text) => !SUPPRESSED.some((table) => table.test(text)));
-  if (FINDING.test(log)) faults.push(log);
+  if (FINDING.test(plain(log))) faults.push(plain(log));
   if (faults.length) {
     const text = faults.join("\n");
     console.log(text);
@@ -359,9 +390,11 @@ function coverage(build, sources, scratch, tool, started) {
   const early = born.filter(([, time]) => time < statSync(logPath(build)).birthtimeMs);
   const own = compiled(build, root);
   for (const { name, command } of own) {
-    const flag = (HIDING_FLAG.exec(command) ?? HIDING_ATTRIBUTE.exec(command))?.[0];
+    const words = wordsOf(command);
+    const flag =
+      words.find((word) => HIDING_FLAG.test(word)) ?? HIDING_ATTRIBUTE.exec(command)?.[0];
     if (flag) refuse(`${name} is built with ${flag}, which hides code from the coverage`);
-    const debug = / "?(-fdebug-prefix-map=[^ "]*)/.exec(command)?.[1];
+    const debug = words.find((word) => word.startsWith("-fdebug-prefix-map="));
     if (debug && !macros.includes(debug)) macros.push(debug);
   }
   const units = new Set(
@@ -467,19 +500,16 @@ async function checkIn(scratch, env) {
     refuse(`the workflow preset ${preset} failed${finding ? `: ${finding}` : ""}`);
   }
   const step = testStep(output);
-  const { build, passed, others, names } = step;
+  const { build, passed, others, ran } = step;
   // Read it now: the later ctest calls write a new one. They wait for the coverage, which looks at its age.
   const log = logOf(build, started);
   checkNinja(build, env);
 
   const notes = others.length ? [`Not run: ${others.join(", ")}`] : [];
   const leftOut = () => {
-    const all = JSON.parse(
-      read("ctest", ["--test-dir", build, "--show-only=json-v1"], { env: own }),
-    );
-    const rest = all.tests.map((test) => test.name);
-    for (const name of names) if (rest.includes(name)) rest.splice(rest.indexOf(name), 1);
-    if (rest.length) notes.push(`Left out by the preset: ${rest.join(", ")}`);
+    const rest = allTests(build, own).filter(({ number }) => !ran.has(number));
+    if (rest.length)
+      notes.push(`Left out by the preset: ${rest.map(({ name }) => name).join(", ")}`);
   };
   if (kind === "coverage") {
     const result = coverage(build, sources, scratch, tools.gcovr, started);
@@ -534,6 +564,7 @@ export function finish({ lists, reasons, jobs, results }) {
     if (reason) lines.push(`- ${kind}, ${presets.length ? "left out" : "not checked"}: ${reason}`);
     expected += presets.length;
   }
+  if (!expected) refuse("no check ran at all: every list is empty");
   if (results.length !== expected) refuse(`${results.length} results for ${expected} jobs`);
   return lines;
 }

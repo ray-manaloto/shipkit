@@ -55,7 +55,7 @@ int race() {
 
 int main(int count, char **words) {
   std::string_view const fault = count > 1 ? words[1] : "none";
-  if (fault == "heap" || fault == "plain-library")
+  if (fault == "heap" || fault == "skipped-heap" || fault == "plain-library")
     return heap();
   if (fault == "leak")
     return leak();

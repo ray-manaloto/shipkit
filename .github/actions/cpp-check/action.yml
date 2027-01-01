@@ -20,6 +20,9 @@ outputs:
   result:
     description: Folder with the result of this check, written only when it passed
     value: ${{ steps.check.outputs.result }}
+  refusal:
+    description: First line of the reason, written only when the check refused
+    value: ${{ steps.check.outputs.refusal }}
 runs:
   using: composite
   steps:

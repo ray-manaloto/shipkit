@@ -278,6 +278,7 @@ diff, and the result names the known ways. The check fails when
 
 - cmake, ctest, ninja, node, gcovr or gcovr's Python don't come from the mise lock,
 - the preset is missing, fails or runs no test,
+- no check ran at all, also when each has a reason,
 - a source file of the repository was built without the sanitizer (`asan` needs
   both address and undefined), or no passed test starts an instrumented program
   itself, a script around it does not count,
@@ -288,6 +289,7 @@ diff, and the result names the known ways. The check fails when
 - a line is uncovered, or a source file was not built with coverage or has no
   measured line.
 
+The output `refusal` holds the reason, `result` the folder with the result of a pass.
 The result names what it could not check:
 
 - tests that were skipped, that a filter of the preset leaves out, or that start no

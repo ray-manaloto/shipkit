@@ -35,6 +35,12 @@ if(FAULT STREQUAL "unity")
   set_target_properties(library PROPERTIES UNITY_BUILD ON COMPILE_OPTIONS "")
 elseif(FAULT STREQUAL "no-null")
   target_compile_options(library PRIVATE -fno-sanitize=null)
+elseif(FAULT STREQUAL "above")
+  target_sources(library PRIVATE ../check-faults-above/above.cpp)
+  set_source_files_properties(
+    ../check-faults-above/above.cpp
+    PROPERTIES COMPILE_OPTIONS -fno-sanitize=all
+  )
 elseif(FAULT STREQUAL "no-gcov")
   unset(COVERAGE_COMMAND CACHE)
 elseif(FAULT STREQUAL "debug-map")
@@ -64,6 +70,21 @@ if(FAULT STREQUAL "more-tests")
   add_test(NAME idle COMMAND faults skipped)
   set_tests_properties(idle PROPERTIES SKIP_RETURN_CODE 77)
   add_test(NAME smoke COMMAND "${CMAKE_COMMAND}" -E true)
+elseif(FAULT STREQUAL "skipped-options")
+  # It runs, finds something, hides it and then counts as skipped.
+  add_test(NAME idle COMMAND faults skipped-heap)
+  set_tests_properties(
+    idle
+    PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "ASAN_OPTIONS=exitcode=77:log_path=/dev/null"
+  )
+elseif(FAULT STREQUAL "twin")
+  # Two tests with one name: the program is disabled, the other one passes.
+  set_tests_properties(faults PROPERTIES DISABLED ON)
+  file(
+    WRITE "${CMAKE_BINARY_DIR}/twin/CMakeLists.txt"
+    "add_test(NAME faults COMMAND \"${CMAKE_COMMAND}\" -E true)\n"
+  )
+  add_subdirectory("${CMAKE_BINARY_DIR}/twin" twin-build)
 elseif(FAULT STREQUAL "other-program")
   # A program that no source of the repository explains.
   file(WRITE "${CMAKE_BINARY_DIR}/other.cpp" "int main() { return 0; }\n")

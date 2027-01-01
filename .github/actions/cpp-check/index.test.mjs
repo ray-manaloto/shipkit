@@ -32,6 +32,7 @@ import {
   startedBy,
   testStep,
   toolPath,
+  trackedBelow,
   weaker,
 } from "./check.mjs";
 
@@ -92,12 +93,20 @@ test("the test step names the build folder and the tests that passed", () => {
   assert.deepEqual(testStep(workflow(["configure"], ["build"], ctest(PASSED, skipped))), {
     preset: "test-x",
     build: "/b/x y",
-    passed: new Set(["a b"]),
+    passed: new Set([1]),
     others: ["c"],
-    names: ["a b", "c"],
+    ran: new Set([1, 2]),
   });
   const twin = "2/2 Test #2: a b ...........***Skipped   0.00 sec";
   assert.deepEqual(testStep(workflow(ctest(PASSED, twin))).others, ["a b"]);
+  // CTest prints no counter for a repeat that passes: its last line counts.
+  const repeat = [
+    "1/2 Test #1: a b .............***Failed    0.09 sec",
+    "    Test #1: a b .............   Passed    0.01 sec",
+    "2/2 Test #2: c ...............***Failed    0.01 sec",
+  ];
+  const repeated = testStep(workflow(ctest(...repeat)));
+  assert.deepEqual([repeated.passed, repeated.others], [new Set([1]), ["c"]]);
   // A test that passes on its second try counts as passed, a nested project in the build step does not count.
   const again = "    Test #1: a b ...........***Failed    0.01 sec\n";
   const nested = [
@@ -132,6 +141,16 @@ test("the last sanitizer option of a command counts", () => {
   ]);
   assert.deepEqual(of("g++ -fsanitize=address -fno-sanitize=all -c a.cpp"), [[], ["all"]]);
   assert.deepEqual(of("g++ -fno-sanitize-recover=undefined -c a.cpp"), [[], []]);
+  for (const off of [
+    '"-fno-sanitize=undefined"',
+    "'-fno-sanitize=undefined'",
+    "-fno-'sanitize=undefined'",
+  ])
+    assert.deepEqual(of(`clang++ -fsanitize=address,undefined ${off} -c a.cpp`), [
+      ["address"],
+      ["undefined"],
+    ]);
+  assert.deepEqual(of('g++ "-DTEXT=\\"a -fsanitize=thread b\\"" -c a.cpp'), [[], []]);
   assert.deepEqual(of('clang++ -fsanitize=thread "-fsanitize-ignorelist=/a/list.txt" -c a.cpp'), [
     ["thread"],
     ["sanitize-ignorelist=/a/list.txt"],
@@ -164,11 +183,25 @@ test("a used suppression is no finding, but it hides none either", () => {
   }
 });
 
+test("a coloured report is a finding, a refused allocation is none", () => {
+  const empty = folder();
+  const colour =
+    "\u001b[1ma.cpp:5:59:\u001b[1m\u001b[31m runtime error: \u001b[1m\u001b[0mx\u001b[0m\n";
+  assert.throws(() => findings(empty, colour), /a\.cpp:5:59: runtime error: x/);
+  const refusal = "==7==WARNING: AddressSanitizer failed to allocate 0x400000000000 bytes\n";
+  writeFileSync(join(empty, "asan.7"), refusal);
+  assert.equal(findings(empty, ""), false);
+  writeFileSync(join(empty, "asan.7"), `${refusal}something else\n`);
+  assert.throws(() => findings(empty, ""), /something else/);
+});
+
 test("ThreadSanitizer's own table is no finding", () => {
   const reports = folder();
   const used = "ThreadSanitizer: Matched 2 suppressions (pid=7):\n2 race:known\n";
-  writeFileSync(join(reports, "tsan.7"), used);
-  assert.equal(findings(reports, ""), true);
+  for (const text of [used, used + used]) {
+    writeFileSync(join(reports, "tsan.7"), text);
+    assert.equal(findings(reports, ""), true);
+  }
   writeFileSync(join(reports, "tsan.7"), `WARNING: ThreadSanitizer: data race (pid=7)\n${used}`);
   assert.throws(() => findings(reports, ""), /data race/);
 });
@@ -208,6 +241,7 @@ test("an unknown sanitizer option is refused, a weaker one is named", () => {
   for (const text of [
     "TSAN_OPTIONS=report_bugs=0:log_path=/x",
     "LSAN_OPTIONS=print_suppressions=0",
+    "ASAN_OPTIONS=verbosity=1",
     "ASAN_OPTIONS=string_append::include=/x",
   ])
     assert.throws(() => weaker([text]), /could hide a finding/, text);
@@ -218,9 +252,22 @@ test("an unknown sanitizer option is refused, a weaker one is named", () => {
       "UBSAN_OPTIONS=print_stacktrace=1:suppressions=/x",
       "LSAN_OPTIONS=",
       "TSAN_OPTIONS=print_suppressions=1",
+      "ASAN_OPTIONS=suppressions=/x",
     ]),
-    ["check_initialization_order=0", "UBSan suppressions"],
+    ["check_initialization_order=0", "UBSan suppressions", "ASan suppressions"],
   );
+});
+
+test("a source above the working directory belongs to the repository too", () => {
+  const top = folder();
+  mkdirSync(join(top, "sub"));
+  for (const name of ["a.cpp", "sub/b.cpp", "new.cpp"]) writeFileSync(join(top, name), "");
+  for (const args of [
+    ["init", "-q"],
+    ["add", "a.cpp", "sub/b.cpp"],
+  ])
+    assert.equal(spawnSync("git", args, { cwd: top }).status, 0);
+  assert.deepEqual(trackedBelow(realpathSync(join(top, "sub"))), new Set(["../a.cpp", "b.cpp"]));
 });
 
 test("a unity file counts, an assembly file and a file from elsewhere do not", () => {
@@ -342,6 +389,13 @@ test("the last job refuses a list that is no list of names", () => {
     );
   const twice = { ...done().lists, asan: '["gcc","gcc"]' };
   assert.throws(() => finish(done({ lists: twice })), /asan names a preset twice/);
+  const nothing = {
+    lists: { asan: "[]", tsan: "[]", coverage: "[]" },
+    reasons: { asan: "later", tsan: "later", coverage: "later" },
+    jobs: { asan: "skipped", tsan: "skipped", coverage: "skipped" },
+    results: [],
+  };
+  assert.throws(() => finish(nothing), /no check ran at all/);
 });
 
 const index = join(import.meta.dirname, "index.mjs");
@@ -367,8 +421,10 @@ test("a refusal ends with exit code 1, one annotation and no folder", () => {
     [{ ...stubs(), KIND: "coverage" }, "gcovr runs in "],
   ];
   for (const [env, text] of cases) {
-    const run = start([], env);
+    const output = join(folder(), "output");
+    const run = start([], { ...env, GITHUB_OUTPUT: output });
     assert.equal(run.status, 1, run.stdout + run.stderr);
+    assert.match(readFileSync(output, "utf8"), /^refusal=[^\n]+\n$/);
     const annotations = run.stdout.split("\n").filter((line) => line.startsWith("::error"));
     assert.equal(annotations.length, 1, run.stdout);
     assert.ok(annotations[0].startsWith(`::error title=C++ check::${text}`), annotations[0]);

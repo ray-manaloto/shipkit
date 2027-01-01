@@ -51,5 +51,7 @@ try {
   if (!(error instanceof Refused)) throw error;
   const text = error.message.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
   console.log(`::error title=C++ check::${text}`);
+  if (env.GITHUB_OUTPUT && process.argv[2] !== "finish")
+    appendFileSync(env.GITHUB_OUTPUT, `refusal=${error.message.split("\n")[0]}\n`);
   process.exitCode = 1;
 }
