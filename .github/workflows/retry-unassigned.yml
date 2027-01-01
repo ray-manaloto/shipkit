@@ -8,6 +8,10 @@ on:
         description: Expected workflow filename under .github/workflows
         type: string
         default: ci.yml
+      max_attempts:
+        description: Total attempts including the first run (whole number from 1 to 48)
+        type: number
+        default: 6
       allow_dispatch:
         description: Also check manual dispatches on their unchanged branch
         type: boolean
@@ -64,6 +68,7 @@ jobs:
         uses: $/.github/actions/retry-unassigned
         env:
           GH_TOKEN: ${{ github.token }}
+          MAX_ATTEMPTS: ${{ inputs.max_attempts }}
           WORKFLOW: ${{ inputs.workflow }}
           ALLOW_DISPATCH: ${{ inputs.allow_dispatch }}
           SKIPPED: ${{ inputs.skipped }}
@@ -84,4 +89,5 @@ jobs:
         uses: $/.github/actions/retry-unassigned
         env:
           GH_TOKEN: ${{ github.token }}
+          MAX_ATTEMPTS: ${{ inputs.max_attempts }}
           REPORT_PR: ${{ needs.retry.outputs.pr }}

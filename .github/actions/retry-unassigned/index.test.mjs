@@ -467,6 +467,7 @@ test("exhausted publications on the same commit have separate, deduplicated issu
   };
   const { run } = publication(6);
   for (const id of [run.id, run.id + 1, run.id]) report({ ...run, id }, 0, get, create);
+  report(run, 0, get, create, "48");
   assert.equal(issues.length, 2);
   assert.match(issues[1].body, new RegExp("/runs/" + (run.id + 1)));
 });
@@ -498,6 +499,53 @@ function toolchains(n = 1) {
   f.annotations[0].message = data.unassigned[0].message;
   return f;
 }
+
+test("shipkit, cpp-core and toolchains still get six attempts by default", () => {
+  for (const make of [fixture, cppCore, toolchains]) {
+    for (const n of [5, 6]) {
+      const f = make();
+      f.history.length = 1;
+      f.run.run_attempt = f.live.run_attempt = f.history[0].run_attempt = n;
+      for (const job of f.attempt.jobs) job.run_attempt = n;
+      const result = f.check(n === 5);
+      if (n === 6) assert.deepEqual(result, { exhausted: true, pr: f.pull.number });
+    }
+  }
+});
+
+test("max_attempts counts the initial attempt and stops at the configured total", () => {
+  for (const [limit, attempt] of [
+    [1, 1],
+    [48, 47],
+    [48, 48],
+  ]) {
+    const f = publication(attempt);
+    f.env.MAX_ATTEMPTS = String(limit);
+    const result = f.check(attempt < limit);
+    if (attempt === limit) assert.deepEqual(result, { exhausted: true, pr: 0 });
+  }
+  for (const prior of [46, 47]) {
+    const f = fixture();
+    f.env.MAX_ATTEMPTS = "48";
+    f.history[1].run_attempt = prior;
+    const result = f.check(prior === 46);
+    if (prior === 47) assert.deepEqual(result, { exhausted: true, pr: 66 });
+  }
+});
+
+const invalidLimits = ["", "0", "-1", "49", "2.5", "abc", "12x", " 6", "0x10", "1e1"];
+const limitError = /max_attempts.*whole number.*1.*48/;
+
+test("invalid max_attempts stops both retry and upgrade recovery before writing", () => {
+  for (const value of invalidLimits) {
+    for (const make of [fixture, upgrade]) {
+      const f = make();
+      f.env.MAX_ATTEMPTS = value;
+      assert.throws(() => retry(f.run, f.env, f.get, f.post), limitError);
+      assert.deepEqual(f.writes, []);
+    }
+  }
+});
 
 test("toolchains 52175732774 had four unassigned attempts followed by success", () => {
   for (let n = 1; n <= 5; n++) toolchains(n).check(n < 5);
@@ -657,7 +705,7 @@ test("recovery refuses an incomplete timeline or a changed PR on the final read"
   }
 });
 
-test("the limit opens one issue for the board and links it on the PR, even on redelivery", () => {
+function reporter() {
   const issues = [],
     comments = [];
   const get = (route) => {
@@ -678,6 +726,70 @@ test("the limit opens one issue for the board and links it on the PR, even on re
     else assert.fail(route);
     return item;
   };
+  return { get, post, issues, comments };
+}
+
+test("invalid max_attempts stops reporting before writing", () => {
+  for (const value of invalidLimits) {
+    const { get, post, issues, comments } = reporter();
+    assert.throws(() => report(recorded.run, 66, get, post, value), limitError);
+    assert.deepEqual([issues, comments], [[], []]);
+  }
+});
+
+test("the issue and exact PR sentence use the limit and all 40 commit digits", () => {
+  for (const limit of [1, 6, 48]) {
+    const { get, post, issues, comments } = reporter();
+    const { workflow_id, head_sha } = recorded.run;
+    report(recorded.run, 66, get, post, limit === 6 ? undefined : String(limit));
+    assert.equal(
+      issues[0].title,
+      `No hosted runner after ${limit} attempt${limit === 1 ? "" : "s"} (workflow ${workflow_id}, ${head_sha})`,
+    );
+    assert.equal(
+      comments[0].body,
+      `Automatic restarts stopped at the ${limit}-attempt limit for ${head_sha}. See #81 for the run and next steps.`,
+    );
+  }
+});
+
+for (const [first, next] of [
+  ["6", "48"],
+  ["48", "6"],
+]) {
+  test(`changing max_attempts from ${first} to ${next} preserves the first report`, () => {
+    const { get, post, issues, comments } = reporter();
+    report(recorded.run, 66, get, post, first);
+    assert.match(comments[0].body, new RegExp(`the ${first}-attempt limit`));
+    const original = structuredClone({ issues, comments });
+    const later = { ...recorded.run, id: 52780661764, run_attempt: 48 };
+    report(later, 66, get, post, next);
+    assert.deepEqual({ issues, comments }, original);
+    // Also replay a delivery interrupted after creating the issue.
+    comments.length = 0;
+    report(later, 66, get, post, next);
+    assert.deepEqual({ issues, comments }, original);
+  });
+}
+
+test("only an Actions issue for this workflow and commit supplies a previous limit", () => {
+  const { get, post, issues, comments } = reporter();
+  const { workflow_id, head_sha } = recorded.run;
+  const title = `No hosted runner after 6 attempts (workflow ${workflow_id}, ${head_sha})`;
+  const bot = { id: 41898282 };
+  issues.push(
+    { title, user: { id: 1 } },
+    { title, user: bot, pull_request: {} },
+    { title: title.replace("6 attempts", "49 attempts"), user: bot },
+    { title: title.replace(String(workflow_id), "123"), user: bot },
+  );
+  report(recorded.run, 66, get, post, "48");
+  assert.equal(issues.length, 5);
+  assert.match(comments[0].body, /48-attempt/);
+});
+
+test("the limit opens one issue for the board and links it on the PR, even on redelivery", () => {
+  const { get, post, issues, comments } = reporter();
   for (let i = 0; i < 2; i++) report(recorded.run, 66, get, post);
   assert.equal(issues.length, 1);
   assert.equal(comments.length, 1);

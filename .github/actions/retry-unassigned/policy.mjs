@@ -1,9 +1,18 @@
 // Moved from toolchains/ci/retry_macos.py (PRs #8 and #10).
 import assert from "node:assert/strict";
 
-const MAX_ATTEMPTS = 6;
+const MAX_ATTEMPTS = 48;
 const NO_RUNNER = "The job was not acquired by Runner of type hosted";
 const positive = (id) => Number.isSafeInteger(id) && id > 0;
+
+function attemptLimit(input = "6") {
+  const n = Number(input);
+  assert(
+    positive(n) && n <= MAX_ATTEMPTS && String(n) === input,
+    `max_attempts must be a whole number from 1 to ${MAX_ATTEMPTS}`,
+  );
+  return n;
+}
 
 function names(input) {
   const list = JSON.parse(input || "[]");
@@ -158,6 +167,7 @@ export function canRecover(pr, get) {
 }
 
 export function retry(run, env, get, post) {
+  const limit = attemptLimit(env.MAX_ATTEMPTS);
   const repo = env.GITHUB_REPOSITORY;
   if (
     run.status !== "completed" ||
@@ -239,28 +249,32 @@ export function retry(run, env, get, post) {
     });
     return;
   }
-  if (count >= MAX_ATTEMPTS) return { exhausted: true, pr: pr?.number ?? 0 };
+  if (count >= limit) return { exhausted: true, pr: pr?.number ?? 0 };
   post(`${root}/rerun-failed-jobs`);
 }
 
 // The board imports open repository issues. A separate job holds only
 // issues:write, and a redelivered completion can repair a missing comment.
-export function report(run, pr, get, write) {
+export function report(run, pr, get, write, maxAttempts) {
+  const limit = attemptLimit(maxAttempts);
   const scope =
     run.event === "workflow_dispatch"
       ? `run ${run.id}`
       : `workflow ${run.workflow_id}, ${run.head_sha}`;
-  const title = `No hosted runner after ${MAX_ATTEMPTS} attempts (${scope})`;
+  const title = (n) => `No hosted runner after ${n} attempt${n === 1 ? "" : "s"} (${scope})`;
+  // Keep the first issue and its original limit even if the caller changed
+  // the budget between deliveries. Only accept exact titles for this scope.
+  const titles = new Map(Array.from({ length: MAX_ATTEMPTS }, (_, i) => [title(i + 1), i + 1]));
   const url = `https://github.com/${run.head_repository.full_name}/actions/runs/${run.id}`;
   const byActions = (item) => item.user?.id === 41898282;
   const list = (route) => get(route, "--paginate", "--slurp").flat();
   const existing = list("issues?state=all&creator=github-actions%5Bbot%5D&per_page=100").find(
-    (item) => !item.pull_request && byActions(item) && item.title === title,
+    (item) => !item.pull_request && byActions(item) && titles.has(item.title),
   );
   const issue =
     existing ??
     write("issues", {
-      title,
+      title: title(limit),
       body: `[CI run](${url})${pr ? " on #" + pr : ""} could not acquire a hosted runner. Check capacity and the current head before retrying the unassigned jobs manually.`,
     });
   // A manual retry may exhaust the same head again after the issue was
@@ -268,7 +282,8 @@ export function report(run, pr, get, write) {
   if (issue.state === "closed" && Date.parse(run.updated_at) > Date.parse(issue.closed_at))
     write(`issues/${issue.number}`, { state: "open" }, "PATCH");
   if (pr) {
-    const body = `Automatic restarts stopped at the ${MAX_ATTEMPTS}-attempt limit for ${run.head_sha}. See #${issue.number} for the run and next steps.`;
+    const reported = titles.get(existing?.title) ?? limit;
+    const body = `Automatic restarts stopped at the ${reported}-attempt limit for ${run.head_sha}. See #${issue.number} for the run and next steps.`;
     const route = `issues/${pr}/comments`;
     if (!list(route + "?per_page=100").some((c) => byActions(c) && c.body === body))
       write(route, { body });

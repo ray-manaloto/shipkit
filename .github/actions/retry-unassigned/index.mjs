@@ -11,7 +11,7 @@ assert.equal(run.head_repository.full_name, env.GITHUB_REPOSITORY);
 if (env.REPORT_PR) {
   const pr = Number(env.REPORT_PR);
   assert(Number.isSafeInteger(pr) && pr >= 0);
-  report(run, pr, get, write);
+  report(run, pr, get, write, env.MAX_ATTEMPTS);
   console.error("::error::Hosted runner attempt limit reached. See the tracking issue.");
   process.exitCode = 1;
 } else {
