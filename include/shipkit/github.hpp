@@ -65,9 +65,11 @@ struct CheckRun {
   std::int64_t suite = 0;
 };
 
-struct Workflow {
-  std::int64_t id = 0;
+/// A run of a GitHub Actions workflow.
+struct WorkflowRun {
+  std::int64_t workflow = 0;
   std::string path;
+  bool finished = false; // Its newest attempt.
 };
 
 struct PrInfo {
@@ -142,9 +144,9 @@ public:
                                       bool with_replaced = false) const
     -> Result<std::vector<CheckRun>>;
 
-  /// The workflow of each check suite of a commit. A suite that cannot be read is missing.
-  [[nodiscard]] auto fetch_suite_workflows(std::string_view repo, std::string_view head_sha) const
-    -> std::map<std::int64_t, Workflow>;
+  /// The workflow run of each check suite of a commit. One that cannot be read is missing.
+  [[nodiscard]] auto fetch_workflow_runs(std::string_view repo, std::string_view head_sha) const
+    -> std::map<std::int64_t, WorkflowRun>;
 
   [[nodiscard]] auto docs_only_verdict(std::string_view repo, std::string_view head_sha,
                                        CheckRun const &check) const -> DocsOnlyVerdict;

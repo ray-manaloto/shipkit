@@ -2175,18 +2175,18 @@ jobs:
         };
         if (args.find("/check-runs?") != std::string::npos) {
           if (!args.contains("filter=all")) {
-            ++polls; // The second request of a poll looks behind the skips.
+            ++polls; // The other request of a poll reads all attempts.
           }
           auto sibling_status = polls <= row.unfinished_polls ? "in_progress" : "completed";
           return ok(
             std::string(R"({"check_runs":[{"id":11,"app":{"slug":")")
             + (row.actions_check ? "github-actions" : "other")
-            + R"("},"name":"Lint, Gates, and Tests","status":"completed","conclusion":")"
+            + R"("},"check_suite":{"id":5},"name":"Lint, Gates, and Tests","status":"completed","conclusion":")"
             + row.check + R"("},{"id":12,"name":"tests","status":")" + sibling_status
             + R"(","conclusion":")" + row.other + R"("})"
             + (row.older.empty()
                  ? ""
-                 : R"(,{"id":10,"name":"Lint, Gates, and Tests","status":"completed","conclusion":")"
+                 : R"(,{"id":10,"check_suite":{"id":5},"name":"Lint, Gates, and Tests","status":"completed","conclusion":")"
                      + row.older + R"("})")
             + "]}");
         }
@@ -2299,7 +2299,8 @@ jobs:
       // Each run that was not replaced has its own suite. 0: the workflows cannot be read, below:
       // the list lacks this suite, because it is new (-1) or of another app (-2).
       int workflow = 1;
-      bool unlisted = false; // Replaced, and its rerun has not listed this check yet.
+      // The run of a replaced check goes on and does not list it yet, or has finished without it.
+      std::string rerun;
     };
     using Names = std::vector<std::string>;
     struct Case {
@@ -2310,10 +2311,13 @@ jobs:
       Names never_says;
       std::optional<Names> docs_only;
       bool allow_skipped = false; // The command line option.
-      int max_waits = 1;
-      int looks = 0; // How often the checks are read, when that matters.
       int listed_late = 0; // After so many looks the list has every suite.
+      bool fails_meanwhile =
+        false; // The last check comes back red after the workflow runs are read.
     };
+    std::string const going = "in_progress";
+    std::string const finished = "completed";
+    std::string const again = "waiting for the new result: ";
     std::string const red = "RED";
     std::string const green = "GREEN";
     std::string const waits = "TIMEOUT";
@@ -2323,7 +2327,7 @@ jobs:
     std::string const required = "`[ship] required_checks`";
     std::string const typo = "no check run on this head has that name";
     std::string const unread =
-      "cannot read the workflow of every run, so an older run may count too: ";
+      "waiting, because GitHub does not say which workflow each run belongs to: ";
     std::vector<Case> const cases{
       // The three cases of the issue: an expected skip, an unexpected one, a failure beside one.
       {list,
@@ -2495,117 +2499,22 @@ jobs:
        red,
        {", failed: bot in .github/workflows/1.yml (failure)"},
        {}},
-      // Nobody can say whether these belong together, so none hides the other. One more look.
+      // Nobody can say whether these belong together, so wait for the list of workflow runs.
       {"",
        {{"ci", "success", false, 0}, {"ci", "failure", false, 0}},
-       red,
-       {unread + "ci\n", "required 2/2 complete, failed: ci (failure)\n"},
-       {},
-       {},
-       false,
-       5,
-       2},
-      {"",
-       {{"ci", "success", false, 0}, {"ci", "cancelled", false, 0}},
-       red,
-       {unread + "ci\n", ", failed: ci (cancelled)\n"},
-       {},
-       {},
-       false,
-       0,
-       2},
+       waits,
+       {unread + "ci\n", "required 0/2 complete\n"},
+       {}},
       {"",
        {{"ci", "success", false, 0}, {"ci", "success", false, 0}},
-       green,
-       {unread + "ci\n", "required 2/2 complete\n"},
-       {},
-       {},
-       false,
-       5,
-       1},
-      // The list lacks a suite: counted alone, and right as soon as the list has it.
-      {"",
-       {{"ci", "success", false, -1}, {"ci", "failure", false, 1}},
-       red,
-       {unread + "ci\n", ", failed: ci in .github/workflows/1.yml (failure)\n"},
-       {},
-       {},
-       false,
-       5,
-       2},
-      {"",
-       {{"ci", "success", false, -1}, {"ci", "cancelled", false, 1}},
-       green,
-       {unread + "ci\n", "required 1/1 complete\n"},
-       {},
-       {},
-       false,
-       5,
-       2,
-       1},
-      // The short look uses up none of the waits.
-      {"",
-       {{"ci", "", false, -1}, {"ci", "cancelled", false, 1}},
        waits,
-       {unread + "ci\n", "required 0/1 complete\n"},
-       {},
-       {},
-       false,
-       1,
-       3,
-       1},
-      // A failure stays visible when its rerun has not listed the check yet and another run skips it.
-      {list,
-       {{"bot", "skipped", false, 1}, {"ci", "success"}, {"bot", "failure", true, 1, true}},
-       red,
-       {", failed: bot (skipped; older run: failure)"},
-       {unread}},
-      {list,
-       {{"bot", "skipped", false, 1}, {"ci", "success"}, {"bot", "failure", true, 2, true}},
-       red,
-       {", failed: bot in .github/workflows/2.yml (failure)"},
-       {unread}},
-      {list,
-       {{"bot", "skipped", false, 0}, {"ci", "success"}, {"bot", "failure", true, 0, true}},
-       red,
-       {unread + "bot\n", ", failed: bot (failure)"},
+       {unread + "ci\n", "required 0/2 complete\n"},
        {}},
-      {list,
-       {{"bot", "skipped", false, 1}, {"ci", "success"}, {"bot", "skipped", true, 2, true}},
-       green,
-       {"required 2/2 complete, skipped or neutral, allowed: bot (skipped)\n"},
+      {"",
+       {{"ci", "success", false, -1}, {"ci", "success", false, 1}},
+       waits,
+       {unread + "ci\n", "required 0/2 complete\n"},
        {}},
-      // Also when the workflow of the failure has an older success, or the skip is not the newest.
-      {list,
-       {{"bot", "skipped", false, 2},
-        {"bot", "failure", true, 1, true},
-        {"bot", "success", false, 1}},
-       red,
-       {", failed: bot in .github/workflows/1.yml (failure"},
-       {unread}},
-      {list,
-       {{"bot", "success", false, 1},
-        {"bot", "skipped", false, 2},
-        {"bot", "failure", true, 2, true}},
-       red,
-       {", failed: bot in .github/workflows/2.yml (skipped; older run: failure)"},
-       {unread}},
-      // But a newer success of the same workflow wins, so the head does not stay red.
-      {list,
-       {{"bot", "skipped", false, 2},
-        {"bot", "success", false, 1},
-        {"bot", "failure", true, 1, true}},
-       green,
-       {"required 2/2 complete, skipped or neutral, allowed: bot in .github/workflows/2.yml (skipped)\n"},
-       {}},
-      {list,
-       {{"bot", "skipped", false, 1},
-        {"bot", "success", false, 1},
-        {"bot", "failure", true, 1, true}},
-       green,
-       {"allowed: bot (skipped; older runs: success, failure)"},
-       {}},
-      // The second look also comes when no wait is left.
       {"",
        {{"ci", "success", false, -1}, {"ci", "cancelled", false, 1}},
        green,
@@ -2613,19 +2522,93 @@ jobs:
        {},
        {},
        false,
-       0,
-       2,
        1},
       // A check of another app has no workflow. It counts on its own, and nothing is unread.
       {"",
        {{"ci", "success", false, 1}, {"ci", "failure", false, -2}},
        red,
        {"required 2/2 complete, failed: ci (failure)\n"},
-       {unread},
+       {unread}},
+      // Started again and not listed yet: not finished, whatever the old result was.
+      {"",
+       {{"ci", "success", false, 2}, {"ci", "failure", true, 1, going}},
+       waits,
+       {"required 1/2 complete, " + again + "ci in .github/workflows/1.yml\n"},
+       {}},
+      {"",
+       {{"ci", "success", true, 1, going}, {"ci", "skipped", false, 1}},
+       waits,
+       {"required 0/1 complete, " + again + "ci in .github/workflows/1.yml\n"},
+       {"not allowed"}},
+      {"",
+       {{"ci", "success"}, {"deploy", "success", true, 2, going}},
+       waits,
+       {"required 1/2 complete, " + again + "deploy in .github/workflows/2.yml\n"},
+       {}},
+      {"",
+       {{"ci", "cancelled", true, 1, going}, {"ci", "failure", false, 1}},
+       waits,
+       {"required 0/1 complete, " + again + "ci in .github/workflows/1.yml\n"},
+       {"failed: "}},
+      {list,
+       {{"bot", "skipped", false, 1}, {"ci", "success"}, {"bot", "failure", true, 1, going}},
+       waits,
+       {"required 1/2 complete, " + again + "bot in .github/workflows/1.yml\n"},
+       {}},
+      {"",
+       {{"ci", "success", false, 0}, {"lint", "failure", true, 0, going}},
+       waits,
+       {"required 1/2 complete, " + again + "lint\n"},
+       {}},
+      {"required_checks = [\"ci\"]\n",
+       {{"ci", "failure", true, 1, going}},
+       waits,
+       {"required 0/1 complete, " + again + "ci in .github/workflows/1.yml\n"},
+       {"no check run yet"}},
+      // But not for a check that does not count, and not when the new attempt has no such check.
+      {"required_checks = [\"ci\"]\n",
+       {{"ci", "success"}, {"lint", "failure", true, 2, going}},
+       green,
+       {"required 1/1 complete\n"},
+       {again}},
+      {"",
+       {{"ci", "success", false, 2}, {"ci", "failure", true, 1, finished}},
+       green,
+       {"required 1/1 complete\n"},
+       {again}},
+      // It is listed while shipkit asks for the workflow runs.
+      {"",
+       {{"ci", "success", false, 2}, {"ci", "success", true, 1, finished}},
+       red,
+       {"required 2/2 complete, failed: ci in .github/workflows/1.yml (failure)\n"},
+       {again},
        {},
        false,
-       5,
-       1},
+       0,
+       true},
+      // A skip does not hide the failure of an attempt whose successor has no such check.
+      {list,
+       {{"bot", "skipped", false, 1}, {"ci", "success"}, {"bot", "failure", true, 2, finished}},
+       red,
+       {", failed: bot in .github/workflows/2.yml (failure)"},
+       {again}},
+      {list,
+       {{"bot", "skipped", false, 2},
+        {"bot", "failure", true, 1, finished},
+        {"bot", "success", false, 1}},
+       red,
+       {", failed: bot in .github/workflows/1.yml (failure"},
+       {}},
+      {"",
+       {{"ci", "success", true, 1, finished}, {"ci", "skipped", false, 1}},
+       red,
+       {"required 1/1 complete, skipped or neutral, not allowed: ci (skipped)\n"},
+       {}},
+      {list,
+       {{"bot", "skipped", false, 1}, {"ci", "success"}, {"bot", "skipped", true, 2, finished}},
+       green,
+       {"required 2/2 complete, skipped or neutral, allowed: bot (skipped)\n"},
+       {}},
       // Another run of the same workflow. The newer result counts.
       {list,
        {{"bot", "skipped"}, {"bot", "failure", true}, {"bot", "success"}},
@@ -2707,18 +2690,20 @@ jobs:
       std::map<std::pair<std::string, int>, std::size_t> newest_suite;
       std::map<std::string, std::set<std::size_t>> suites_of_name;
       bool workflows_asked = false;
+      bool run_again = false;
+      std::string meanwhile;
       auto id = row.runs.size();
       for (auto const &run : row.runs) {
         auto suite = 100 + id;
-        if (run.replaced && !run.unlisted) { // A rerun stays in its suite.
+        if (run.replaced && run.rerun.empty()) { // A rerun stays in its suite.
           suite = newest_suite.try_emplace({run.name, run.workflow}, suite).first->second;
         } else {
           newest_suite.try_emplace({run.name, run.workflow}, suite);
           // One run to a page, and all workflows have the same display name.
           auto const page = [&](int workflow) {
             return std::format(
-              R"({{"workflow_runs":[{{"check_suite_id":{},"workflow_id":{},"path":".github/workflows/{}.yml","name":"CI"}}]}})",
-              suite, workflow, workflow);
+              R"({{"workflow_runs":[{{"check_suite_id":{},"workflow_id":{},"path":".github/workflows/{}.yml","name":"CI","status":"{}"}}]}})",
+              suite, workflow, workflow, run.rerun.empty() ? finished : run.rerun);
           };
           auto const add = [&](std::string &pages, int workflow) {
             pages += (pages.empty() ? "" : ",") + page(workflow);
@@ -2730,14 +2715,26 @@ jobs:
             add(late_workflows, std::abs(run.workflow));
           }
         }
-        suites_of_name[run.name].insert(suite);
+        if (!run.replaced) {
+          suites_of_name[run.name].insert(suite);
+        }
+        run_again = run_again
+                    || (!run.rerun.empty()
+                        && (!row.setting.contains("required") || row.setting.contains(run.name)));
         auto const json = std::format(
           R"({{"id":{},{}"name":"{}","status":"{}","conclusion":{},"check_suite":{{"id":{}}}}})",
           id--,
-          run.workflow == 0 || run.workflow == -1 ? R"("app":{"slug":"github-actions"},)" : "",
+          run.workflow == 0 || run.workflow == -1 || !run.rerun.empty()
+            ? R"("app":{"slug":"github-actions"},)"
+            : "",
           run.name, run.conclusion.empty() ? "in_progress" : "completed",
           run.conclusion.empty() ? "null" : "\"" + run.conclusion + "\"", suite);
         runs += (runs.empty() ? "" : ",") + json;
+        if (row.fails_meanwhile) {
+          meanwhile = std::format(
+            R"(,{{"id":99,"name":"{}","status":"completed","conclusion":"failure","check_suite":{{"id":{}}}}})",
+            run.name, suite);
+        }
         if (!run.replaced) {
           latest += (latest.empty() ? "" : ",") + json;
         }
@@ -2767,8 +2764,12 @@ jobs:
         }
         if (args.contains("/check-runs")) {
           looks += args.contains("filter=all") ? 0 : 1;
-          return {0, R"({"check_runs":[)" + (args.contains("filter=all") ? runs : latest) + "]}",
-                  "", false};
+          return {
+            0,
+            R"({"check_runs":[)"
+              + (args.contains("filter=all") ? runs : latest + (workflows_asked ? meanwhile : ""))
+              + "]}",
+            "", false};
         }
         if (args.contains("/actions/runs?")) {
           workflows_asked = true;
@@ -2788,7 +2789,7 @@ jobs:
       shipkit::PrShipOptions opts;
       opts.cwd = repo;
       opts.author_email = "1+o@users.noreply.github.com";
-      opts.max_waits = row.max_waits;
+      opts.max_waits = 1;
       opts.docs_only_skip_checks = row.docs_only;
       opts.allow_skipped_checks = row.allow_skipped;
       std::ostringstream said;
@@ -2804,10 +2805,10 @@ jobs:
                                            : shipkit::ExitCode::timeout))
           << label;
       }
-      expect(row.looks == 0 || looks == row.looks) << looks << label;
       expect(workflows_asked
-             == std::ranges::any_of(suites_of_name | std::views::values,
-                                    [](auto const &suites) { return suites.size() > 1; }))
+             == (run_again
+                 || std::ranges::any_of(suites_of_name | std::views::values,
+                                        [](auto const &suites) { return suites.size() > 1; })))
         << label;
       for (auto const &part : row.says) {
         expect(text.contains(part)) << part << " is missing in\n" << label;
@@ -4282,7 +4283,7 @@ jobs:
           return {0, "", "", false};
         }
         if (joined.find("/check-runs") != std::string::npos) {
-          ++reads;
+          reads += joined.contains("filter=all") ? 0 : 1; // Each look reads all attempts too.
           return {0, R"({"check_runs":[{"name":"ci","status":"in_progress","conclusion":null}]})",
                   "", false};
         }
@@ -4301,7 +4302,7 @@ jobs:
       auto const elapsed =
         std::chrono::duration_cast<std::chrono::seconds>(runner.fake_now->time_since_epoch())
           .count();
-      // Not refused: 6 waits, so 7 reads, 60s. Refused: the 360s total, one read per 10s.
+      // Not refused: 6 waits, so 7 looks, 60s. Refused: the 360s total, one look per 10s.
       expect(elapsed == (refused ? 360 : 60)) << elapsed;
       expect(reads == (refused ? 37 : 7)) << reads;
     }

@@ -107,6 +107,7 @@ struct WorkflowRunsPage {
     std::int64_t check_suite_id = 0;
     std::int64_t workflow_id = 0;
     std::string path;
+    std::string status;
   };
   std::vector<Run> workflow_runs;
 };
@@ -1033,25 +1034,26 @@ auto GitHubClient::fetch_check_runs(std::string_view repo, std::string_view head
   return runs;
 }
 
-auto GitHubClient::fetch_suite_workflows(std::string_view repo, std::string_view head_sha) const
-  -> std::map<std::int64_t, Workflow> {
+auto GitHubClient::fetch_workflow_runs(std::string_view repo, std::string_view head_sha) const
+  -> std::map<std::int64_t, WorkflowRun> {
   auto const listed =
     gh_retry({"api", "--paginate", "--slurp",
               "repos/" + std::string(repo)
                 + "/actions/runs?per_page=100&head_sha=" + std::string(head_sha)});
   constexpr glz::opts kOpts{.error_on_unknown_keys = false};
   std::vector<detail::WorkflowRunsPage> pages;
-  std::map<std::int64_t, Workflow> workflows;
+  std::map<std::int64_t, WorkflowRun> workflow_runs;
   if (listed && !glz::read<kOpts>(pages, *listed)) {
     for (auto const &page : pages) {
       for (auto const &run : page.workflow_runs) {
         if (run.check_suite_id != 0 && run.workflow_id != 0) {
-          workflows[run.check_suite_id] = {run.workflow_id, run.path};
+          workflow_runs[run.check_suite_id] = {run.workflow_id, run.path,
+                                               run.status == "completed"};
         }
       }
     }
   }
-  return workflows;
+  return workflow_runs;
 }
 
 auto GitHubClient::docs_only_verdict(std::string_view repo, std::string_view head_sha,
