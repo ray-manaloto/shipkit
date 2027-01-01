@@ -446,8 +446,8 @@ suite shipkit_tests = [] {
           write_file(target / tracked, "the only copy\n");
           expect(git_cmd(runner.real, target, {"status", "--porcelain"}).empty()) << mark;
         }
-        if (edited && mark == "index unreadable"
-            && std::ranges::contains(args, std::string("-v"))) {
+        // Only the question about the plans, which comes after the other checks.
+        if (edited && mark == "index unreadable" && args.back() == ".planning") {
           return {128, "", mark, false};
         }
         return runner.real.run(spec);
@@ -3057,6 +3057,8 @@ jobs:
                                    "second plan differs",
                                    "lock file",
                                    "merge with a stash",
+                                   "hidden edit",
+                                   "hidden edit after the copy",
                                    "edit after the copy",
                                    "new plan after the copy",
                                    "git refuses after the copy",
@@ -3130,6 +3132,11 @@ jobs:
         write_file(admin / "index.lock", "");
       } else if (mode == "merge with a stash") {
         (void)merge_with_stash(real, topic, "squashed.txt", later);
+      } else if (mode.starts_with("hidden edit")) {
+        (void)git_cmd(real, topic, {"update-index", "--skip-worktree", "squashed.txt"});
+        if (mode == "hidden edit") {
+          write_file(topic / "squashed.txt", "only copy");
+        }
       }
       auto const kept_before = snapshot(kept_plan.parent_path().parent_path());
       bool const kept_folder = std::filesystem::exists(kept_plan.parent_path().parent_path());
@@ -3213,6 +3220,9 @@ jobs:
                          / (mode.starts_with("edit") ? ".planning/plan-feat/late.md"
                                                      : ".planning/plan-late/late.md"),
                        "late");
+          }
+          if (mode == "hidden edit after the copy" && std::filesystem::exists(kept_plan)) {
+            write_file(topic / "squashed.txt", "only copy");
           }
           if (pulling && mode == "moved during pull") {
             advance();
@@ -3352,6 +3362,7 @@ jobs:
                            : mode == "second plan differs"   ? ".planning/plan-second/notes.md"
                            : mode == "lock file"             ? "index.lock"
                            : mode == "merge with a stash"    ? "(MERGE_HEAD)"
+                           : mode.starts_with("hidden edit") ? " marked: squashed.txt. "
                            : mode == "edit after the copy"   ? ".planning/plan-feat/late.md"
                            : mode == "new plan after the copy" ? ".planning/plan-late"
                            : mode.ends_with("other plan")      ? ".planning/plan-feat"
@@ -3374,7 +3385,9 @@ jobs:
         } else {
           expect(!landed && !landed.error().message.contains("Already saved")) << mode;
         }
-        if (mode == "edit after the copy") {
+        if (mode.starts_with("hidden edit")) {
+          expect(snapshot(topic)["squashed.txt"].contains("only copy")) << mode;
+        } else if (mode == "edit after the copy") {
           expect(std::filesystem::exists(topic / ".planning/plan-feat/late.md"));
         } else if (mode == "new plan after the copy") {
           expect(std::filesystem::exists(topic / ".planning/plan-late/late.md"));
@@ -5616,6 +5629,7 @@ jobs:
           auto const loose_name = branch == "wt/loose"       ? ".planning/notes.md"
                                   : branch == "wt/looselink" ? ".planning/current.md"
                                   : branch == "wt/gitlock"   ? "index.lock"
+                                  : branch == "wt/edited"    ? " marked: edited.txt. "
                                                              : "cannot preserve";
           expect(line.contains(loose_name)) << line;
           return true;
@@ -5733,6 +5747,12 @@ jobs:
     auto const hidden = add_merged("hidden");
     (void)git_cmd(runner, hidden, {"update-index", "--assume-unchanged", ".planning/README.md"});
     write_file(hidden / ".planning" / "README.md", "only copy");
+    // An edit outside `.planning` that Git was told to ignore, and a marked file without one.
+    auto const marked = add_merged("marked");
+    (void)git_cmd(runner, marked, {"update-index", "--skip-worktree", "marked.txt"});
+    auto const edited = add_merged("edited");
+    (void)git_cmd(runner, edited, {"update-index", "--skip-worktree", "edited.txt"});
+    write_file(edited / "edited.txt", "only copy");
     (void)git_cmd(runner, main_repo, {"push", "-q", "origin", "main"});
     write_file(tmp.path / "state" / "agy-learn" / "reviews.jsonl", reviews);
     prune();
@@ -5742,6 +5762,9 @@ jobs:
     expect(out.str().contains("mixed/.planning/notes.md: is not a plan folder")) << out.str();
     expect(read(hidden / ".planning" / "README.md") == "only copy");
     expect(out.str().contains("hidden/.planning/README.md: is not a plan folder")) << out.str();
+    expect(!fs::exists(marked) && !failed("wt/marked")) << out.str();
+    expect(read(edited / "edited.txt") == "only copy" && failed("wt/edited")) << out.str();
+    expect(out.str().contains(" marked: edited.txt. ")) << out.str();
   };
 
   "worktree rm and prune recognise legacy layouts with a root set"_test = [] {
@@ -6064,6 +6087,168 @@ jobs:
           (void)git(main_repo, {"branch", "-D", "wt/" + slug});
         }
       }
+    }
+  };
+
+  "worktree rm keeps edits that git status was told to leave out"_test = [] {
+    namespace fs = std::filesystem;
+    TempDir tmp("shipkit-hidden");
+    ScopedEnv git_no_sys("GIT_CONFIG_NOSYSTEM", "1");
+    ScopedEnv git_no_glob("GIT_CONFIG_GLOBAL", "/dev/null");
+    ScopedEnv home("HOME", tmp.path.string());
+    ScopedEnv root("SHIPKIT_WORKTREE_ROOT", (tmp.path / "work").string());
+    auto const main_repo = tmp.path / "repo";
+    std::string failing; // A Git command that fails.
+    fs::path vanishing; // A file that goes before Git compares it.
+    MockRunner runner;
+    runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+      if (spec.argv.front() == "hc") {
+        return {0, "[]", "", false};
+      }
+      if (spec.argv.front() == "ps") {
+        return {0, "1 0 S init\n", "", false};
+      }
+      if (!failing.empty() && std::ranges::contains(spec.argv, failing)) {
+        return {128, "", "fatal: not today", false};
+      }
+      if (!vanishing.empty() && std::ranges::contains(spec.argv, std::string("--index-info"))) {
+        fs::remove(std::exchange(vanishing, {}));
+      }
+      return runner.real.run(spec);
+    };
+    auto git = [&](fs::path const &where, std::vector<std::string> args) {
+      return git_cmd(runner, where, std::move(args));
+    };
+    (void)git(tmp.path, {"init", "-q", "-b", "main", main_repo.string()});
+    std::vector<std::string> const names{"a.txt", "-b", " ", "new\nline", "\xC3\xA4", "sub/c.txt"};
+    for (auto const &name : names) {
+      write_file(main_repo / name, "committed\n");
+    }
+    fs::create_symlink("a.txt", main_repo / "link");
+    write_file(main_repo / ".planning" / "plan-topic" / "notes.md", "committed\n");
+    (void)git(main_repo, {"add", "-A"});
+    (void)git(main_repo, {"commit", "-q", "-m", "base"});
+
+    struct Case {
+      std::string_view mode;
+      std::string_view refusal; // Empty: the worktree is removed.
+    };
+    for (std::string const mark : {"--assume-unchanged", "--skip-worktree"}) {
+      for (auto const &[mode, refusal] : std::initializer_list<Case>{
+             {"edited", " marked: a.txt. To see them there"},
+             {"forced", ""},
+             {"unedited", ""},
+             {"missing", ""},
+             {"touched", ""},
+             {"same size", " marked: a.txt. "},
+             {"executable", " marked: a.txt. "},
+             {"link", " marked: link. "},
+             {"space", " marked:  . "},
+             {"many", R"( marked:  , -b, a.txt and 3 more. )"},
+             {"newline", R"( marked: "new\nline". )"},
+             {"vanishing", " marked: a.txt. "},
+             {"ignore stat", " marked: a.txt. "},
+             {"split index", " marked: a.txt. "},
+             {"no list", "git ls-files"},
+             {"no index", "cannot look for hidden edits in "},
+             {"no answer", "cannot look for hidden edits in "},
+             {"no refresh", " marked:  , -b, a.txt and 4 more. "},
+             {"plans", ".planning/plan-topic with "},
+           }) {
+        auto const label = std::string(mode) + " " + mark;
+        auto const where = tmp.path / "work" / "repo" / "topic";
+        (void)git(main_repo, {"worktree", "add", "-q", "-b", "wt/topic", where.string()});
+        if (mode == "ignore stat") {
+          (void)git(main_repo, {"config", "core.ignoreStat", "true"});
+        } else if (mode == "split index") {
+          (void)git(where, {"update-index", "--split-index"});
+        }
+        auto marked = names;
+        marked.insert(marked.end(), {"link", ".planning/plan-topic/notes.md"});
+        std::vector<std::string> args{"update-index", mark, "--"};
+        args.insert(args.end(), marked.begin(), marked.end());
+        (void)git(where, args);
+
+        auto const file = where / "a.txt";
+        if (mode == "missing") {
+          fs::remove(file);
+        } else if (mode == "touched") {
+          write_file(file, "committed\n");
+          fs::last_write_time(file, fs::file_time_type::clock::now() - std::chrono::hours(1));
+        } else if (mode == "same size") {
+          auto const time = fs::last_write_time(file);
+          write_file(file, "COMMITTED\n");
+          fs::last_write_time(file, time);
+        } else if (mode == "executable") {
+          fs::permissions(file, fs::perms::owner_exec, fs::perm_options::add);
+        } else if (mode == "link") {
+          fs::remove(where / "link");
+          fs::create_symlink("sub/c.txt", where / "link");
+        } else if (mode == "space") {
+          write_file(where / " ", "only copy");
+        } else if (mode == "newline") {
+          write_file(where / "new\nline", "only copy");
+        } else if (mode == "many") {
+          for (auto const &name : names) {
+            write_file(where / name, "only copy");
+          }
+        } else if (mode == "plans") {
+          write_file(where / ".planning" / "plan-topic" / "notes.md", "only copy");
+        } else if (mode != "unedited" && mode != "no refresh") {
+          write_file(file, "only copy");
+        }
+        if (mode == "vanishing") {
+          vanishing = file;
+        }
+        expect(git(where, {"status", "--porcelain", "--untracked-files=all"}).empty()) << label;
+        fs::path const admin = git(where, {"rev-parse", "--absolute-git-dir"});
+        auto const before = snapshot(where);
+        auto const git_before = snapshot(admin);
+
+        failing = mode == "no list"      ? "ls-files"
+                  : mode == "no index"   ? "--index-info"
+                  : mode == "no answer"  ? "diff-files"
+                  : mode == "no refresh" ? "--refresh"
+                                         : "";
+        bool const forced = mode == "forced";
+        std::ostringstream out;
+        auto const result =
+          shipkit::run_worktree_rm(runner, {"topic", forced, false, main_repo}, out);
+        failing.clear();
+        std::string const message = result ? "" : result.error().message;
+        if (refusal.empty()) {
+          expect(result && result->removed_worktree && !fs::exists(where)) << label << message;
+        } else {
+          expect(!result && message.contains(refusal)) << label << message;
+          if (mode != "vanishing") {
+            expect(snapshot(where) == before) << label;
+          }
+          expect(snapshot(admin) == git_before) << label;
+          (void)git(main_repo, {"worktree", "remove", "--force", where.string()});
+          (void)git(main_repo, {"branch", "-D", "wt/topic"});
+        }
+        if (mode == "ignore stat") {
+          (void)git(main_repo, {"config", "--unset", "core.ignoreStat"});
+        }
+      }
+    }
+
+    // The files that a sparse checkout leaves out do not matter, an edit of a marked one does.
+    for (bool const edit : {false, true}) {
+      auto const where = tmp.path / "work" / "repo" / "sparse";
+      (void)git(main_repo, {"worktree", "add", "-q", "-b", "wt/sparse", where.string()});
+      (void)git(where, {"sparse-checkout", "set", "--cone", "--sparse-index", ".planning"});
+      expect(!fs::exists(where / "sub" / "c.txt"));
+      if (edit) {
+        (void)git(where, {"update-index", "--assume-unchanged", "a.txt"});
+        write_file(where / "a.txt", "only copy");
+      }
+      std::ostringstream out;
+      auto const result =
+        shipkit::run_worktree_rm(runner, {"sparse", false, false, main_repo}, out);
+      expect(result.has_value() == !edit && fs::exists(where) == edit)
+        << (result ? "" : result.error().message);
+      expect(!edit || (!result && result.error().message.contains(" marked: a.txt. ")));
     }
   };
 
