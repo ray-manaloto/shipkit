@@ -33,7 +33,7 @@ using Result = std::expected<T, Error>;
 #ifdef SHIPKIT_VERSION
   return SHIPKIT_VERSION;
 #else
-  return "0.2.0";
+  return "0.3.0";
 #endif
 }
 

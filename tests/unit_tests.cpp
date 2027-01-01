@@ -2355,6 +2355,7 @@ jobs:
       int workflow = 1;
       // Its run is started again between two requests, so only the first answer lists it.
       bool vanishes = false;
+      bool no_suite = false; // GitHub does not say which suite it is from.
     };
     using Names = std::vector<std::string>;
     struct Case {
@@ -2605,6 +2606,23 @@ jobs:
        red,
        {each + "ci in another app, suite 101 (failure)\n"},
        {unread}},
+      // Without a suite nobody knows whether two checks belong together (#150). One alone is clear.
+      {"",
+       {{"ci", "success", false, 1, false, true}, {"ci", "failure", false, 2, false, true}},
+       waits,
+       {each + "ci (" + unread},
+       {}},
+      {"",
+       {{"ci", "success", false, -1, false, true}, {"ci", "failure", false, -1, false, true}},
+       waits,
+       {each + "ci (" + unread},
+       {}},
+      {"",
+       {{"ci", "success", false, 1}, {"ci", "success", false, -1, false, true}},
+       waits,
+       {each + "ci (" + unread},
+       {}},
+      {"", {{"ci", "success", false, 1, false, true}}, green, {}, {each}},
       // A failure counts although its run is started again before the next request (#138).
       {"",
        {{"lint", "success", false, 3},
@@ -2718,8 +2736,9 @@ jobs:
             ? rerun_suite.try_emplace({run.name, run.workflow}, 100 + id).first->second
             : rerun_suite.insert_or_assign({run.name, run.workflow}, 100 + id).first->second;
         auto const json = std::format(
-          R"({{"id":{},"app":{{"slug":"{}"}},"check_suite":{{"id":{}}},"name":"{}","status":"{}","conclusion":{}}})",
-          id--, run.workflow < 0 ? "other" : "github-actions", suite, run.name,
+          R"({{"id":{},"app":{{"slug":"{}"}},"check_suite":{},"name":"{}","status":"{}","conclusion":{}}})",
+          id--, run.workflow < 0 ? "other" : "github-actions",
+          run.no_suite ? "null" : std::format(R"({{"id":{}}})", suite), run.name,
           run.conclusion.empty() ? "in_progress" : "completed",
           run.conclusion.empty() ? "null" : "\"" + run.conclusion + "\"");
         auto const add = [](std::string &to, std::string const &item) {
