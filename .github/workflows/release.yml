@@ -64,6 +64,11 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
         run: |
           version="${REF_NAME#v}"
+          notes="release-notes/${REF_NAME}.md"
+          if [[ ! -f "${notes}" || ! -s "${notes}" || -L "${notes}" || -L release-notes ]]; then
+            echo "ERROR: expected a nonempty release notes file at ${notes}" >&2
+            exit 1
+          fi
           VCPKG_ROOT="$(mise exec -- printenv VCPKG_ROOT)"
           export VCPKG_ROOT
           test -n "${VCPKG_ROOT}"
@@ -111,6 +116,12 @@ jobs:
     permissions:
       contents: write # Create GitHub release and upload release assets
     steps:
+      - name: Check out reviewed release notes
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /release-notes/
       - name: Download release tarballs
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -126,4 +137,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           REF_NAME: ${{ github.ref_name }}
-        run: gh release create "${REF_NAME}" --repo "${GH_REPO}" --verify-tag --generate-notes ./dist/*
+        run: |
+          gh release create "${REF_NAME}" --repo "${GH_REPO}" --verify-tag \
+            --notes-file "release-notes/${REF_NAME}.md" --generate-notes ./dist/*
