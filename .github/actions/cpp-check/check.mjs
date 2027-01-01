@@ -133,7 +133,7 @@ export function testStep(output) {
   // The last line of each number counts: a repeated test has several, and two tests can have the same name.
   const tests = new Map();
   for (const [, number, name, state] of text.matchAll(
-    /^ *(?:\d+\/\d+)? +Test +#(\d+): (.+?) \.{3,} *(?:\*{3})?(\S.*?) +[\d.]+ sec(?: .*)?$/gm,
+    /^ *(?:\d+\/\d+)? +Test +#(\d+): (.+) \.{3,} *(?:\*{3})?(\S.*?) +[\d.]+ sec(?: .*)?$/gm,
   ))
     tests.set(Number(number), { name, hasPassed: state === "Passed" });
   const passed = new Set([...tests].filter(([, { hasPassed }]) => hasPassed).map(([id]) => id));
@@ -185,7 +185,13 @@ export function trackedBelow(root) {
   return new Set(files.map((file) => relative(root, join(realpathSync(top), file))));
 }
 
-export const counts = (name, tracked) => UNITY.test(name) || (UNIT.test(name) && tracked.has(name));
+export function counts(name, tracked, root) {
+  if (!UNITY.test(name)) return UNIT.test(name) && tracked.has(name);
+  const file = join(root, name);
+  return [...readFileSync(file, "utf8").matchAll(/^#include "(.+)"$/gm)].some(([, path]) =>
+    tracked.has(relative(root, realpathSync(resolve(dirname(file), path)))),
+  );
+}
 
 // Which source files of this repository did the build compile, and how? Ninja knows every target, also one that
 // CMake leaves out of compile_commands.json. Some of them were not built.
@@ -202,7 +208,7 @@ function compiled(build, root) {
       ...entry,
       name: relative(root, realpathSync(resolve(entry.directory, entry.file))),
     }))
-    .filter(({ name }) => counts(name, tracked));
+    .filter(({ name }) => counts(name, tracked, root));
   if (!own.length) refuse("the preset built no source file of this repository");
   return own;
 }
@@ -326,8 +332,10 @@ export function weaker(settings) {
 export function findings(folder, log) {
   const reports = readdirSync(folder)
     .map((name) => plain(readFileSync(join(folder, name), "utf8")))
+    .map((text) => ({ text, rest: text.replaceAll(REFUSED_ALLOCATION, "") }))
     // An empty report counts: the sanitizer had something to say.
-    .filter((text) => !text || text.replaceAll(REFUSED_ALLOCATION, ""));
+    .filter(({ text, rest }) => !text || rest)
+    .map(({ rest }) => rest);
   const faults = reports.filter((text) => !SUPPRESSED.some((table) => table.test(text)));
   if (FINDING.test(plain(log))) faults.push(plain(log));
   if (faults.length) {
