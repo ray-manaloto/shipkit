@@ -1,7 +1,7 @@
 // Port of toolchains/tests/test_retry_macos.py, including its REST projections.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { retry, report } from "./policy.mjs";
+import { retry, retryWithWaits, report } from "./policy.mjs";
 import trial from "./macos-jobs.json" with { type: "json" };
 import recorded from "./shipkit.json" with { type: "json" };
 
@@ -126,6 +126,156 @@ test("incomplete or inconsistent evidence cannot authorize a write", () => {
     assert.throws(() => retry(f.run, f.env, f.get, f.post), /Incomplete/);
     assert.deepEqual(f.writes, []);
   }
+});
+
+// Return independent API snapshots and record the requested delays without sleeping.
+function replay(f, change) {
+  const waits = [];
+  const reads = [];
+  const get = (path) => {
+    const page = structuredClone(f.get(path));
+    reads.push(path);
+    change(page, path, waits);
+    return page;
+  };
+  const check = () => retryWithWaits(f.run, f.env, get, f.post, (ms) => waits.push(ms));
+  return { check, waits, reads };
+}
+
+test("wait 10, 30 and 60 seconds for the last job to finish before retrying", async () => {
+  const f = fixture();
+  const { check, waits } = replay(f, (page, path, elapsed) => {
+    if (page.jobs && elapsed.length < 3) page.jobs[0].status = "in_progress";
+  });
+  await check();
+  assert.deepEqual(waits, [10000, 30000, 60000]);
+  assert.deepEqual(f.writes, [[`actions/runs/${f.run.id}/rerun-failed-jobs`]]);
+});
+
+for (const key of ["jobs", "workflow_runs"]) {
+  test(`incomplete ${key} never authorize a restart or report`, async () => {
+    for (const breakList of [
+      (page) => page.total_count++,
+      (page) => page.total_count--,
+      (page) => (page[key][0].id = page[key][1].id),
+      (page) => (page[key][0].id = 0),
+      (page) => delete page.total_count,
+      (page) => delete page[key],
+    ]) {
+      for (const make of [fixture, () => publication(1)]) {
+        const f = make();
+        const { check, waits } = replay(f, (page) => {
+          if (page[key]) breakList(page);
+        });
+        await assert.rejects(check, /Incomplete/);
+        assert.deepEqual(waits, [10000, 30000, 60000]);
+        assert.deepEqual(f.writes, []);
+      }
+    }
+  });
+}
+
+test("unknown run identity cannot silently lower the total attempts", async () => {
+  for (const field of ["head_repository", "head_branch", "event", "run_number", "run_attempt"]) {
+    const f = fixture();
+    const { check, waits } = replay(f, (page) => {
+      if (page.workflow_runs) delete page.workflow_runs[1][field];
+    });
+    await assert.rejects(check, /Incomplete workflow history/);
+    assert.deepEqual(waits, [10000, 30000, 60000]);
+    assert.deepEqual(f.writes, []);
+  }
+});
+
+test("jobs and history share one wait budget even at the report limit", async () => {
+  for (const resolves of [true, false]) {
+    const f = fixture();
+    f.env.MAX_ATTEMPTS = "2";
+    const { check, waits } = replay(f, (page, path, elapsed) => {
+      if (page.jobs && elapsed.length === 0) page.total_count++;
+      if (page.workflow_runs && (!resolves || elapsed.length < 3)) page.total_count++;
+    });
+    if (resolves) assert.deepEqual(await check(), { exhausted: true, pr: 66 });
+    else await assert.rejects(check, /Incomplete workflow history/);
+    assert.deepEqual(waits, [10000, 30000, 60000]);
+    assert.deepEqual(f.writes, []);
+  }
+});
+
+test("a failed test on the second job page cannot be missed", async () => {
+  const f = caller(
+    "macos",
+    Array.from({ length: 100 }, (_, i) => `test ${i}`),
+  );
+  f.attempt.jobs[100].conclusion = "failure";
+  const { check, waits, reads } = replay(f, (page) => {
+    if (page.jobs) page.jobs = page.jobs.slice(0, 100);
+  });
+  await assert.rejects(check, /100/);
+  assert.equal(reads.length, 1);
+  assert.deepEqual(waits, []);
+  assert.deepEqual(f.writes, []);
+});
+
+test("a moving page boundary cannot hide a newer workflow run", async () => {
+  const f = fixture();
+  while (f.history.length < 101) {
+    const previous = f.history.at(-1);
+    f.history.push({
+      ...previous,
+      id: previous.id - 1,
+      run_number: previous.run_number - 1,
+      head_repository: { full_name: "fork/tools" },
+    });
+  }
+  const { check, waits, reads } = replay(f, (page) => {
+    if (!page.workflow_runs) return;
+    page.workflow_runs = page.workflow_runs.slice(0, 100);
+    // Between pages a new run pushes the old last entry onto page two.
+    f.history.unshift(f.newer);
+  });
+  await assert.rejects(check, /100/);
+  assert.equal(reads.filter((path) => path.includes("/runs?")).length, 1);
+  assert.deepEqual(waits, []);
+  assert.deepEqual(f.writes, []);
+});
+
+test("even a matching count cannot authorize more than 100 jobs or runs", async () => {
+  for (const key of ["jobs", "workflow_runs"]) {
+    for (const count of [100, 101]) {
+      const f = publication(1);
+      const { check } = replay(f, (page) => {
+        if (!page[key]) return;
+        while (page[key].length < count) {
+          const last = page[key].at(-1);
+          page[key].push({ ...last, id: last.id + 1000 });
+        }
+        page.total_count = count;
+      });
+      if (count === 100) {
+        await check();
+        assert.deepEqual(f.writes, [[`actions/runs/${f.run.id}/rerun-failed-jobs`]]);
+      } else {
+        await assert.rejects(check, /100/);
+        assert.deepEqual(f.writes, []);
+      }
+    }
+  }
+});
+
+test("a failed restart request is never replayed by the list retry loop", async () => {
+  const f = fixture();
+  const waits = [];
+  const post = (route) => {
+    f.post(route);
+    throw new Error("Incomplete response from POST");
+  };
+  await assert.rejects(
+    retryWithWaits(f.run, f.env, f.get, post, (ms) => waits.push(ms)),
+    /POST/,
+  );
+  assert.deepEqual(waits, []);
+  assert.deepEqual(f.writes, [[`actions/runs/${f.run.id}/rerun-failed-jobs`]]);
 });
 
 function replaced() {

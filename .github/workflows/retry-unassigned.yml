@@ -60,7 +60,6 @@ jobs:
       contents: read # Read the live branch tip.
       pull-requests: read # Verify the open PR and its head.
     outputs:
-      exhausted: ${{ steps.retry.outputs.exhausted }}
       pr: ${{ steps.retry.outputs.pr }}
     steps:
       - name: Inspect the run without checking out its code
@@ -79,7 +78,7 @@ jobs:
   report:
     name: Track an exhausted head
     needs: retry
-    if: ${{ needs.retry.outputs.exhausted == 'true' }}
+    if: ${{ needs.retry.result == 'success' && needs.retry.outputs.pr != '' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:

@@ -1,5 +1,6 @@
 // Moved from toolchains/ci/retry_macos.py (PRs #8 and #10).
 import assert from "node:assert/strict";
+import { setTimeout as sleep } from "node:timers/promises";
 
 const MAX_ATTEMPTS = 48;
 const NO_RUNNER = "The job was not acquired by Runner of type hosted";
@@ -48,22 +49,37 @@ export function unassigned(job, get) {
   );
 }
 
-function canRetry(run, env, get) {
-  const skipped = names(env.SKIPPED);
-  const aggregates = names(env.AGGREGATES);
+class IncompleteList extends Error {}
+const emptyList = (items, total) => total === 0 && Array.isArray(items) && items.length === 0;
+
+function checkList(items, total, name, valid) {
+  // Joining two changing pages can silently drop a failed job or a newer run.
+  if (total > 100 || items?.length > 100)
+    throw new Error(`Incomplete ${name}. Refusing more than 100 entries.`);
+  if (
+    !Array.isArray(items) ||
+    !items.length ||
+    items.length !== total ||
+    !items.every((item) => positive(item?.id) && valid(item)) ||
+    new Set(items.map((item) => item.id)).size !== total
+  )
+    throw new IncompleteList(`Incomplete ${name}. Refusing to retry.`);
+}
+
+function attemptJobs(run, get) {
   const { jobs, total_count } = get(
     `actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`,
   );
   // A newer push can cancel a waiting run before GitHub creates its jobs.
-  if (run.conclusion === "cancelled" && jobs.length === 0 && total_count === 0) return false;
-  assert(
-    jobs.length &&
-      jobs.length === total_count &&
-      new Set(jobs.map((job) => job.id)).size === total_count &&
-      jobs.every((job) => positive(job.id) && job.status === "completed"),
-    "Incomplete job list. Refusing to retry.",
-  );
+  if (run.conclusion === "cancelled" && emptyList(jobs, total_count)) return [];
+  checkList(jobs, total_count, "job list", (job) => job.status === "completed");
+  return jobs;
+}
 
+function canRetry(run, env, get, jobs) {
+  if (!jobs.length) return false;
+  const skipped = names(env.SKIPPED);
+  const aggregates = names(env.AGGREGATES);
   for (const name of aggregates) {
     assert(
       jobs.filter((job) => job.name === name).length === 1,
@@ -90,39 +106,37 @@ function canRetry(run, env, get) {
   return missingRunner;
 }
 
-function attempts(run, get) {
-  // Separate publications can use the same recipe commit with different
-  // dispatch inputs. Only a newer attempt of this run can supersede it.
-  if (run.event === "workflow_dispatch") return run.run_attempt;
-
+function attempts(run, get, limit) {
   // Reopening a PR can create a fresh run ID with run_attempt=1 on the same
   // commit. Count every attempt of this workflow on that head, even across IDs.
   const { workflow_runs: runs, total_count } = get(
     `actions/workflows/${run.workflow_id}/runs?head_sha=${run.head_sha}&per_page=100`,
   );
-  assert(
-    runs.length === total_count &&
-      new Set(runs.map((r) => r.id)).size === total_count &&
-      runs.every(
-        (r) =>
-          positive(r.id) &&
-          positive(r.run_number) &&
-          positive(r.run_attempt) &&
-          r.workflow_id === run.workflow_id &&
-          r.head_sha === run.head_sha,
+  // A dispatch at its own limit needs no other run to establish exhaustion.
+  const manual = run.event === "workflow_dispatch";
+  if (manual && run.run_attempt >= limit && emptyList(runs, total_count)) return run.run_attempt;
+  checkList(
+    runs,
+    total_count,
+    "workflow history",
+    (r) =>
+      positive(r.run_number) &&
+      positive(r.run_attempt) &&
+      r.workflow_id === run.workflow_id &&
+      r.head_sha === run.head_sha &&
+      [r.head_repository?.full_name, r.head_branch, r.event].every(
+        (value) => typeof value === "string" && value.trim(),
       ),
-    "Incomplete workflow history. Refusing to retry.",
   );
   const same = runs.filter((r) => r.head_repository?.full_name === run.head_repository.full_name);
   const sameTrigger = same.filter(
     (r) => r.head_branch === run.head_branch && r.event === run.event,
   );
   const current = sameTrigger.find((r) => r.id === run.id);
-  if (
-    current?.run_attempt !== run.run_attempt ||
-    sameTrigger.some((r) => r.run_number > current.run_number)
-  )
-    return;
+  if (current?.run_attempt !== run.run_attempt) return;
+  // Publications with different inputs have independent budgets on the same commit.
+  if (manual) return run.run_attempt;
+  if (sameTrigger.some((r) => r.run_number > current.run_number)) return;
   return same.reduce((sum, r) => sum + r.run_attempt, 0);
 }
 
@@ -166,6 +180,19 @@ export function canRecover(pr, get) {
   );
 }
 
+// Restart the reads after a partial response. Both lists share 100 seconds.
+// Only checkList can request a wait, so a failed write is never replayed.
+export async function retryWithWaits(run, env, get, post, wait = sleep) {
+  for (const delay of [10, 30, 60, 0]) {
+    try {
+      return retry(run, env, get, post);
+    } catch (error) {
+      if (!(error instanceof IncompleteList) || !delay) throw error;
+      await wait(delay * 1000);
+    }
+  }
+}
+
 export function retry(run, env, get, post) {
   const limit = attemptLimit(env.MAX_ATTEMPTS);
   const repo = env.GITHUB_REPOSITORY;
@@ -195,12 +222,12 @@ export function retry(run, env, get, post) {
   const recover = isPr && run.conclusion === "success" && group;
   if (!recover) {
     if (!["failure", "cancelled"].includes(run.conclusion)) return;
-    if (!canRetry(run, env, get)) return;
+    if (!canRetry(run, env, get, attemptJobs(run, get))) return;
   }
 
   // Re-read the run and head after classification. Late deliveries, a
   // concurrent manual retry and a moved/closed PR must all be harmless.
-  const count = attempts(run, get);
+  const count = attempts(run, get, limit);
   if (!count) return;
   const root = `actions/runs/${run.id}`;
   const live = get(root);
