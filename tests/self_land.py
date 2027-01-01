@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -11,8 +12,15 @@ import tempfile
 import time
 
 
+def no_report(text):
+    """An expected failure must not be one of a sanitizer."""
+    assert not re.search("Sanitizer|runtime error:", text), text
+    return text
+
+
 def private_env(root, hc):
     return {
+        **{name: value for name, value in os.environ.items() if name.endswith("SAN_OPTIONS")},
         "PATH": os.pathsep.join((str(root / "bin"), str(hc.parent), os.environ["PATH"])),
         "HOME": str(root),
         "XDG_STATE_HOME": str(root / "state"),
@@ -57,6 +65,7 @@ def check(root, shipkit, hc, compiler, env):
         capture_output=True, text=True, timeout=10,
     )
     assert invalid.returncode == 3
+    no_report(invalid.stderr)
     refusal = json.loads(invalid.stdout)
     assert refusal["ok"] is False and refusal["exit_code"] == 3 and "GH_HOST" in refusal["error"]
     sha = run("git", "rev-parse", "HEAD", cwd=topic)
@@ -85,7 +94,7 @@ def check(root, shipkit, hc, compiler, env):
                     [shipkit, "pr", "land", "--print-self-tab"],
                     cwd=topic, env=env, capture_output=True, text=True, timeout=30,
                 )
-                assert blocked.returncode and f"(PID {occupant.pid})" in blocked.stderr, blocked
+                assert blocked.returncode == 3 and f"(PID {occupant.pid})" in no_report(blocked.stderr), blocked
             finally:
                 occupant.kill()
                 occupant.wait(timeout=5)
@@ -181,6 +190,7 @@ case "$1 $2" in""",
                 assert "shipkit-land.lock" in said, said
                 waiting.send_signal(signal.SIGTERM)
                 assert waiting.wait(timeout=10) == 128 + signal.SIGTERM, waiting
+                no_report(said + waiting.stdout.read())
             finally:
                 # Leaving the block waits without a limit for a landing that still runs.
                 waiting.kill()
@@ -244,6 +254,8 @@ touch "$2/resumed"
             ):
                 break
             time.sleep(0.1)
+        for log in root.glob("*.log"):
+            no_report(log.read_text())
         rejected_env = (root / "invalid-env.log").read_text()
         assert "refused unverified Herdr handoff" in rejected_env and "fixture-proxy" not in rejected_env
         rejected = (root / "invalid-host.log").read_text()

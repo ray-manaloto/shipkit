@@ -310,6 +310,20 @@ writes a fresh trace and a `build/clang23-profile/xray.*/account.csv` report.
 The task checks for a symbolized worktree audit function. Branch count and
 Git subprocess time affect this workload. Keep raw traces local.
 
+### Sanitizers and coverage
+
+`cmake/presets/checks.json` has one workflow per compiler and check, for example
+`cmake --workflow --preset linux-gcc16-asan`. The compilers are `linux-gcc16`,
+`linux-clang23` and, on macOS, `appleclang`. The checks are `asan` (with UBSan
+and, on Linux, the leak check), `tsan` and `coverage`. The dependencies are built with the
+same sanitizer. A coverage workflow leaves the raw counters in its build folder.
+A second run adds to them, so start with a new folder to measure again.
+`COVERAGE_COMMAND` in the CMake cache names the matching gcov tool.
+
+Two of the AppleClang workflows are for local use only. With `appleclang-tsan` the
+tests take 50 minutes on a hosted runner. With `appleclang-asan` the
+tests fail in some runs, cause unknown (#133).
+
 ### Build metrics
 
 With CMake 4.5 or newer, run `cmake --workflow --preset gcc16-metrics` or

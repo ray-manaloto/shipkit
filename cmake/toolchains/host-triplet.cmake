@@ -1,6 +1,7 @@
-# Toolchain wrapper for gcc16-debug and clang23-debug: choose the vcpkg triplet of this host,
-# <arch>-<os>-<SHIPKIT_COMPILER>, then load the vcpkg toolchain. Explicit per-platform presets
-# (linux-x64-gcc16-debug, ...) set VCPKG_TARGET_TRIPLET themselves and keep using vcpkg.cmake directly.
+# Toolchain wrapper for gcc16-debug, clang23-debug and the presets in cmake/presets/checks.json: choose
+# the vcpkg triplet of this host, <arch>-<os>-<SHIPKIT_COMPILER>[-<SHIPKIT_SANITIZER>], then load the
+# vcpkg toolchain. Explicit per-platform presets (linux-x64-gcc16-debug, ...) set VCPKG_TARGET_TRIPLET
+# themselves and keep using vcpkg.cmake directly.
 
 include_guard(GLOBAL)
 
@@ -29,6 +30,9 @@ if(NOT VCPKG_TARGET_TRIPLET)
   endif()
 
   set(_shipkit_triplet "${_shipkit_arch}-${_shipkit_os}-${SHIPKIT_COMPILER}")
+  if(SHIPKIT_SANITIZER MATCHES "^(asan|tsan)$")
+    string(APPEND _shipkit_triplet "-${SHIPKIT_SANITIZER}")
+  endif()
   set(VCPKG_TARGET_TRIPLET "${_shipkit_triplet}" CACHE STRING "vcpkg triplet for this host")
 endif()
 
