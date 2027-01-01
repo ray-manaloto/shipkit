@@ -92,6 +92,7 @@ struct GhCheckRunItemJson {
   std::string name;
   std::string status;
   std::optional<std::string> conclusion;
+  std::optional<std::string> html_url;
 };
 
 struct GhCheckRunsPageJson {
@@ -1013,7 +1014,8 @@ auto GitHubClient::fetch_check_runs(std::string_view repo, std::string_view head
   for (auto const &page : pages) {
     for (auto const &cr : *page.check_runs) {
       runs.push_back(CheckRun{cr.name, cr.status, cr.conclusion.value_or(""), cr.id,
-                              cr.app && cr.app->slug == "github-actions"});
+                              cr.app && cr.app->slug == "github-actions",
+                              cr.html_url.value_or("")});
     }
   }
   return runs;

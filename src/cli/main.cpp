@@ -10,6 +10,7 @@
 #include "shipkit/herdr_tidy.hpp"
 #include "shipkit/git.hpp"
 #include "shipkit/pr_land.hpp"
+#include "shipkit/pr_merged.hpp"
 #include "shipkit/pr_ship.hpp"
 #include "shipkit/process.hpp"
 #include "shipkit/types.hpp"
@@ -168,6 +169,15 @@ auto main(int argc, char **argv) -> int {
   pr_land->add_flag("--no-audit-warn", land_opts.no_audit_warn,
                     "Skip stale branch doctor warnings");
 
+  shipkit::PrMergedOptions merged_opts;
+  auto *pr_merged = pr_cmd->add_subcommand(
+    "merged", "Say whether a PR is merged at a commit, or why not (read-only, never merges)");
+  pr_merged->add_option("--pr", merged_opts.pr_number, "PR number")->required();
+  pr_merged->add_option("--sha", merged_opts.head_sha, "Full PR head commit")->required();
+  pr_merged->add_option("--base", merged_opts.base_branch, "Expected base branch");
+  pr_merged->add_option("--wait", merged_opts.wait, "How long to wait while the PR is queued")
+    ->default_val("0s");
+
   // worktree group
   auto *wt_cmd = app.add_subcommand("worktree", "Git worktree lifecycle and audit");
   wt_cmd->footer(
@@ -288,6 +298,15 @@ auto main(int argc, char **argv) -> int {
       emit_json_ok(*res);
     }
     return 0;
+  }
+
+  if (pr_merged->parsed()) {
+    std::string const prefix = json_out ? "" : "SHIPKIT_RESULT ";
+    (void)shipkit::run_pr_merged(
+      runner, merged_opts, std::cerr, [&](shipkit::PrMergedReport const &report) {
+        shipkit::set_result_line(prefix + shipkit::to_json_line(report) + '\n', report.exit);
+      });
+    return shipkit::finish_with_result_line();
   }
 
   if (pr_land->parsed() && land_print_helper_env) {
