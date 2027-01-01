@@ -77,7 +77,7 @@ elseif(FAULT STREQUAL "skipped-options")
     idle
     PROPERTIES
       SKIP_RETURN_CODE 77
-      ENVIRONMENT "ASAN_OPTIONS=exitcode=77:log_path=${CMAKE_BINARY_DIR}/hidden"
+      ENVIRONMENT "ASAN_OPTIONS=abort_on_error=0:exitcode=77:log_path=${CMAKE_BINARY_DIR}/hidden"
   )
 elseif(FAULT STREQUAL "twin")
   # Two tests with one name: the program is disabled, the other one passes.
