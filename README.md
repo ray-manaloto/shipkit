@@ -360,6 +360,8 @@ cannot hide a line. Gaps that remain:
 
 - Coverage measures only code that the compiler emits. An inline function or template
   in a header that nobody uses has no line in the report.
+- Coverage counts lines. Several functions on one line, for example from one macro,
+  or a lambda in the line that passes it on, count as covered when one of them ran.
 - A macro from outside the repository can still hide a function from the coverage.
 - The check misses a report from a child process when the test drops its output and
   its exit code, and either gives it an empty environment or uses GCC's UBSan together
