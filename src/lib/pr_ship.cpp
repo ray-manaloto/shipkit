@@ -101,13 +101,6 @@ auto ask_each_workflow(GitHubClient const &gh, std::string const &repo, std::str
     auto const wait = [&](std::string const &why) {
       not_good.push_back(name + " (waiting: " + why + ")");
     };
-    if (paths && paths->empty()) {
-      paths = gh.fetch_workflow_paths(repo, head);
-    }
-    if (!paths) {
-      wait(paths.error().message);
-      continue;
-    }
     if (std::ranges::any_of(same_name, is_skip)) {
       // A skip must not hide a failure here either.
       if (attempts && attempts->empty()) {
@@ -118,6 +111,15 @@ auto ask_each_workflow(GitHubClient const &gh, std::string const &repo, std::str
         continue;
       }
       add(*attempts);
+    }
+    if (std::ranges::any_of(same_name, &CheckRun::github_actions)) {
+      if (paths && paths->empty()) {
+        paths = gh.fetch_workflow_paths(repo, head);
+      }
+      if (!paths) {
+        wait(paths.error().message);
+        continue;
+      }
     }
     std::ranges::sort(same_name, std::ranges::greater{}, &CheckRun::id);
     std::map<std::string, CheckRuns> workflows;
@@ -628,7 +630,7 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
       out << "pr:ship: several workflows have a check of this name, and each has to pass: "
           << util::join(not_good, "; ") << '\n';
       if (!failed.empty() || !not_allowed.empty()) {
-        failed_on_head.append_range(failed);
+        failed_on_head.insert(failed_on_head.end(), failed.begin(), failed.end());
         verdict = "RED";
         break;
       }
