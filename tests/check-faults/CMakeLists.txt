@@ -75,7 +75,9 @@ elseif(FAULT STREQUAL "skipped-options")
   add_test(NAME idle COMMAND faults skipped-heap)
   set_tests_properties(
     idle
-    PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "ASAN_OPTIONS=exitcode=77:log_path=/dev/null"
+    PROPERTIES
+      SKIP_RETURN_CODE 77
+      ENVIRONMENT "ASAN_OPTIONS=exitcode=77:log_path=${CMAKE_BINARY_DIR}/hidden"
   )
 elseif(FAULT STREQUAL "twin")
   # Two tests with one name: the program is disabled, the other one passes.
