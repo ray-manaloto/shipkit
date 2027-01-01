@@ -7,11 +7,15 @@
 #include <array>
 #include <cctype>
 #include <cerrno>
+#include <cstdint>
+#include <cstdio>
 #include <expected>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -19,6 +23,40 @@
 #include <vector>
 
 namespace shipkit::util {
+
+namespace detail {
+struct CloseFile {
+  void operator()(std::FILE *file) const { (void)std::fclose(file); }
+};
+using OpenFile = std::unique_ptr<std::FILE, CloseFile>;
+
+// The next bytes, fewer than `part` holds only at the end of the file. Nothing after a failed read,
+// which a std::ifstream of libc++ reports as the end.
+[[nodiscard]] inline auto read_part(OpenFile const &file, std::span<char> part)
+  -> std::optional<std::size_t> {
+  auto const count = std::fread(part.data(), 1, part.size(), file.get());
+  return std::ferror(file.get()) != 0 ? std::nullopt : std::optional(count);
+}
+} // namespace detail
+
+// The whole file or an error, never only the part before a failed read.
+[[nodiscard]] inline auto read_file(std::filesystem::path const &path)
+  -> std::expected<std::string, std::string> {
+  detail::OpenFile const file(std::fopen(path.c_str(), "rb"));
+  std::string text;
+  std::array<char, 16384> part{};
+  while (file) {
+    auto const count = detail::read_part(file, part);
+    if (!count) {
+      break;
+    }
+    text.append(part.data(), *count);
+    if (*count < part.size()) {
+      return text;
+    }
+  }
+  return std::unexpected(path.string() + ": cannot read");
+}
 
 [[nodiscard]] inline auto trim(std::string_view sv) -> std::string_view {
   while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front())) != 0) {
@@ -273,25 +311,43 @@ namespace detail {
 [[nodiscard]] inline auto same_file_bytes(std::filesystem::path const &a,
                                           std::filesystem::path const &b)
   -> std::expected<bool, std::string> {
-  std::ifstream in_a(a, std::ios::binary);
-  std::ifstream in_b(b, std::ios::binary);
-  if (!in_a.is_open() || !in_b.is_open()) {
-    return std::unexpected((in_a.is_open() ? b : a).string() + ": cannot read");
+  std::error_code ec;
+  auto const size = std::filesystem::file_size(a, ec);
+  if (ec) {
+    return plan_error(a, "cannot read", ec);
+  }
+  auto const size_b = std::filesystem::file_size(b, ec);
+  if (ec) {
+    return plan_error(b, "cannot read", ec);
+  }
+  if (size != size_b) {
+    return false;
+  }
+  OpenFile const in_a(std::fopen(a.c_str(), "rb"));
+  OpenFile const in_b(std::fopen(b.c_str(), "rb"));
+  if (!in_a || !in_b) {
+    return std::unexpected((in_a ? b : a).string() + ": cannot read");
   }
   std::array<char, 16384> part_a{};
   std::array<char, 16384> part_b{};
-  while (in_a && in_b) {
-    in_a.read(part_a.data(), part_a.size());
-    in_b.read(part_b.data(), part_b.size());
-    if (in_a.bad() || in_b.bad()) {
-      return std::unexpected((in_a.bad() ? a : b).string() + ": cannot read");
+  for (std::uintmax_t total = 0;;) {
+    auto const count = read_part(in_a, part_a);
+    auto const count_b = read_part(in_b, part_b);
+    if (!count || !count_b) {
+      return std::unexpected((count ? b : a).string() + ": cannot read");
     }
-    if (in_a.gcount() != in_b.gcount()
-        || !std::equal(part_a.begin(), part_a.begin() + in_a.gcount(), part_b.begin())) {
+    if (!std::ranges::equal(std::span(part_a).first(*count), std::span(part_b).first(*count_b))) {
       return false;
     }
+    total += *count;
+    if (*count == part_a.size()) {
+      continue;
+    }
+    if (total != size) {
+      return std::unexpected(a.string() + ": changed while it was read");
+    }
+    return true;
   }
-  return true;
 }
 
 // The same names, kinds, bytes and link targets on both sides, and nothing more on either. Times

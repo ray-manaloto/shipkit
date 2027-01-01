@@ -1,9 +1,7 @@
 #include "shipkit/config.hpp"
 
 #include <charconv>
-#include <fstream>
 #include <glaze/glaze.hpp>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -201,16 +199,6 @@ auto parse_toml_string_array(std::string_view raw) -> std::optional<std::vector<
   return items;
 }
 
-auto read_file_text(std::filesystem::path const &p) -> std::optional<std::string> {
-  std::ifstream ifs(p, std::ios::binary);
-  if (!ifs.is_open()) {
-    return std::nullopt;
-  }
-  std::ostringstream oss;
-  oss << ifs.rdbuf();
-  return oss.str();
-}
-
 } // namespace
 
 auto split_declared_checks(std::string_view raw) -> std::vector<std::string> {
@@ -247,7 +235,7 @@ auto load_repo_config(std::filesystem::path const &repo_root) -> Result<ShipConf
   if (fs_ec || !std::filesystem::is_regular_file(tgt_st)) {
     return err(ExitCode::refused, path.string() + " is not a readable regular file");
   }
-  auto raw = read_file_text(path);
+  auto raw = util::read_file(path);
   if (!raw.has_value()) {
     return err(ExitCode::refused, "cannot read " + path.string());
   }
@@ -404,7 +392,7 @@ auto discover_mise_hook(ProcessRunner &runner, std::filesystem::path const &repo
 }
 
 auto read_mise_local_plan_id(std::filesystem::path const &worktree_root) -> std::string {
-  auto raw = read_file_text(worktree_root / "mise.local.toml");
+  auto raw = util::read_file(worktree_root / "mise.local.toml");
   if (!raw.has_value()) {
     return "";
   }

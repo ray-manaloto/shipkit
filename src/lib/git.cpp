@@ -1040,7 +1040,12 @@ auto GitClient::worktree_remove(std::filesystem::path const &wt_dir, bool force,
     if (!ready) {
       return refuse(ready.error());
     }
-    if (auto same = util::plans_are_saved(wt_dir, *plan_archive, *tracked); !same) {
+    // A file may have been marked as unchanged meanwhile. Git does not notice its edits.
+    auto const tracked_now = tracked_files();
+    if (!tracked_now) {
+      return refuse(tracked_now.error());
+    }
+    if (auto same = util::plans_are_saved(wt_dir, *plan_archive, *tracked_now); !same) {
       return refuse_plans(same.error());
     }
   }
