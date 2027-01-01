@@ -249,6 +249,46 @@ function cppCore() {
   );
 }
 
+for (const [scenario, missing, failed, aggregates, skipped] of [
+  ["skipped dependents", "macos", "tests", [], ["package", "publish"]],
+  ["a failed collector", "macos", "tests", ["ci"], []],
+  ["a failed job allowed only to skip", "mac gate", "macos", [], ["macos"]],
+]) {
+  test("no restart: a missing runner and a test failure with " + scenario, () => {
+    const f = caller(
+      missing,
+      [failed],
+      aggregates,
+      skipped.filter((name) => name !== failed),
+    );
+    f.env.SKIPPED = JSON.stringify(skipped);
+    const testJob = f.attempt.jobs[1];
+    testJob.conclusion = "failure";
+    assert.equal(f.check(), undefined);
+    testJob.conclusion = "success";
+    f.check(true);
+  });
+}
+
+test("a partial rerun retains a failed test beside the newly unassigned Mac job", () => {
+  // rust-lang/cargo 46561766175 reran docs on Dec 2. The failed resolver from Dec 1
+  // appeared under a new ID and attempt number. Plant it beside a missing Mac.
+  const f = caller("macos", ["resolver"]);
+  f.run.run_attempt = f.live.run_attempt = f.job.run_attempt = f.history[0].run_attempt = 2;
+  f.run.run_started_at = "2026-12-02T00:27:38Z";
+  const resolver = f.attempt.jobs[1];
+  Object.assign(resolver, {
+    id: 143112201583,
+    run_attempt: 2,
+    completed_at: "2026-12-01T02:34:01Z",
+    conclusion: "failure",
+    steps: [{ name: "Run cargo test -p resolver-tests", conclusion: "failure" }],
+  });
+  assert.equal(f.check(), undefined);
+  resolver.conclusion = "success";
+  f.check(true);
+});
+
 test("cpp-core: retry an unassigned build alongside its failed ci collector", () => {
   cppCore().check(true);
 });
