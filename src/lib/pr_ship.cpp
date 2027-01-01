@@ -94,8 +94,9 @@ auto ask_each_workflow(GitHubClient const &gh, std::string const &repo, std::str
       }
     };
     add(runs);
-    if (std::ranges::all_of(
-          same_name, [&](auto const *run) { return run->suite == same_name.front()->suite; })) {
+    if (same_name.size() == 1 || std::ranges::all_of(same_name, [&](auto const *run) {
+          return run->suite != 0 && run->suite == same_name.front()->suite;
+        })) {
       continue;
     }
     auto const wait = [&](std::string const &why) {
@@ -124,8 +125,9 @@ auto ask_each_workflow(GitHubClient const &gh, std::string const &repo, std::str
     std::ranges::sort(same_name, std::ranges::greater{}, &CheckRun::id);
     std::map<std::string, CheckRuns> workflows;
     for (auto const *run : same_name) {
-      workflows[run->github_actions ? (*paths)[run->suite]
-                                    : "another app, suite " + std::to_string(run->suite)]
+      workflows[run->suite == 0       ? ""
+                : run->github_actions ? (*paths)[run->suite]
+                                      : "another app, suite " + std::to_string(run->suite)]
         .push_back(run);
     }
     if (workflows.contains("")) {
