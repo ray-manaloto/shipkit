@@ -118,7 +118,7 @@ jobs:
         with:
           token: ${{ steps.app.outputs.token }}
           groups: ${{ matrix.group }}
-          version: 2026.12.22
+          version: 2026.12.23
       - name: Check the new tip and request GitHub auto-merge if enabled
         uses: $/.github/actions/vcpkg-merge
         env:
