@@ -82,21 +82,36 @@ It calls the [shared workflow](.github/workflows/retry-unassigned.yml) without c
 code or downloading artifacts. Only the retry job has `actions: write`. It checks the current
 attempt, the open PR or `main` tip and every unsuccessful job. It asks GitHub to rerun failed
 jobs only for cancellations with zero steps, no assigned runner and GitHub's hosted runner
-acquisition error. A test failure stops the retry. For PRs and pushes, the six-attempt limit
-counts every run of the workflow on that commit across triggers. Each manual dispatch has its own six
-attempts because different publications can use the same commit. A separate job opens one
-tracking issue per exhausted head or dispatch and links it on the PR when applicable.
-A later exhaustion after closure reopens that same issue.
+acquisition error. A test failure stops the retry, even if another job never got a runner.
+
+Set `max_attempts` to a whole number from 1 to 48 (default 6). The first attempt counts,
+so `max_attempts: 1` disables automatic restarts. Invalid values stop the listener before
+it writes anything. For PRs and pushes, the limit counts all attempts of the workflow on
+that commit across triggers. Each manual dispatch has its own limit because publications
+can use the same commit with different inputs.
+
+Before restarting, the listener checks the jobs again, then the latest applicable run,
+its current attempt and the live PR or branch tip. A change stops the restart. Incomplete
+job and run lists share three waits of 10, 30 and 60 seconds. The listener refuses lists
+with more than 100 entries or any list still incomplete after those waits.
+
+At the limit, a separate job opens one tracking issue per workflow and commit or per
+manual dispatch. It links the issue on the PR when applicable. Changing the limit leaves
+the original issue and comment in place. Reaching the limit again after closure reopens
+the same issue.
 
 To adopt this policy, copy the listener and pin its `uses` to
 `ray-manaloto/shipkit/.github/workflows/retry-unassigned.yml@<commit-on-main>`. Match
 `workflows` to the CI name and `workflow` to its filename (default `ci.yml`). Set
 `allow_dispatch` for manual runs and `skipped` to a JSON list of intentional skips if needed.
-For a final `if: always()` job that fails when a prerequisite was cancelled, pass its exact
-display name in `aggregates`, for example `aggregates: '["ci"]'`. Each listed name must
-match exactly one job. A failed collector is allowed only alongside a verified unassigned
-job. Never list a build or test job. GitHub reruns failed jobs and their dependents, so check
-that they can still use the outputs of successful jobs from the previous attempt.
+A name in `skipped` allows a skip only. A failure still stops the retry.
+
+List a job in `aggregates` only if all it does is judge the results of other jobs.
+For example, use `aggregates: '["ci"]'` for an `if: always()` collector that fails when a
+prerequisite was cancelled. Each exact display name must match one job. A collector failure
+is allowed only alongside a verified unassigned job. Never list a build or test job.
+GitHub reruns failed jobs and their dependents, so check that they can still use the
+outputs of successful jobs from the previous attempt.
 If CI cancels earlier runs by ref, [give reruns their own concurrency group](.github/workflows/ci.yml)
 so a late retry cannot cancel the checks for a newer commit.
 
