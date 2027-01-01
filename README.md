@@ -365,8 +365,8 @@ What a preset needs:
 - for coverage, the gcov tool in the cache variable `COVERAGE_COMMAND`, a new build
   folder, an empty `CMAKE_CXX_COMPILER_LAUNCHER` and every folder of the input
   `sources` (default `src include`),
-- `$penv{ASAN_OPTIONS}` at the end of its own `ASAN_OPTIONS`, and the same for
-  `UBSAN_OPTIONS` and `TSAN_OPTIONS`.
+- `$penv{ASAN_OPTIONS}` in its own `ASAN_OPTIONS`, with no `log_path` after it, and
+  the same for `UBSAN_OPTIONS` and `TSAN_OPTIONS`.
 
 Markers in the source, a `gcovr.cfg`, `-ffile-prefix-map`, `-fprofile-prefix-map`,
 `-fcoverage-prefix-map` and `no_profile_instrument_function` in the checked folders
