@@ -140,11 +140,11 @@
   "testPresets": [
     {
       "name": "checks-asan",
-      "$comment": "The exit codes are the defaults. They come last, so that a caller's options cannot turn a finding into a pass.",
+      "$comment": "The last options are the defaults again, so that a caller cannot turn a finding into a pass. A caller that sets log_path reads the reports itself.",
       "hidden": true,
       "inherits": "checks",
       "environment": {
-        "ASAN_OPTIONS": "detect_leaks=1:$penv{ASAN_OPTIONS}:exitcode=1",
+        "ASAN_OPTIONS": "detect_leaks=1:$penv{ASAN_OPTIONS}:halt_on_error=1:exitcode=1",
         "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1:$penv{UBSAN_OPTIONS}:exitcode=1"
       }
     },
@@ -192,7 +192,7 @@
       "configurePreset": "appleclang-asan",
       "inherits": "checks-asan",
       "environment": {
-        "ASAN_OPTIONS": "detect_leaks=0:$penv{ASAN_OPTIONS}:exitcode=1"
+        "ASAN_OPTIONS": "detect_leaks=0:$penv{ASAN_OPTIONS}:halt_on_error=1:exitcode=1"
       }
     },
     {

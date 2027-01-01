@@ -94,7 +94,7 @@ def check(root, shipkit, hc, compiler, env):
                     [shipkit, "pr", "land", "--print-self-tab"],
                     cwd=topic, env=env, capture_output=True, text=True, timeout=30,
                 )
-                assert blocked.returncode and f"(PID {occupant.pid})" in no_report(blocked.stderr), blocked
+                assert blocked.returncode == 3 and f"(PID {occupant.pid})" in no_report(blocked.stderr), blocked
             finally:
                 occupant.kill()
                 occupant.wait(timeout=5)
