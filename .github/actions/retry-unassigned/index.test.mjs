@@ -105,7 +105,6 @@ for (const [reason, change] of Object.entries({
   "different head on run": (f) => (f.live.head_sha = "b".repeat(40)),
   "unexpected skipped sibling": (f) => (f.attempt.jobs[0].conclusion = "skipped"),
   "no failed jobs": (f) => (f.job.conclusion = "success"),
-  "no run in history": (f) => f.history.shift(),
 })) {
   test("no restart: " + reason, () => {
     const f = fixture();
@@ -185,6 +184,69 @@ test("unknown run identity cannot silently lower the total attempts", async () =
     assert.deepEqual(waits, [10000, 30000, 60000]);
     assert.deepEqual(f.writes, []);
   }
+});
+
+test("no restart: no run in history after the last wait logs the missing attempt", async (t) => {
+  const log = t.mock.method(console, "log", () => {});
+  for (const remaining of [1, 0]) {
+    const f = fixture();
+    f.history.shift();
+    f.history.length = remaining;
+    const { check, waits } = replay(f, () => {});
+    assert.equal(await check(), undefined);
+    assert.deepEqual(waits, [10000, 30000, 60000]);
+    assert.deepEqual(f.writes, []);
+    assert.equal(log.mock.callCount(), 1);
+    assert.match(log.mock.calls[0].arguments[0], /run 52777683116, attempt 1 .*history/);
+    log.mock.resetCalls();
+  }
+});
+
+test("stale history waits for the missing run or its current attempt", async () => {
+  for (const f of [fixture(), publication(2)]) {
+    const { check, waits } = replay(f, (page, path, elapsed) => {
+      if (!page.workflow_runs || elapsed.length) return;
+      if (f.run.run_attempt === 2) page.workflow_runs[0].run_attempt--;
+      else {
+        page.workflow_runs.shift();
+        page.total_count--;
+      }
+    });
+    await check();
+    assert.deepEqual(waits, [10000]);
+    assert.deepEqual(f.writes, [[`actions/runs/${f.run.id}/rerun-failed-jobs`]]);
+  }
+});
+
+test("an empty final job list for a cancelled run waits for the same jobs", async () => {
+  for (const changed of [false, true]) {
+    const f = fixture();
+    f.run.conclusion = f.live.conclusion = "cancelled";
+    let jobs = 0;
+    const { check, waits } = replay(f, (page) => {
+      if (!page.jobs) return;
+      if (++jobs === 2) Object.assign(page, { jobs: [], total_count: 0 });
+      if (jobs === 3 && changed) page.jobs[0].conclusion = "failure";
+    });
+    await check();
+    assert.deepEqual(waits, [10000]);
+    assert.deepEqual(f.writes, changed ? [] : [[`actions/runs/${f.run.id}/rerun-failed-jobs`]]);
+  }
+});
+
+test("stale history and an empty final job list share at most 100 seconds", async () => {
+  const f = publication(2);
+  f.run.conclusion = f.live.conclusion = "cancelled";
+  let classified = false;
+  const { check, waits } = replay(f, (page, path, elapsed) => {
+    if (path.endsWith("/annotations")) classified = true;
+    if (!classified) return;
+    if (page.jobs && elapsed.length === 1) Object.assign(page, { jobs: [], total_count: 0 });
+    if (page.workflow_runs) page.workflow_runs[0].run_attempt--;
+  });
+  assert.equal(await check(), undefined);
+  assert.deepEqual(waits, [10000, 30000, 60000]);
+  assert.deepEqual(f.writes, []);
 });
 
 test("jobs and history share one wait budget even at the report limit", async () => {
@@ -364,14 +426,16 @@ test("the final reads see a new PR head, a closed PR or a moved branch", async (
 test("a newer run or changed attempt count during classification prevents a restart", async () => {
   for (const change of [
     (f) => f.history.push(f.newer),
+    (f) => (f.history[0] = f.newer),
     (f) => f.history[0].run_attempt++,
     (f) => f.history[1].run_attempt++,
   ]) {
     const f = fixture();
-    const { check } = replay(f, (page, path) => {
+    const { check, waits } = replay(f, (page, path) => {
       if (path.endsWith("/annotations")) change(f);
     });
     assert.equal(await check(), undefined);
+    assert.deepEqual(waits, []);
     assert.deepEqual(f.writes, []);
   }
 });

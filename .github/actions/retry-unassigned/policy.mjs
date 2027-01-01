@@ -51,6 +51,7 @@ export function unassigned(job, get) {
 }
 
 class IncompleteList extends Error {}
+class StaleList extends IncompleteList {}
 const emptyList = (items, total) => total === 0 && Array.isArray(items) && items.length === 0;
 
 function checkList(items, total, name, valid) {
@@ -115,7 +116,10 @@ function attempts(run, get, limit) {
   );
   // A dispatch at its own limit needs no other run to establish exhaustion.
   const manual = run.event === "workflow_dispatch";
-  if (manual && run.run_attempt >= limit && emptyList(runs, total_count)) return run.run_attempt;
+  if (emptyList(runs, total_count)) {
+    if (manual && run.run_attempt >= limit) return run.run_attempt;
+    throw new StaleList("workflow history is still empty");
+  }
   checkList(
     runs,
     total_count,
@@ -134,10 +138,13 @@ function attempts(run, get, limit) {
     (r) => r.head_branch === run.head_branch && r.event === run.event,
   );
   const current = sameTrigger.find((r) => r.id === run.id);
-  if (current?.run_attempt !== run.run_attempt) return;
+  const number = current?.run_number ?? run.run_number;
+  if (!manual && sameTrigger.some((r) => r.run_number > number)) return;
+  if (!current || current.run_attempt < run.run_attempt)
+    throw new StaleList("workflow history still lacks this attempt");
+  if (current.run_attempt > run.run_attempt) return;
   // Publications with different inputs have independent budgets on the same commit.
   if (manual) return run.run_attempt;
-  if (sameTrigger.some((r) => r.run_number > current.run_number)) return;
   return same.reduce((sum, r) => sum + r.run_attempt, 0);
 }
 
@@ -182,13 +189,14 @@ export function canRecover(pr, get) {
 }
 
 // Restart the reads after a partial response. Both lists share 100 seconds.
-// Only checkList can request a wait, so a failed write is never replayed.
+// Only list reads can request a wait, so a failed write is never replayed.
 export async function retryWithWaits(run, env, get, post, wait = sleep) {
   const state = {};
   for (const delay of [10, 30, 60, 0]) {
     try {
       return retry(run, env, get, post, state);
     } catch (error) {
+      if (!delay && error instanceof StaleList) return skipRestart(run, error.message);
       if (!(error instanceof IncompleteList) || !delay) throw error;
       await wait(delay * 1000);
     }
@@ -205,7 +213,9 @@ export function retry(run, env, get, post, state = {}) {
   state.initial ??= inspect(run, env, get, post);
   if (!state.initial) return;
   const { jobs, count, limit, pr } = state.initial;
-  if (!isDeepStrictEqual(jobs, attemptJobs(run, get)))
+  const latestJobs = attemptJobs(run, get);
+  if (!latestJobs.length) throw new StaleList("job list is still empty after showing jobs");
+  if (!isDeepStrictEqual(jobs, latestJobs))
     return skipRestart(run, "job list changed since the first read");
   const latest = current(run, get, limit);
   if (!latest) return skipRestart(run, "a newer run, attempt or tip");
