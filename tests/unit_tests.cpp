@@ -13,6 +13,7 @@
 
 #include <algorithm>
 
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -406,6 +407,60 @@ suite shipkit_tests = [] {
       for (auto const &args : runner.recorded) {
         expect(args.front() != "hc" || args[1] == "ls" || args[1] == "get");
       }
+    }
+  };
+
+  "a tracked plan file that is hidden and edited while the plans are saved stays"_test = [] {
+    for (std::string const mark : {"--assume-unchanged", "--skip-worktree", "index unreadable"}) {
+      TempDir tmp("late-plan-edit");
+      ScopedEnv home("HOME", tmp.path.string());
+      ScopedEnv xdg("XDG_STATE_HOME", (tmp.path / "state").string());
+      MockRunner runner;
+      auto const repo = tmp.path / "repo";
+      auto const target = tmp.path / "topic";
+      auto const archive = repo / ".planning";
+      std::string const tracked = ".planning/README";
+      (void)git_cmd(runner.real, tmp.path, {"init", "-q", "-b", "main", repo.string()});
+      commit_file(runner.real, repo, ".gitignore", ".planning/*\n!.planning/README\n");
+      commit_file(runner.real, repo, tracked);
+      (void)git_cmd(runner.real, repo,
+                    {"worktree", "add", "-q", "-b", "wt/topic", target.string()});
+      write_file(target / ".planning/plan/notes.md", "notes\n");
+      bool edited = false;
+      runner.handler = [&](shipkit::ProcessSpec const &spec) -> shipkit::ProcessResult {
+        auto const &args = spec.argv;
+        if (args[0] == "ps") {
+          return {0, "1 0 S init\n", "", false};
+        }
+        if (args[0] == "hc" && args[1] == "ls") {
+          return {0, "[]", "", false};
+        }
+        if (args[0] != "git") {
+          return {1, "", "unexpected command", false};
+        }
+        if (!edited && std::filesystem::exists(archive / "plan/notes.md")) {
+          edited = true;
+          (void)git_cmd(
+            runner.real, target,
+            {"update-index", mark.starts_with("--") ? mark : "--assume-unchanged", tracked});
+          write_file(target / tracked, "the only copy\n");
+          expect(git_cmd(runner.real, target, {"status", "--porcelain"}).empty()) << mark;
+        }
+        if (edited && mark == "index unreadable"
+            && std::ranges::contains(args, std::string("-v"))) {
+          return {128, "", mark, false};
+        }
+        return runner.real.run(spec);
+      };
+      auto const result = shipkit::GitClient(runner, repo)
+                            .worktree_remove(target, false, nullptr, false, {}, archive);
+      expect(edited) << mark;
+      expect(!result
+             && result.error().message.contains(mark.starts_with("--") ? (target / tracked).string()
+                                                                       : mark)
+             && result.error().message.contains("Already saved"))
+        << mark << (result ? "removed" : result.error().message);
+      expect(snapshot(target)[tracked] == "file the only copy\n") << mark;
     }
   };
 
@@ -4785,6 +4840,74 @@ jobs:
              && res.error().message.find("auto-merge is set on #7") != std::string::npos);
     }
   };
+
+#ifdef __linux__
+  // Opening /proc/self/mem works, its size is 0 and its first read fails.
+  "a failed read is never the end of a file"_test = [] {
+    namespace fs = std::filesystem;
+    TempDir tmp("short-read");
+    auto const empty = tmp.path / "empty";
+    write_file(empty, "");
+    fs::path const broken = "/proc/self/mem";
+    for (auto const &[a, b] : {std::pair(broken, empty), std::pair(empty, broken)}) {
+      auto const same = shipkit::util::detail::same_file_bytes(a, b);
+      expect(!same && same.error().contains(broken.string() + ": cannot read")) << a.string();
+    }
+    // Both hold the same bytes, but more than their size says.
+    fs::path const grows = "/proc/version";
+    auto const same = shipkit::util::detail::same_file_bytes(grows, grows);
+    expect(!same && same.error().contains("changed while it was read"));
+
+    auto const config = tmp.path / ".shipkit.toml";
+    fs::create_symlink(broken, config);
+    auto const loaded = shipkit::load_repo_config(tmp.path);
+    expect(!loaded && loaded.error().message.contains("cannot read " + config.string()));
+  };
+#endif
+
+  "files of every length are read and compared whole"_test = [] {
+    using shipkit::util::read_file;
+    using shipkit::util::detail::same_file_bytes;
+    TempDir tmp("whole-read");
+    auto const a = tmp.path / "a";
+    auto const b = tmp.path / "b";
+    for (std::size_t const size : {0, 1, 16383, 16384, 16385, 32768}) {
+      std::string const text(size, 'x');
+      write_file(a, text);
+      write_file(b, text);
+      expect(read_file(a) == text) << size;
+      expect(same_file_bytes(a, b) == true) << size;
+      write_file(b, text + "x");
+      expect(same_file_bytes(a, b) == false && same_file_bytes(b, a) == false) << size;
+      if (size > 0) {
+        write_file(b, text.substr(1) + "y");
+        expect(same_file_bytes(a, b) == false) << size;
+      }
+    }
+    expect(!read_file(tmp.path / "gone") && !read_file(tmp.path));
+  };
+
+#ifdef __GLIBC__
+  "a read that fails after a full part is an error"_test = [] {
+    std::size_t left = 16384;
+    ::cookie_io_functions_t io{};
+    io.read = [](void *cookie, char *out, std::size_t size) -> ::ssize_t {
+      auto &rest = *static_cast<std::size_t *>(cookie);
+      if (rest == 0) {
+        errno = EIO;
+        return -1;
+      }
+      auto const count = std::min(rest, size);
+      std::fill_n(out, count, 'x');
+      rest -= count;
+      return static_cast<::ssize_t>(count);
+    };
+    shipkit::util::detail::OpenFile const file(::fopencookie(&left, "rb", io));
+    std::array<char, 16384> part{};
+    expect(shipkit::util::detail::read_part(file, part) == part.size());
+    expect(!shipkit::util::detail::read_part(file, part));
+  };
+#endif
 
   "copy_plan_tree saves a new plan, skips the same one and never overwrites"_test = [] {
     namespace fs = std::filesystem;
