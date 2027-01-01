@@ -202,19 +202,20 @@ allow_skipped_checks = ["Repowise review", "Retry publication checks"]
 ```
 
 `true` allows every skipped or neutral check, also one that was skipped by mistake. Neither form excuses
-a failed, cancelled or unfinished check. When a workflow has several runs of one check, the newest counts.
-So a green pull request run replaces an older red push run of the same workflow, as on GitHub.
-Checks of the same name from different workflows count apart, and all of them must pass, also for a name in
-`required_checks`. A check whose workflow run was started again is not finished until GitHub lists its new
-result, whatever the old one was; `pr ship` names the workflow it waits for. It also waits while GitHub does
-not say which workflow the runs of one name belong to. Not promised: a rerun that starts after the last look
-is not seen, and only GitHub Actions is asked for reruns.
-If the newest run is an allowed skip, the newest run that was neither skipped nor neutral counts instead, so a
-skip never hides a failure, not even one from an attempt that was run again. With a list and no named
-checks, READY also needs a check that succeeded, because a skipped one can finish before the others have started.
+a failed, cancelled or unfinished check. When several runs have the same name, the newest counts. If that
+one is an allowed skip, the newest run that was neither skipped nor neutral counts instead, so a skip never
+hides a failure, not even one from an attempt that was run again. With a list and no named checks, READY also
+needs a check that succeeded, because a skipped one can finish before the others have started.
 A listed name that no check has gives a warning. The other way is to name the checks that decide in
 `required_checks`; then no other check counts. Required checks in a GitHub ruleset come before that list.
 Both lists are read from the branch being shipped, so review a pull request that changes them with care.
+
+Different workflows can have a check of the same name. Before READY, `pr ship` asks for each of these workflows:
+its newest run has to pass by the same rules, and `pr ship` names the workflow that failed or that it waits for.
+It also waits while GitHub does not say which workflow a run belongs to. A newer run of the same workflow replaces
+an older one, for example a pull request run an older push run. Not promised: a check that is being run again and
+that GitHub does not list yet can be missed, so READY can come too early then
+([#138](https://github.com/ray-manaloto/shipkit/issues/138)).
 
 Shipkit checks Herdr tabs and local agent processes immediately before removing a worktree.
 An occupied worktree or an incomplete scan stops removal. When an agent lands its own

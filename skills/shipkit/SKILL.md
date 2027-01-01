@@ -86,7 +86,7 @@ GitHub Free) or has no ruleset checks, `shipkit pr ship` falls back in order:
 1. `--required <csv>`, `PR_SHIP_REQUIRED` / `SHIPKIT_REQUIRED_CHECKS`, or `.shipkit.toml` `[ship] required_checks` (`repo-declared`).
 2. Every check run on the PR head commit must complete `success` with at least one check run (`head-check-runs`). If all of them so far are skips from the `allow_skipped_checks` list, it waits for a check that did something.
 
-Only `success` passes. `allow_skipped_checks = ["<exact name>"]` also accepts `skipped` and `neutral` for the named checks, `allow_skipped_checks = true` or `--allow-skipped` for all of them. A failed, cancelled or unfinished run is never excused, also not by a newer skipped run with the same name. Checks of the same name from different workflows count apart, and all of them must pass. A check can also be skipped because another one failed: fix that first, and add a name only when the repository expects the skip.
+Only `success` passes. `allow_skipped_checks = ["<exact name>"]` also accepts `skipped` and `neutral` for the named checks, `allow_skipped_checks = true` or `--allow-skipped` for all of them. A failed, cancelled or unfinished run is never excused, also not by a newer skipped run with the same name. If several workflows have a check of the same name, each has to pass. A check can also be skipped because another one failed: fix that first, and add a name only when the repository expects the skip.
 
 `shipkit pr ship` prints which source was used and refuses upfront if a disabled workflow
 produces a required check.

@@ -11,6 +11,7 @@
 #include <ranges>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -44,10 +45,7 @@ auto short_sha(std::string_view sha) -> std::string {
   return std::string(sha.substr(0, std::min<std::size_t>(7, sha.size())));
 }
 
-// The status of a check whose run was started again and that is not listed yet.
-constexpr std::string_view kRunAgain = "run again";
-
-// Every run of one check name from one workflow, the newest first.
+// Every run of one check name, the newest first.
 using CheckRuns = std::vector<CheckRun const *>;
 
 auto is_skip(CheckRun const *run) -> bool {
@@ -73,6 +71,68 @@ auto with_results(std::string const &name, CheckRuns const &runs) -> std::string
 
 auto lists(std::vector<std::string> const &names, std::string const &name) -> bool {
   return std::ranges::find(names, name) != names.end();
+}
+
+// Checks of one name can come from several workflows, and each has to be good by itself. Returns the
+// ones that are not. Asked only when READY is certain otherwise, so it can hold READY back but never
+// give it.
+auto ask_each_workflow(GitHubClient const &gh, std::string const &repo, std::string const &head,
+                       std::vector<std::string> const &names, std::vector<CheckRun> const &runs,
+                       std::function<DocsOnlyVerdict(CheckRun const &)> const &may_skip,
+                       std::vector<std::string> &failed, std::vector<std::string> &not_allowed)
+  -> std::vector<std::string> {
+  std::vector<std::string> not_good;
+  std::optional<std::map<std::int64_t, std::string>> paths;
+  std::vector<CheckRun> attempts;
+  for (auto const &name : names) {
+    CheckRuns same_name;
+    auto const add = [&](std::vector<CheckRun> const &from) {
+      for (auto const &run : from) {
+        if (run.name == name && !std::ranges::contains(same_name, run.id, &CheckRun::id)) {
+          same_name.push_back(&run);
+        }
+      }
+    };
+    add(runs);
+    if (std::ranges::all_of(
+          same_name, [&](auto const *run) { return run->suite == same_name.front()->suite; })) {
+      continue;
+    }
+    if (!paths) {
+      paths = gh.fetch_workflow_paths(repo, head);
+      attempts = gh.fetch_check_runs(repo, head, true).value_or(std::vector<CheckRun>{});
+    }
+    if (std::ranges::any_of(same_name, is_skip)) {
+      add(attempts); // A skip must not hide a failure here either.
+    }
+    std::ranges::sort(same_name, std::ranges::greater{}, &CheckRun::id);
+    std::map<std::string, CheckRuns> workflows;
+    for (auto const *run : same_name) {
+      workflows[run->github_actions ? (*paths)[run->suite]
+                                    : "another app, suite " + std::to_string(run->suite)]
+        .push_back(run);
+    }
+    if (workflows.contains("") || attempts.empty()) {
+      not_good.push_back(name + " (waiting, GitHub does not say which workflow each run is from)");
+      continue;
+    }
+    for (auto const &[workflow, check] : workflows) {
+      bool const skip = is_skip(check.front());
+      auto const allowed = skip ? may_skip(*check.front()) : DocsOnlyVerdict::passed;
+      auto const decides = skip ? std::ranges::find_if_not(check, is_skip) : check.begin();
+      if (allowed == DocsOnlyVerdict::passed
+          && (decides == check.end() || (*decides)->conclusion == "success")) {
+        continue;
+      }
+      not_good.push_back(with_results(name + " in " + workflow, check));
+      if (allowed == DocsOnlyVerdict::failed) {
+        not_allowed.push_back(not_good.back());
+      } else if (allowed == DocsOnlyVerdict::passed && (*decides)->status == "completed") {
+        failed.push_back(not_good.back());
+      }
+    }
+  }
+  return not_good;
 }
 
 auto run_local_gates(ProcessRunner &runner, std::filesystem::path const &repo_root,
@@ -391,140 +451,68 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
   int wait_budget = max_waits;
   bool short_waits = false;
   for (int i = 0; i <= wait_budget; ++i) {
-    bool const all_count = req.source == RequiredChecks::Source::head_check_runs;
-    auto const run_counts = [&](CheckRun const &run) {
-      return all_count || lists(req.checks, run.name);
-    };
-    auto const counts = [&](CheckRuns const &check) { return run_counts(*check.front()); };
-
-    // All attempts first: a rerun that starts between the two requests is then seen as one.
-    auto history_res = gh.fetch_check_runs(repo_res->name_with_owner, head, true);
-    if (!history_res.has_value()) {
-      return std::unexpected(history_res.error());
-    }
-    auto history = std::move(*history_res);
     auto runs_res = gh.fetch_check_runs(repo_res->name_with_owner, head);
     if (!runs_res.has_value()) {
       return std::unexpected(runs_res.error());
     }
     auto const &runs = *runs_res;
 
-    // GitHub drops the checks of an attempt as soon as it is run again, and lists the new ones only
-    // when their jobs start. Until then nobody knows the result.
-    auto const has_no_successor = [&](CheckRun const &old) {
-      return old.github_actions && run_counts(old)
-             && std::ranges::none_of(runs, [&](CheckRun const &run) {
-                  return run.name == old.name && run.suite == old.suite;
-                });
-    };
-    bool const run_again = std::ranges::any_of(history, has_no_successor);
-    auto const several_suites = [&] {
-      std::map<std::string_view, std::int64_t> suites;
-      return std::ranges::any_of(runs, [&](CheckRun const &run) {
-        return suites.try_emplace(run.name, run.suite).first->second != run.suite;
-      });
-    };
-    std::map<std::int64_t, WorkflowRun> workflow_runs;
-    if (run_again || several_suites()) {
-      workflow_runs = gh.fetch_workflow_runs(repo_res->name_with_owner, head);
-    }
-    if (run_again) {
-      // Read the list again: what a run that has finished does not list now, it does not have.
-      runs_res = gh.fetch_check_runs(repo_res->name_with_owner, head);
-      if (!runs_res.has_value()) {
-        return std::unexpected(runs_res.error());
-      }
-    }
-    auto const run_of = [&](CheckRun const &run) -> WorkflowRun const * {
-      auto const it = workflow_runs.find(run.suite);
-      return it == workflow_runs.end() ? nullptr : &it->second;
-    };
-    // Whether the newer of two runs replaces the other one, as GitHub sees it for required checks.
-    auto const same_check = [&](CheckRun const &a, CheckRun const &b) {
-      auto const *of_a = run_of(a);
-      auto const *of_b = run_of(b);
-      return a.name == b.name
-             && ((a.suite != 0 && a.suite == b.suite)
-                 || (of_a != nullptr && of_b != nullptr && of_a->workflow == of_b->workflow));
-    };
-
     // GitHub API lists newest runs first.
-    std::vector<CheckRuns> groups;
-    auto const find_check = [&](CheckRun const &cr) {
-      return std::ranges::find_if(
-        groups, [&](CheckRuns const &check) { return same_check(*check.front(), cr); });
-    };
-    std::vector<CheckRun const *> all;
+    std::unordered_map<std::string, CheckRuns> runs_by_name;
+    std::vector<std::string> ordered_names;
     for (auto const &cr : runs) {
-      all.push_back(&cr);
+      auto &same_name = runs_by_name[cr.name];
+      if (same_name.empty()) {
+        ordered_names.push_back(cr.name);
+      }
+      same_name.push_back(&cr);
     }
-    for (auto &old : history) {
-      if (std::ranges::contains(runs, old.id, &CheckRun::id)) {
-        continue;
-      }
-      if (has_no_successor(old)) {
-        auto const *run = run_of(old);
-        if (run == nullptr || !run->finished) {
-          old.status = kRunAgain;
-          old.id = std::numeric_limits<std::int64_t>::max(); // The new result will be the newest.
-          all.push_back(&old);
-          continue;
-        }
-        if (old.conclusion == "success") {
-          continue;
-        }
-      }
-      // A replaced run is no check of its own, because the new attempt can name its checks
-      // otherwise. But a skip must not hide a failure.
-      if (!is_skip(&old) && std::ranges::any_of(runs, [&](CheckRun const &run) {
-            return run.name == old.name && is_skip(&run);
-          })) {
-        all.push_back(&old);
-      }
-    }
-    std::ranges::stable_sort(all, std::ranges::greater{}, &CheckRun::id);
-    for (auto const *cr : all) {
-      if (auto const check = find_check(*cr); check != groups.end()) {
-        check->push_back(cr);
-      } else {
-        groups.push_back({cr});
-      }
-    }
+    auto const &names =
+      req.source == RequiredChecks::Source::head_check_runs ? ordered_names : req.checks;
 
-    auto const has_name = [](std::string const &name) {
-      return [&name](CheckRuns const &check) { return check.front()->name == name; };
+    // GitHub leaves out the attempts that a rerun replaced. They are no checks of their own, because
+    // the new attempt can name its checks otherwise. But a skipped rerun must not hide a failure, so
+    // look behind the skips.
+    auto const newest_is_skip = [&](std::string const &name) {
+      auto const it = runs_by_name.find(name);
+      return it != runs_by_name.end() && is_skip(it->second.front());
     };
-    auto const shared = [&](CheckRuns const &check) {
-      return std::ranges::count_if(groups, has_name(check.front()->name)) > 1;
-    };
-    auto const label = [&](CheckRuns const &check) {
-      auto const *run = shared(check) ? run_of(*check.front()) : nullptr;
-      return with_results(check.front()->name + (run == nullptr ? "" : " in " + run->path), check);
-    };
-    std::vector<std::string> unread;
-    for (auto const &check : groups | std::views::filter(counts) | std::views::filter(shared)) {
-      auto const &newest = *check.front();
-      if (newest.github_actions && run_of(newest) == nullptr && !lists(unread, newest.name)) {
-        unread.push_back(newest.name);
+    std::vector<CheckRun> history;
+    if (std::ranges::any_of(names, newest_is_skip)) {
+      auto history_res = gh.fetch_check_runs(repo_res->name_with_owner, head, true);
+      if (!history_res.has_value()) {
+        return std::unexpected(history_res.error());
       }
-    }
-    if (!unread.empty()) {
-      out << "pr:ship: waiting, because GitHub does not say which workflow each run belongs to: "
-          << util::join(unread, "; ") << '\n';
+      history = std::move(*history_res);
+      for (auto const &cr : history) {
+        if (!newest_is_skip(cr.name)) {
+          continue;
+        }
+        auto &same_name = runs_by_name[cr.name];
+        if (!std::ranges::contains(same_name, cr.id, &CheckRun::id)) {
+          same_name.push_back(&cr);
+        }
+      }
+      for (auto &same_name : runs_by_name | std::views::values) {
+        std::ranges::stable_sort(same_name | std::views::drop(1), std::ranges::greater{},
+                                 &CheckRun::id);
+      }
     }
 
     failed_on_head.clear();
-    for (auto const &check : groups) {
-      auto const run = std::ranges::find_if_not(check, is_skip);
-      if (run != check.end() && (*run)->status == "completed" && (*run)->conclusion != "success") {
-        failed_on_head.push_back(label(check));
+    for (auto const &name : ordered_names) {
+      auto const &same_name = runs_by_name[name];
+      auto const run = std::ranges::find_if_not(same_name, is_skip);
+      if (run != same_name.end() && (*run)->status == "completed"
+          && (*run)->conclusion != "success") {
+        failed_on_head.push_back(with_results(name, same_name));
       }
     }
     unknown_names.clear();
-    std::ranges::copy_if(
-      cfg.allowed_skips, std::back_inserter(unknown_names),
-      [&](std::string const &name) { return std::ranges::none_of(groups, has_name(name)); });
+    std::ranges::copy_if(cfg.allowed_skips, std::back_inserter(unknown_names),
+                         [&](std::string const &name) { return !runs_by_name.contains(name); });
 
+    auto const total = names.size();
     std::size_t done_n = 0;
     failed.clear();
     not_allowed.clear();
@@ -532,27 +520,18 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
     list_would_allow = false;
     std::vector<std::string> allowed;
     std::vector<std::string> several_runs;
-    std::vector<std::string> run_again_now;
     bool any_success = false;
-    std::ranges::copy_if(req.checks, std::back_inserter(not_started), [&](std::string const &name) {
-      return !all_count && std::ranges::none_of(groups, has_name(name));
-    });
-    auto const total =
-      static_cast<std::size_t>(std::ranges::count_if(groups, counts)) + not_started.size();
-    if (all_count && groups.empty()) {
+    if (names.empty() && req.source == RequiredChecks::Source::head_check_runs) {
       not_started.emplace_back("any check run on head");
     }
-    for (auto const &check : groups | std::views::filter(counts)) {
-      auto const &newest = *check.front();
-      auto const &name = newest.name;
-      if (newest.status == kRunAgain) {
-        auto const *run = run_of(newest);
-        run_again_now.push_back(name + (run == nullptr ? "" : " in " + run->path));
+    for (auto const &name : names) {
+      auto it = runs_by_name.find(name);
+      if (it == runs_by_name.end()) {
+        not_started.push_back(name);
         continue;
       }
-      if (lists(unread, name)) {
-        continue;
-      }
+      auto const &same_name = it->second;
+      auto const &newest = *same_name.front();
       auto const *deciding = &newest;
       if (is_skip(&newest)) {
         bool const needs_proof =
@@ -568,14 +547,14 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
         }
         if (!skip_allowed) {
           ++done_n;
-          not_allowed.push_back(label(check));
+          not_allowed.push_back(with_results(name, same_name));
           list_would_allow = list_would_allow || !needs_proof;
           continue;
         }
         // An allowed skip says nothing about the check. A run that did something decides, so that
         // a skip never hides a failure.
-        auto const other = std::ranges::find_if_not(check, is_skip);
-        deciding = other == check.end() ? nullptr : *other;
+        auto const other = std::ranges::find_if_not(same_name, is_skip);
+        deciding = other == same_name.end() ? nullptr : *other;
       }
       if (deciding != nullptr && deciding->status != "completed") {
         continue;
@@ -583,17 +562,18 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
       ++done_n;
       any_success = any_success || (deciding != nullptr && deciding->conclusion == "success");
       if (deciding != nullptr && deciding->conclusion != "success") {
-        failed.push_back(label(check));
+        failed.push_back(with_results(name, same_name));
       } else if (is_skip(&newest)) {
-        allowed.push_back(label(check));
-      } else if (std::ranges::any_of(check, is_skip)) {
-        several_runs.push_back(label(check));
+        allowed.push_back(with_results(name, same_name));
+      } else if (std::ranges::any_of(same_name, is_skip)) {
+        several_runs.push_back(with_results(name, same_name));
       }
     }
 
     // Skips finish at once, so the first runs on a head can all be skips. The other checks may still
     // register.
-    if (all_count && !allow_all_skips && total > 0 && allowed.size() == total && !any_success) {
+    if (req.source == RequiredChecks::Source::head_check_runs && !allow_all_skips && total > 0
+        && allowed.size() == total && !any_success) {
       not_started.emplace_back("any check that is not skipped");
     }
 
@@ -602,7 +582,6 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
          {std::pair{"failed", &failed}, std::pair{"skipped or neutral, not allowed", &not_allowed},
           std::pair{"skipped or neutral, allowed", &allowed},
           std::pair{"more than one run", &several_runs},
-          std::pair{"waiting for the new result", &run_again_now},
           std::pair{"no check run yet", &not_started}}) {
       if (!checks->empty()) {
         out << ", " << what << ": " << util::join(*checks, "; ");
@@ -615,8 +594,29 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
       break;
     }
     if (total > 0 && done_n == total && not_started.empty()) {
-      verdict = "GREEN";
-      break;
+      auto const may_skip = [&](CheckRun const &run) {
+        if (opts.docs_only_skip_checks && lists(*opts.docs_only_skip_checks, run.name)) {
+          return run.conclusion == "skipped"
+                   ? gh.docs_only_verdict(repo_res->name_with_owner, head, run)
+                   : DocsOnlyVerdict::failed;
+        }
+        bool const allows = allow_all_skips || lists(cfg.allowed_skips, run.name);
+        list_would_allow = list_would_allow || !allows;
+        return allows ? DocsOnlyVerdict::passed : DocsOnlyVerdict::failed;
+      };
+      auto const not_good = ask_each_workflow(gh, repo_res->name_with_owner, head, names, runs,
+                                              may_skip, failed, not_allowed);
+      if (not_good.empty()) {
+        verdict = "GREEN";
+        break;
+      }
+      out << "pr:ship: several workflows have a check of this name, and each has to pass: "
+          << util::join(not_good, "; ") << '\n';
+      if (!failed.empty() || !not_allowed.empty()) {
+        failed_on_head.append_range(failed);
+        verdict = "RED";
+        break;
+      }
     }
     if (i >= wait_budget || (short_waits && runner.now() >= wait_until)) {
       break;
