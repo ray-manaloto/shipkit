@@ -1,0 +1,179 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+# Proves with planted faults that the C++ check catches them: daily, and when the check or a tool under it changes.
+name: Check faults
+
+on:
+  schedule:
+    - cron: "43 5 * * *"
+  workflow_dispatch:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - .github/actions/cpp-check/**
+      - .github/actions/setup-tools/**
+      - .github/workflows/check-faults.yml
+      - cmake/presets/**
+      - cmake/toolchains/**
+      - tests/check-faults*/**
+      - triplets/**
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  linux:
+    name: Planted faults (${{ matrix.compiler }})
+    runs-on: ubuntu-26.04
+    container: ubuntu:stonking-20261117.1@sha256:29ac5e68db830ab61b7d77c1ffdb78c73f0631de88a5d77bf4399868f64f38dd
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - compiler: GCC 16
+            cxx: g++-16
+            gcov: gcov-16
+          - compiler: Clang 23
+            cxx: clang++
+            gcov: llvm-cov gcov
+    steps:
+      - name: Install build prerequisites
+        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl g++ g++-16 git libatomic1 zstd
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Trust checkout for git and mise
+        env:
+          WORKSPACE: ${{ github.workspace }}
+        run: |
+          git config --global --add safe.directory "${WORKSPACE}"
+          echo "MISE_TRUSTED_CONFIG_PATHS=${WORKSPACE}" >> "${GITHUB_ENV}"
+      - name: Set up mise tools
+        uses: $/.github/actions/setup-tools
+        with:
+          tools: cmake ninja node python uv pypi:gcovr
+      - name: Check out the pinned LLVM release
+        if: ${{ matrix.cxx == 'clang++' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ray-manaloto/dotfiles-v2
+          ref: e69ef35e0c8c1fe86901881f358784ddf3b9f543
+          path: .llvm-pin
+          persist-credentials: false
+          sparse-checkout: docker/ubuntu/llvm
+      - name: Install LLVM 23
+        if: ${{ matrix.cxx == 'clang++' }}
+        run: |
+          mise -C .llvm-pin/docker/ubuntu/llvm install --locked llvm
+          bin="$(mise -C .llvm-pin/docker/ubuntu/llvm where llvm)/bin"
+          "${bin}/clang++" --version
+          echo "${bin}" >> "${GITHUB_PATH}"
+      - name: Plant each fault
+        env:
+          CXX: ${{ matrix.cxx }}
+          GCOV: ${{ matrix.gcov }}
+        run: node tests/check-faults/faults.mjs
+      # The same once through the action: a good project passes, a data race makes the step red.
+      - name: Let the action check a good project
+        id: good
+        uses: $/.github/actions/cpp-check
+        env:
+          CXX: ${{ matrix.cxx }}
+          FAULT: none
+          FAULTS_BUILD: ${{ runner.temp }}/action-good
+        with:
+          kind: tsan
+          preset: tsan
+          working-directory: tests/check-faults
+      - name: Let the action refuse a data race
+        id: race
+        continue-on-error: true
+        uses: $/.github/actions/cpp-check
+        env:
+          CXX: ${{ matrix.cxx }}
+          FAULT: race
+          FAULTS_BUILD: ${{ runner.temp }}/action-race
+        with:
+          kind: tsan
+          preset: tsan
+          working-directory: tests/check-faults
+      - name: Compare both endings
+        env:
+          GOOD: ${{ steps.good.outputs.result }}
+          RACE: ${{ steps.race.outcome }}
+          RACE_RESULT: ${{ steps.race.outputs.result }}
+          REFUSAL: ${{ steps.race.outputs.refusal }}
+        run: |
+          cat "${GOOD}/tsan-tsan.json"
+          echo "The step with the data race ended as ${RACE}: ${REFUSAL}"
+          [[ "${RACE}" == failure && -z "${RACE_RESULT}" && "${REFUSAL}" == *"data race"* ]]
+
+  macos:
+    name: Planted faults (AppleClang)
+    runs-on: macos-26
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Trust checkout for mise
+        env:
+          WORKSPACE: ${{ github.workspace }}
+        run: echo "MISE_TRUSTED_CONFIG_PATHS=${WORKSPACE}" >> "${GITHUB_ENV}"
+      - name: Set up mise tools
+        uses: $/.github/actions/setup-tools
+        with:
+          tools: cmake ninja node python uv pypi:gcovr
+      - name: Plant each fault
+        env:
+          CXX: /usr/bin/clang++
+          GCOV: xcrun llvm-cov gcov
+        run: node tests/check-faults/faults.mjs
+      # The same once through the action: a good project passes, a data race makes the step red.
+      - name: Let the action check a good project
+        id: good
+        uses: $/.github/actions/cpp-check
+        env:
+          CXX: /usr/bin/clang++
+          FAULT: none
+          FAULTS_BUILD: ${{ runner.temp }}/action-good
+        with:
+          kind: tsan
+          preset: tsan
+          working-directory: tests/check-faults
+      - name: Let the action refuse a data race
+        id: race
+        continue-on-error: true
+        uses: $/.github/actions/cpp-check
+        env:
+          CXX: /usr/bin/clang++
+          FAULT: race
+          FAULTS_BUILD: ${{ runner.temp }}/action-race
+        with:
+          kind: tsan
+          preset: tsan
+          working-directory: tests/check-faults
+      - name: Compare both endings
+        env:
+          GOOD: ${{ steps.good.outputs.result }}
+          RACE: ${{ steps.race.outcome }}
+          RACE_RESULT: ${{ steps.race.outputs.result }}
+          REFUSAL: ${{ steps.race.outputs.refusal }}
+        run: |
+          cat "${GOOD}/tsan-tsan.json"
+          echo "The step with the data race ended as ${RACE}: ${REFUSAL}"
+          [[ "${RACE}" == failure && -z "${RACE_RESULT}" && "${REFUSAL}" == *"data race"* ]]

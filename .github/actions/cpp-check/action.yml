@@ -1,0 +1,44 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-action.json
+name: Run one C++ check
+description: Run a sanitizer or coverage workflow preset and refuse a pass that checked nothing
+inputs:
+  kind:
+    description: asan (with UBSan), tsan or coverage
+    required: true
+  preset:
+    description: The CMake workflow preset
+    required: true
+  sources:
+    description: Folders whose C++ files must be fully covered
+    required: false
+    default: src include
+  working-directory:
+    description: The folder with CMakePresets.json
+    required: false
+    default: .
+outputs:
+  result:
+    description: Folder with the result of this check, written only when it passed
+    value: ${{ steps.check.outputs.result }}
+  refusal:
+    description: First line of the reason, written only when the check refused
+    value: ${{ steps.check.outputs.refusal }}
+runs:
+  using: composite
+  steps:
+    - name: Set up mise tools
+      uses: $/.github/actions/setup-tools
+      with:
+        tools: cmake ninja node python uv pypi:gcovr github:microsoft/vcpkg-tool
+    - name: Run the check
+      id: check
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        KIND: ${{ inputs.kind }}
+        PRESET: ${{ inputs.preset }}
+        SOURCES: ${{ inputs.sources }}
+      run: |
+        # A project without vcpkg does not set it.
+        if root="$(mise exec -- printenv VCPKG_ROOT)"; then export VCPKG_ROOT="${root}"; fi
+        node "${GITHUB_ACTION_PATH}/index.mjs"

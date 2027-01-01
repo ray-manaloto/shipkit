@@ -30,6 +30,7 @@ runs:
           /${{ inputs.managed-home }}/.config/mise/config.toml
           /${{ inputs.managed-home }}/.config/mise/mise.lock
           /${{ inputs.managed-home }}/.config/mise/locks/oxfmt/
+          /${{ inputs.managed-home }}/.config/mise/locks/pypi-gcovr/
     - name: Load the global tools without workstation environment or bootstrap hooks
       shell: bash
       env:

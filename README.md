@@ -346,6 +346,67 @@ Two of the AppleClang workflows are for local use only. With `appleclang-tsan` t
 tests take 50 minutes on a hosted runner. With `appleclang-asan` the
 tests fail in some runs, cause unknown (#133).
 
+### C++ check
+
+The action `.github/actions/cpp-check` runs one sanitizer or coverage workflow
+preset and refuses a pass that checked nothing. It protects against mistakes: a
+wrong preset, a switched-off option, skipped tests, files that were not built. It
+does not protect against somebody who hides code on purpose. That is visible in the
+diff, and the result names the known ways. The check fails when
+
+- cmake, ctest, ninja, node, gcovr or gcovr's Python don't come from the mise lock,
+- the preset is missing, fails or runs no test,
+- a source file of the repository was built without the sanitizer (`asan` needs
+  both address and undefined), or no passed test starts an instrumented program
+  itself, a script around it does not count,
+- a sanitizer reported a fault although the tests passed, for example in a child
+  process whose exit code the test ignores,
+- a sanitizer gets an option that could hide a finding, such as `report_bugs=0`.
+  Known harmless options pass, and those that make it less strict are named in the result,
+- a line is uncovered, or a source file was not built with coverage or has no
+  measured line. A template line counts once, whatever number of types use it.
+
+The output `refusal` holds the reason, `result` the folder with the result of a pass.
+The result names what it could not check:
+
+- tests that were skipped, that a filter of the preset leaves out, or that start no
+  program of the build,
+- sanitizer checks that a preset or an ignore list leaves out, options that make a
+  sanitizer less strict, suppressions, and a leak check that is off,
+- files with `no_sanitize` or with sanitizer options of their own,
+- headers and module interfaces without a measured line, files with `#line`, `nodebug`
+  or `no_profile_instrument_function`, `-fdebug-prefix-map`, and files whose lines
+  already ran while building, which counts as covered.
+
+What a preset needs:
+
+- the generator `Ninja`, one test step whose output is not hidden by `quiet` or
+  `debug`, and for coverage no unity build,
+- test programs inside its build folder, and no test that prints a line like
+  `file:3: runtime error:`, which is how UBSan reports,
+- for coverage, the gcov tool in the cache variable `COVERAGE_COMMAND`, a new build
+  folder, an empty `CMAKE_CXX_COMPILER_LAUNCHER` and every folder of the input
+  `sources` (default `src include`),
+- `$penv{ASAN_OPTIONS}` in its own `ASAN_OPTIONS`, with no `log_path` after it, and
+  the same for `UBSAN_OPTIONS` and `TSAN_OPTIONS`.
+
+Markers in the source, a `gcovr.cfg`, `-ffile-prefix-map`, `-fprofile-prefix-map`,
+`-fcoverage-prefix-map` and `no_profile_instrument_function` in the checked folders
+cannot hide a line. Gaps that remain:
+
+- Coverage measures only code that the compiler emits. An inline function or template
+  in a header that nobody uses has no line in the report.
+- Coverage counts lines. Several functions on one line, for example from one macro,
+  or a lambda in the line that passes it on, count as covered when one of them ran.
+- A macro from outside the repository can still hide a function from the coverage.
+- The check misses a report from a child process when the test drops its output and
+  its exit code, and either gives it an empty environment or uses GCC's UBSan together
+  with ASan, which writes only to stderr.
+
+The workflow `check-faults.yml` plants such faults daily and whenever the check,
+the presets or the pinned tools change. To run it here:
+`CXX=g++-16 GCOV=gcov-16 node tests/check-faults/faults.mjs`.
+
 ### Build metrics
 
 With CMake 4.5 or newer, run `cmake --workflow --preset gcc16-metrics` or
