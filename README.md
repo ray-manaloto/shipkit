@@ -317,6 +317,7 @@ Git subprocess time affect this workload. Keep raw traces local.
 `linux-clang23` and, on macOS, `appleclang`. The checks are `asan` (with UBSan
 and, on Linux, the leak check), `tsan` and `coverage`. The dependencies are built with the
 same sanitizer. A coverage workflow leaves the raw counters in its build folder.
+A second run adds to them, so start with a new folder to measure again.
 `COVERAGE_COMMAND` in the CMake cache names the matching gcov tool.
 
 Two of the AppleClang workflows are for local use only. With `appleclang-tsan` the
