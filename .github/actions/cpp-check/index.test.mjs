@@ -169,6 +169,10 @@ test("a finding counts in a report file and in the test log", () => {
     "WARNING: ThreadSanitizer: data race (pid=7)",
   ])
     assert.throws(() => findings(reports, line), /although the tests passed/);
+  // Long output without a space must not take long: the time may grow with the length, not with its square.
+  const start = performance.now();
+  assert.equal(findings(reports, `${"a".repeat(60_000)}:7`), false);
+  assert.ok(performance.now() - start < 2000);
   writeFileSync(join(reports, "asan.7"), "");
   assert.throws(() => findings(reports, ""), /although the tests passed/);
 });

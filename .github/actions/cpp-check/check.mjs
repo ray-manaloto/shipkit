@@ -18,7 +18,7 @@ import { basename, delimiter, dirname, join, relative, resolve, sep } from "node
 
 export const KINDS = ["asan", "tsan", "coverage"];
 const FINDING =
-  /(?:(?:\S+:\d+(?::\d+)?|<unknown>): runtime error|(?:ERROR|WARNING|FATAL): (?:Address|Leak|Thread|UndefinedBehavior)Sanitizer): .*/;
+  /(?:(?::\d+(?::\d+)?|<unknown>): runtime error|(?:ERROR|WARNING|FATAL): (?:Address|Leak|Thread|UndefinedBehavior)Sanitizer): .*/;
 // The tables of LeakSanitizer and ThreadSanitizer, and nothing else in the file. On macOS TSan writes its table twice.
 const SUPPRESSED = [
   /^-+\nSuppressions used:\n[^\n]*\n(?: *\d+ +\d+ [^\n]*\n)+-+\n*$/,
@@ -48,6 +48,14 @@ const BINARY = ["7f454c46", "cffaedfe", "cafebabe"];
 // A sanitizer says this when allocator_may_return_null is on. It is no fault.
 const REFUSED_ALLOCATION = /^==\d+==WARNING: \w+Sanitizer failed to allocate \w+ bytes\n/gm;
 const plain = (text) => text.replaceAll(/\u001b\[[\d;]*m/g, "");
+
+// The first finding with the start of its line, which names the file. A pattern for both would take quadratic time.
+function firstFinding(text) {
+  const match = FINDING.exec(text);
+  if (!match) return undefined;
+  const line = text.lastIndexOf("\n", match.index) + 1;
+  return text.slice(line, match.index + match[0].length).trim();
+}
 
 export class Refused extends Error {}
 const refuse = (message) => {
@@ -341,8 +349,8 @@ export function findings(folder, log) {
   if (faults.length) {
     const text = faults.join("\n");
     console.log(text);
-    const first = FINDING.exec(text)?.[0] ?? text.slice(0, 500);
-    refuse(`a sanitizer reported a fault although the tests passed: ${first.trim()}`);
+    const first = firstFinding(text) ?? text.slice(0, 500).trim();
+    refuse(`a sanitizer reported a fault although the tests passed: ${first}`);
   }
   return reports.length > 0;
 }
@@ -504,7 +512,7 @@ async function checkIn(scratch, env) {
     console.log(texts.join("\n"));
     const build = [...output.matchAll(/^Test project (.+)$/gm)].at(-1)?.[1];
     if (build && existsSync(logPath(build))) texts.push(readFileSync(logPath(build), "utf8"));
-    const finding = FINDING.exec(texts.join("\n"))?.[0].trim();
+    const finding = firstFinding(plain(texts.join("\n")));
     refuse(`the workflow preset ${preset} failed${finding ? `: ${finding}` : ""}`);
   }
   const step = testStep(output);
