@@ -18,13 +18,10 @@ def no_report(text):
     return text
 
 
-def check(root, shipkit, hc, compiler):
-    topic = root / "topic"
-    main = root / "main"
-    tools = root / "bin"
-    tools.mkdir()
-    env = {
-        "PATH": os.pathsep.join((str(tools), str(hc.parent), os.environ["PATH"])),
+def private_env(root, hc):
+    return {
+        **{name: value for name, value in os.environ.items() if name.endswith("SAN_OPTIONS")},
+        "PATH": os.pathsep.join((str(root / "bin"), str(hc.parent), os.environ["PATH"])),
         "HOME": str(root),
         "XDG_STATE_HOME": str(root / "state"),
         "XDG_CONFIG_HOME": str(root / "config"),
@@ -33,7 +30,13 @@ def check(root, shipkit, hc, compiler):
         "PLAN_ID": "fixture",
         "GIT_CONFIG_NOSYSTEM": "1",
     }
-    env |= {name: value for name, value in os.environ.items() if name.endswith("SAN_OPTIONS")}
+
+
+def check(root, shipkit, hc, compiler, env):
+    topic = root / "topic"
+    main = root / "main"
+    tools = root / "bin"
+    tools.mkdir()
     (root / "runtime").mkdir(mode=0o700)
 
     def run(*args, cwd=root):
@@ -70,18 +73,31 @@ def check(root, shipkit, hc, compiler):
         versioned = root / "claude/versions/2.1.335"
         versioned.parent.mkdir(parents=True)
         sleeper = root / "sleeper.cpp"
-        sleeper.write_text("#include <unistd.h>\nint main() { return sleep(60); }\n")
-        run(compiler, str(sleeper), "-o", str(versioned))
-        occupant = subprocess.Popen([versioned], cwd=topic)
-        try:
-            blocked = subprocess.run(
-                [shipkit, "pr", "land", "--print-self-tab"],
-                cwd=topic, env=env, capture_output=True, text=True, timeout=30,
-            )
-            assert blocked.returncode and f"(PID {occupant.pid})" in no_report(blocked.stderr), blocked
-        finally:
-            occupant.terminate()
-            occupant.wait(timeout=5)
+        # With an argument the main thread ends and another one goes on in the worktree.
+        sleeper.write_text(
+            "#include <pthread.h>\n#include <unistd.h>\n"
+            "void *rest(void *) { sleep(60); _exit(0); }\n"
+            "int main(int argc, char **) {\n"
+            "  pthread_t other;\n"
+            "  if (argc > 1 && pthread_create(&other, nullptr, rest, nullptr) == 0) pthread_exit(nullptr);\n"
+            "  return sleep(60);\n}\n"
+        )
+        run(compiler, "-pthread", str(sleeper), "-o", str(versioned))
+        for ended in ([], ["main-thread-ends"]):
+            occupant = subprocess.Popen([versioned, *ended], cwd=topic)
+            try:
+                deadline = time.monotonic() + 10
+                stat = Path(f"/proc/{occupant.pid}/stat")
+                while ended and ") Z " not in stat.read_text() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                blocked = subprocess.run(
+                    [shipkit, "pr", "land", "--print-self-tab"],
+                    cwd=topic, env=env, capture_output=True, text=True, timeout=30,
+                )
+                assert blocked.returncode and f"(PID {occupant.pid})" in no_report(blocked.stderr), blocked
+            finally:
+                occupant.kill()
+                occupant.wait(timeout=5)
     assert run(shipkit, "pr", "land", "--print-self-tab", cwd=main) == ""
     names = run(shipkit, "pr", "land", "--print-helper-env").splitlines()
     assert {"PATH", "MISE_DATA_DIR", "MISE_CONFIG_DIR"} <= set(names), names
@@ -165,15 +181,19 @@ case "$1 $2" in""",
             stderr=subprocess.STDOUT,
             text=True,
         ) as waiting:
-            said = ""
-            for line in waiting.stdout:
-                said += line
-                if "waiting up to 30 seconds for" in line:
-                    break
-            assert "shipkit-land.lock" in said, said
-            waiting.send_signal(signal.SIGTERM)
-            assert waiting.wait(timeout=10) == 128 + signal.SIGTERM, waiting
-            no_report(said + waiting.stdout.read())
+            try:
+                said = ""
+                for line in waiting.stdout:
+                    said += line
+                    if "waiting up to 30 seconds for" in line:
+                        break
+                assert "shipkit-land.lock" in said, said
+                waiting.send_signal(signal.SIGTERM)
+                assert waiting.wait(timeout=10) == 128 + signal.SIGTERM, waiting
+                no_report(said + waiting.stdout.read())
+            finally:
+                # Leaving the block waits without a limit for a landing that still runs.
+                waiting.kill()
         assert topic.is_dir()
     usable.unlink()
     # The same caller must survive denied authentication and use the refreshed
@@ -258,10 +278,25 @@ touch "$2/resumed"
             or t.get("agent") == "codex"
             for t in tabs
         ), tabs
+    except Exception:
+        for log in sorted(root.glob("*.log")):
+            print(f"--- {log.name}\n{log.read_text()}", file=sys.stderr)
+        raise
     finally:
         run(hc, "server", "stop")
 
 
 if __name__ == "__main__":
+    # CTest sends SIGTERM at its time limit. As an exception a signal reaches the `finally`.
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, lambda n, _: sys.exit(f"ended by {signal.Signals(n).name}"))
     with tempfile.TemporaryDirectory(prefix="sk-land-", dir="/tmp") as scratch:
-        check(Path(scratch), Path(sys.argv[1]).resolve(), Path(sys.argv[2]).absolute(), sys.argv[3])
+        private, herdr = Path(scratch), Path(sys.argv[2]).absolute()
+        herdr_env = private_env(private, herdr)
+        try:
+            check(private, Path(sys.argv[1]).resolve(), herdr, sys.argv[3], herdr_env)
+        finally:
+            # Any call of hc may have started the private server. Without one this does nothing.
+            for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+                signal.signal(number, signal.SIG_IGN)
+            subprocess.run([herdr, "server", "stop"], env=herdr_env, timeout=30, check=True)
