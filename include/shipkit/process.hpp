@@ -64,6 +64,12 @@ public:
 // Install SIGINT/SIGTERM/SIGHUP handlers that kill every live child process group, then
 // _exit(128 + signal). Call once from main(); the library never installs them itself.
 void install_signal_forwarding();
+// For a command that promises one last line in every ending. A signal then writes the line that was
+// set last, whole, and exits with its code instead of 128 + signal.
+void set_result_line(std::string line, int exit_code);
+// Writes that line to standard output and returns its code. Signals stay blocked from here on, so
+// that no second line can follow. Flush std::cout before.
+[[nodiscard]] auto finish_with_result_line() noexcept -> int;
 // Send SIGTERM to every registered live child process group (exposed for tests).
 void terminate_registered_children() noexcept;
 [[nodiscard]] auto registered_child_count() noexcept -> std::size_t;

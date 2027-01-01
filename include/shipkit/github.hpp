@@ -62,6 +62,7 @@ struct CheckRun {
   std::string conclusion;
   std::int64_t id = 0;
   bool github_actions = false;
+  std::string url = {};
   std::int64_t suite = 0;
 };
 

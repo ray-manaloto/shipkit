@@ -19,6 +19,7 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <list>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -64,12 +65,36 @@ auto kill_tracked_groups(int sig) noexcept -> void {
   }
 }
 
+struct ResultLine {
+  std::string text;
+  int exit_code;
+};
+// Read from a signal handler. The line it points to is never changed or freed.
+std::atomic<ResultLine const *> g_result_line{nullptr};
+static_assert(std::atomic<ResultLine const *>::is_always_lock_free);
+
+auto write_result_line(int fallback) noexcept -> int {
+  auto const *line = g_result_line.load();
+  if (line == nullptr) {
+    return fallback;
+  }
+  for (std::string_view rest = line->text; !rest.empty();) {
+    auto const written = ::write(STDOUT_FILENO, rest.data(), rest.size());
+    if (written > 0) {
+      rest.remove_prefix(static_cast<std::size_t>(written));
+    } else if (written == 0 || errno != EINTR) {
+      break;
+    }
+  }
+  return line->exit_code;
+}
+
 void forward_signal_handler(int sig) {
   kill_tracked_groups(SIGTERM);
   struct timespec grace{0, 200'000'000};
   (void)::nanosleep(&grace, nullptr);
   kill_tracked_groups(SIGKILL);
-  ::_exit(128 + sig);
+  ::_exit(write_result_line(128 + sig));
 }
 
 auto block_forwarded_signals(sigset_t &old_mask) -> void {
@@ -740,6 +765,19 @@ void install_signal_forwarding() {
   for (int sig : {SIGINT, SIGTERM, SIGHUP}) {
     (void)::sigaction(sig, &sa, nullptr);
   }
+}
+
+void set_result_line(std::string line, int exit_code) {
+  (void)::signal(SIGPIPE, SIG_IGN); // A closed pipe must not replace the exit code.
+  // Never freed, also not at the end of the program, because a signal can still come then.
+  static auto &lines = *new std::list<ResultLine>;
+  g_result_line.store(&lines.emplace_back(std::move(line), exit_code));
+}
+
+auto finish_with_result_line() noexcept -> int {
+  sigset_t old_mask;
+  block_forwarded_signals(old_mask);
+  return write_result_line(static_cast<int>(ExitCode::ok));
 }
 
 void terminate_registered_children() noexcept { kill_tracked_groups(SIGTERM); }
