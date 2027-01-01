@@ -87,7 +87,11 @@ struct GhCheckRunItemJson {
   struct App {
     std::string slug;
   };
+  struct Suite {
+    std::int64_t id = 0;
+  };
   std::optional<App> app;
+  std::optional<Suite> check_suite;
   std::int64_t id = 0;
   std::string name;
   std::string status;
@@ -97,6 +101,14 @@ struct GhCheckRunItemJson {
 
 struct GhCheckRunsPageJson {
   std::optional<std::vector<GhCheckRunItemJson>> check_runs;
+};
+
+struct WorkflowRunsPage {
+  struct Run {
+    std::int64_t check_suite_id = 0;
+    std::string path;
+  };
+  std::vector<Run> workflow_runs;
 };
 
 struct ActionsJob {
@@ -1014,11 +1026,34 @@ auto GitHubClient::fetch_check_runs(std::string_view repo, std::string_view head
   for (auto const &page : pages) {
     for (auto const &cr : *page.check_runs) {
       runs.push_back(CheckRun{cr.name, cr.status, cr.conclusion.value_or(""), cr.id,
-                              cr.app && cr.app->slug == "github-actions",
-                              cr.html_url.value_or("")});
+                              cr.app && cr.app->slug == "github-actions", cr.html_url.value_or(""),
+                              cr.check_suite ? cr.check_suite->id : 0});
     }
   }
   return runs;
+}
+
+auto GitHubClient::fetch_workflow_paths(std::string_view repo, std::string_view head_sha) const
+  -> Result<std::map<std::int64_t, std::string>> {
+  auto const listed =
+    gh_retry({"api", "--paginate", "--slurp",
+              "repos/" + std::string(repo)
+                + "/actions/runs?per_page=100&head_sha=" + std::string(head_sha)});
+  if (!listed) {
+    return std::unexpected(listed.error());
+  }
+  constexpr glz::opts kOpts{.error_on_unknown_keys = false};
+  std::vector<detail::WorkflowRunsPage> pages;
+  if (glz::read<kOpts>(pages, *listed)) {
+    return err(ExitCode::api_unavailable, "invalid JSON from actions/runs");
+  }
+  std::map<std::int64_t, std::string> paths;
+  for (auto const &page : pages) {
+    for (auto const &run : page.workflow_runs) {
+      paths[run.check_suite_id] = run.path;
+    }
+  }
+  return paths;
 }
 
 auto GitHubClient::docs_only_verdict(std::string_view repo, std::string_view head_sha,

@@ -7,6 +7,7 @@
 #include <functional>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <ranges>
 #include <string>
 #include <thread>
@@ -70,6 +71,85 @@ auto with_results(std::string const &name, CheckRuns const &runs) -> std::string
 
 auto lists(std::vector<std::string> const &names, std::string const &name) -> bool {
   return std::ranges::find(names, name) != names.end();
+}
+
+// Checks of one name can come from several workflows, and each has to be good by itself. Returns the
+// ones that are not. Asked only when READY is certain otherwise, so it can hold READY back but never
+// give it.
+auto ask_each_workflow(GitHubClient const &gh, std::string const &repo, std::string const &head,
+                       std::vector<std::string> const &names, std::vector<CheckRun> const &runs,
+                       std::function<DocsOnlyVerdict(CheckRun const &)> const &may_skip,
+                       std::vector<std::string> &failed, std::vector<std::string> &not_allowed)
+  -> std::vector<std::string> {
+  std::vector<std::string> not_good;
+  Result<std::map<std::int64_t, std::string>> paths;
+  Result<std::vector<CheckRun>> attempts;
+  for (auto const &name : names) {
+    CheckRuns same_name;
+    auto const add = [&](std::vector<CheckRun> const &from) {
+      for (auto const &run : from) {
+        if (run.name == name && !std::ranges::contains(same_name, run.id, &CheckRun::id)) {
+          same_name.push_back(&run);
+        }
+      }
+    };
+    add(runs);
+    if (std::ranges::all_of(
+          same_name, [&](auto const *run) { return run->suite == same_name.front()->suite; })) {
+      continue;
+    }
+    auto const wait = [&](std::string const &why) {
+      not_good.push_back(name + " (waiting: " + why + ")");
+    };
+    if (std::ranges::any_of(same_name, is_skip)) {
+      // A skip must not hide a failure here either.
+      if (attempts && attempts->empty()) {
+        attempts = gh.fetch_check_runs(repo, head, true);
+      }
+      if (!attempts || attempts->empty()) {
+        wait(attempts ? "GitHub lists no attempts" : attempts.error().message);
+        continue;
+      }
+      add(*attempts);
+    }
+    if (std::ranges::any_of(same_name, &CheckRun::github_actions)) {
+      if (paths && paths->empty()) {
+        paths = gh.fetch_workflow_paths(repo, head);
+      }
+      if (!paths) {
+        wait(paths.error().message);
+        continue;
+      }
+    }
+    std::ranges::sort(same_name, std::ranges::greater{}, &CheckRun::id);
+    std::map<std::string, CheckRuns> workflows;
+    for (auto const *run : same_name) {
+      workflows[run->github_actions ? (*paths)[run->suite]
+                                    : "another app, suite " + std::to_string(run->suite)]
+        .push_back(run);
+    }
+    if (workflows.contains("")) {
+      wait("GitHub does not say which workflow each run is from");
+      continue;
+    }
+    for (auto const &[workflow, check] : workflows) {
+      bool const skip = is_skip(check.front());
+      auto const allowed = skip ? may_skip(*check.front()) : DocsOnlyVerdict::passed;
+      auto const decides = skip ? std::ranges::find_if_not(check, is_skip) : check.begin();
+      if (allowed == DocsOnlyVerdict::passed
+          && (decides == check.end() || (*decides)->conclusion == "success")) {
+        continue;
+      }
+      not_good.push_back((allowed == DocsOnlyVerdict::pending ? "docs-only evidence for " : "")
+                         + with_results(name + " in " + workflow, check));
+      if (allowed == DocsOnlyVerdict::failed) {
+        not_allowed.push_back(not_good.back());
+      } else if (allowed == DocsOnlyVerdict::passed && (*decides)->status == "completed") {
+        failed.push_back(not_good.back());
+      }
+    }
+  }
+  return not_good;
 }
 
 auto run_local_gates(ProcessRunner &runner, std::filesystem::path const &repo_root,
@@ -531,8 +611,29 @@ auto run_pr_ship(ProcessRunner &runner, PrShipOptions const &opts, std::ostream 
       break;
     }
     if (total > 0 && done_n == total && not_started.empty()) {
-      verdict = "GREEN";
-      break;
+      auto const may_skip = [&](CheckRun const &run) {
+        if (opts.docs_only_skip_checks && lists(*opts.docs_only_skip_checks, run.name)) {
+          return run.conclusion == "skipped"
+                   ? gh.docs_only_verdict(repo_res->name_with_owner, head, run)
+                   : DocsOnlyVerdict::failed;
+        }
+        bool const allows = allow_all_skips || lists(cfg.allowed_skips, run.name);
+        list_would_allow = list_would_allow || !allows;
+        return allows ? DocsOnlyVerdict::passed : DocsOnlyVerdict::failed;
+      };
+      auto const not_good = ask_each_workflow(gh, repo_res->name_with_owner, head, names, runs,
+                                              may_skip, failed, not_allowed);
+      if (not_good.empty()) {
+        verdict = "GREEN";
+        break;
+      }
+      out << "pr:ship: several workflows have a check of this name, and each has to pass: "
+          << util::join(not_good, "; ") << '\n';
+      if (!failed.empty() || !not_allowed.empty()) {
+        failed_on_head.insert(failed_on_head.end(), failed.begin(), failed.end());
+        verdict = "RED";
+        break;
+      }
     }
     if (i >= wait_budget || (short_waits && runner.now() >= wait_until)) {
       break;

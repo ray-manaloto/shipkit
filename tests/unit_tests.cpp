@@ -2351,6 +2351,10 @@ jobs:
       std::string conclusion; // Empty for a run that is not finished.
       // From an attempt that was run again. GitHub lists it only with filter=all.
       bool replaced = false;
+      // 0: GitHub does not say it. -1: a check of another app.
+      int workflow = 1;
+      // Its run is started again between two requests, so only the first answer lists it.
+      bool vanishes = false;
     };
     using Names = std::vector<std::string>;
     struct Case {
@@ -2361,6 +2365,8 @@ jobs:
       Names never_says;
       std::optional<Names> docs_only;
       bool allow_skipped = false; // The command line option.
+      int named_late = 0; // GitHub names workflow 0 after so many questions.
+      std::string fails = {}; // The part of a request that GitHub refuses.
     };
     std::string const red = "RED";
     std::string const green = "GREEN";
@@ -2370,6 +2376,8 @@ jobs:
     std::string const by_name = "`[ship] allow_skipped_checks`";
     std::string const required = "`[ship] required_checks`";
     std::string const typo = "no check run on this head has that name";
+    std::string const each = "several workflows have a check of this name, and each has to pass: ";
+    std::string const unread = "waiting: GitHub does not say which workflow";
     std::vector<Case> const cases{
       // The three cases of the issue: an expected skip, an unexpected one, a failure beside one.
       {list,
@@ -2481,7 +2489,146 @@ jobs:
        red,
        {", failed: report (skipped; older run: failure)"},
        {}},
-      // Another workflow run can have a check of the same name. The newer result counts.
+      // One name from two workflows: each has to pass, whichever is newer.
+      {"",
+       {{"ci", "success", false, 1}, {"ci", "failure", false, 2}},
+       red,
+       {"required 1/1 complete\n", each + "ci in .github/workflows/2.yml (failure)\n"},
+       {"no check failed", by_name}},
+      {"",
+       {{"ci", "failure", false, 1}, {"ci", "success", false, 2}},
+       red,
+       {", failed: ci (failure; older run: success)\n"},
+       {}},
+      {"required_checks = [\"ci\"]\n",
+       {{"ci", "success", false, 1}, {"lint", "failure"}, {"ci", "cancelled", false, 2}},
+       red,
+       {each + "ci in .github/workflows/2.yml (cancelled)\n"},
+       {}},
+      {"required_checks = [\"ci\"]\n",
+       {{"ci", "success", false, 1}, {"ci", "", false, 2}},
+       waits,
+       {each + "ci in .github/workflows/2.yml (in_progress)\n"},
+       {}},
+      {"", {{"ci", "success", false, 1}, {"ci", "success", false, 2}}, green, {}, {each}},
+      // Each workflow has the same rule for skips as a single one.
+      {"",
+       {{"bot", "success", false, 1}, {"bot", "skipped", false, 2}},
+       red,
+       {each + "bot in .github/workflows/2.yml (skipped)\n", by_name, "no check failed"},
+       {}},
+      {list, {{"bot", "success", false, 1}, {"bot", "skipped", false, 2}}, green, {}, {each}},
+      {list,
+       {{"bot", "success", false, 1}, {"bot", "skipped", false, 2}, {"bot", "failure", true, 2}},
+       red,
+       {each + "bot in .github/workflows/2.yml (skipped; older run: failure)\n"},
+       {by_name}},
+      {list,
+       {{"bot", "skipped", false, 1}, {"bot", "success", false, 1}, {"bot", "failure", false, 2}},
+       red,
+       {each + "bot in .github/workflows/2.yml (failure)\n"},
+       {}},
+      {list,
+       {{"bot", "success", false, 1}, {"bot", "skipped", false, -1}},
+       red,
+       {each + "bot in another app, suite 101 (skipped)\n"},
+       {by_name},
+       Names{"bot"}},
+      {list,
+       {{"bot", "success", false, 1}, {"bot", "skipped", false, 2}},
+       waits,
+       {each + "docs-only evidence for bot in .github/workflows/2.yml (skipped)\n"},
+       {},
+       Names{"bot"}},
+      // A request that fails is never READY. All attempts are read only for a skip.
+      {"",
+       {{"ci", "success", false, 1}, {"ci", "success", false, 2}},
+       waits,
+       {each + "ci (waiting: ", "HTTP 403"},
+       {},
+       {},
+       false,
+       0,
+       "/actions/runs?"},
+      {"",
+       {{"ci", "success", false, 1}, {"ci", "success", false, 2}},
+       green,
+       {},
+       {each},
+       {},
+       false,
+       0,
+       "filter=all"},
+      {list,
+       {{"bot", "success", false, 1}, {"bot", "skipped", false, 2}},
+       waits,
+       {each + "bot (waiting: ", "HTTP 403"},
+       {},
+       {},
+       false,
+       0,
+       "filter=all"},
+      // In one workflow the newer run replaces the older one, also when that was cancelled.
+      {"", {{"ci", "success"}, {"ci", "cancelled"}}, green, {}, {each}},
+      {"",
+       {{"ci", "success", false, 1}, {"ci", "success", false, 2}, {"ci", "failure", false, 1}},
+       green,
+       {},
+       {each}},
+      // When GitHub does not say which workflow a run is from, wait. It can say so later.
+      {"",
+       {{"ci", "success", false, 1}, {"ci", "success", false, 0}},
+       waits,
+       {each + "ci (" + unread},
+       {}},
+      {"",
+       {{"ci", "success", false, 1}, {"ci", "success", false, 0}},
+       green,
+       {each + "ci (" + unread},
+       {},
+       {},
+       false,
+       1},
+      // A check of another app has no workflow. It counts by itself, and nobody waits for a name.
+      {"", {{"ci", "success", false, 1}, {"ci", "success", false, -1}}, green, {}, {each}},
+      {"",
+       {{"ci", "success", false, -1}, {"ci", "success", false, -2}},
+       green,
+       {},
+       {each},
+       {},
+       false,
+       0,
+       "/actions/runs?"},
+      {"",
+       {{"ci", "success", false, 1}, {"ci", "failure", false, -1}},
+       red,
+       {each + "ci in another app, suite 101 (failure)\n"},
+       {unread}},
+      // A failure counts although its run is started again before the next request (#138).
+      {"",
+       {{"lint", "success", false, 3},
+        {"tests", "failure", false, 2, true},
+        {"deploy", "success", true, 1}},
+       red,
+       {", failed: tests (failure)\n"},
+       {}},
+      {"",
+       {{"deploy", "success", false, 1},
+        {"tests", "failure", false, 2, true},
+        {"lint", "success", false, 3},
+        {"deploy", "success", true, 1}},
+       red,
+       {", failed: tests (failure)\n"},
+       {}},
+      {"required_checks = [\"tests\"]\n",
+       {{"tests", "success", false, 3},
+        {"tests", "failure", false, 2, true},
+        {"tests", "success", true, 1}},
+       red,
+       {each + "tests in .github/workflows/2.yml (failure)\n"},
+       {}},
+      // Another run of the same workflow. The newer result counts.
       {list,
        {{"bot", "skipped"}, {"bot", "failure", true}, {"bot", "success"}},
        red,
@@ -2549,22 +2696,52 @@ jobs:
       // The docs-only option switches off "all" but not the names, and wants its proof.
       {every, {{"ci", "success"}, {"bot", "skipped"}}, red, {"not allowed: bot"}, {}, Names{}},
       {list, {{"ci", "success"}, {"bot", "skipped"}}, green, {"allowed: bot"}, {}, Names{}},
-      {list, {{"bot", "skipped"}}, red, {"not allowed: bot"}, {by_name}, Names{"bot"}},
+      {list, {{"bot", "skipped", false, -1}}, red, {"not allowed: bot"}, {by_name}, Names{"bot"}},
       {list, {{"bot", "skipped"}}, waits, {"no check run yet"}, {}, Names{}, true},
     };
     for (auto const &row : cases) {
       write_file(repo / ".shipkit.toml", "[ship]\n" + row.setting);
       std::string runs;
       std::string latest;
+      std::string later; // The list after the first request.
+      std::string workflows;
+      std::string late_workflows;
+      std::map<std::pair<std::string, int>, std::size_t> rerun_suite;
+      std::map<std::string, int> listed;
+      int lists = 0;
+      int questions = 0;
       auto id = row.runs.size();
       for (auto const &run : row.runs) {
-        auto const json =
-          std::format(R"({{"id":{},"name":"{}","status":"{}","conclusion":{}}})", id--, run.name,
-                      run.conclusion.empty() ? "in_progress" : "completed",
-                      run.conclusion.empty() ? "null" : "\"" + run.conclusion + "\"");
-        runs += (runs.empty() ? "" : ",") + json;
+        // A rerun stays in its suite.
+        auto const suite =
+          run.replaced
+            ? rerun_suite.try_emplace({run.name, run.workflow}, 100 + id).first->second
+            : rerun_suite.insert_or_assign({run.name, run.workflow}, 100 + id).first->second;
+        auto const json = std::format(
+          R"({{"id":{},"app":{{"slug":"{}"}},"check_suite":{{"id":{}}},"name":"{}","status":"{}","conclusion":{}}})",
+          id--, run.workflow < 0 ? "other" : "github-actions", suite, run.name,
+          run.conclusion.empty() ? "in_progress" : "completed",
+          run.conclusion.empty() ? "null" : "\"" + run.conclusion + "\"");
+        auto const add = [](std::string &to, std::string const &item) {
+          to += (to.empty() ? "" : ",") + item;
+        };
+        add(runs, json);
         if (!run.replaced) {
-          latest += (latest.empty() ? "" : ",") + json;
+          ++listed[run.name];
+          add(latest, json);
+          if (!run.vanishes) {
+            add(later, json);
+          }
+        }
+        // One run to a page, and all workflows have the same display name.
+        auto const page = std::format(
+          R"({{"workflow_runs":[{{"check_suite_id":{},"path":".github/workflows/{}.yml","name":"CI"}}]}})",
+          suite, run.workflow);
+        if (run.workflow > 0) {
+          add(workflows, page);
+        }
+        if (run.workflow >= 0) {
+          add(late_workflows, page);
         }
       }
       MockRunner runner;
@@ -2590,9 +2767,20 @@ jobs:
               + head + R"(","mergeCommit":null,"commits":[],"autoMergeRequest":null})",
             "", false};
         }
+        if (!row.fails.empty() && args.contains(row.fails)) {
+          questions += args.contains("/actions/runs?") ? 1 : 0;
+          return {1, "", "gh: Resource not accessible by integration (HTTP 403)", false};
+        }
         if (args.contains("/check-runs")) {
-          return {0, R"({"check_runs":[)" + (args.contains("filter=all") ? runs : latest) + "]}",
-                  "", false};
+          auto const &list = lists++ == 0 ? latest : later;
+          return {0, R"({"check_runs":[)" + (args.contains("filter=all") ? runs : list) + "]}", "",
+                  false};
+        }
+        if (args.contains("/actions/runs?")) {
+          expect(args.contains("--paginate") && args.contains("head_sha=" + head)) << args;
+          bool const names_all = row.named_late > 0 && questions >= row.named_late;
+          ++questions;
+          return {0, "[" + (names_all ? late_workflows : workflows) + "]", "", false};
         }
         return {0, "[]", "", false};
       };
@@ -2615,6 +2803,10 @@ jobs:
                                            : shipkit::ExitCode::timeout))
           << label;
       }
+      expect(questions == 0
+             || std::ranges::any_of(listed | std::views::values, [](int n) { return n > 1; }))
+        << "needless question\n"
+        << label;
       for (auto const &part : row.says) {
         expect(text.contains(part)) << part << " is missing in\n" << label;
       }

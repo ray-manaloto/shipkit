@@ -210,6 +210,13 @@ A listed name that no check has gives a warning. The other way is to name the ch
 `required_checks`; then no other check counts. Required checks in a GitHub ruleset come before that list.
 Both lists are read from the branch being shipped, so review a pull request that changes them with care.
 
+Different workflows can have a check of the same name. Before READY, `pr ship` asks for each of these workflows:
+its newest run has to pass by the same rules, and `pr ship` names the workflow that failed or that it waits for.
+It also waits while GitHub does not say which workflow a run belongs to. A newer run of the same workflow replaces
+an older one, for example a pull request run an older push run. Not promised: a check that is being run again and
+that GitHub does not list yet can be missed, so READY can come too early then
+([#138](https://github.com/ray-manaloto/shipkit/issues/138)).
+
 Shipkit checks Herdr tabs and local agent processes immediately before removing a worktree.
 An occupied worktree or an incomplete scan stops removal. When an agent lands its own
 worktree, a separate Herdr terminal in the main checkout closes the calling tab, scans again, and completes removal.

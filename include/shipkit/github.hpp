@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <ostream>
 #include <string>
@@ -62,6 +63,7 @@ struct CheckRun {
   std::int64_t id = 0;
   bool github_actions = false;
   std::string url = {};
+  std::int64_t suite = 0;
 };
 
 struct PrInfo {
@@ -135,6 +137,10 @@ public:
   [[nodiscard]] auto fetch_check_runs(std::string_view repo, std::string_view head_sha,
                                       bool with_replaced = false) const
     -> Result<std::vector<CheckRun>>;
+
+  /// The workflow file of each check suite of a commit.
+  [[nodiscard]] auto fetch_workflow_paths(std::string_view repo, std::string_view head_sha) const
+    -> Result<std::map<std::int64_t, std::string>>;
 
   [[nodiscard]] auto docs_only_verdict(std::string_view repo, std::string_view head_sha,
                                        CheckRun const &check) const -> DocsOnlyVerdict;
