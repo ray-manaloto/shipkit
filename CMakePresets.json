@@ -1,6 +1,6 @@
 {
   "version": 10,
-  "include": ["cmake/presets/shipkit.json"],
+  "include": ["cmake/presets/checks.json"],
   "cmakeMinimumRequired": {
     "major": 3,
     "minor": 31,

@@ -15,6 +15,17 @@ add_test(
 )
 set_tests_properties(shipkit-vcpkg-upgrade PROPERTIES TIMEOUT 60)
 
+# The program itself, also where the self-landing test lacks its tools. The audit only reads, and / is no repository.
+add_test(NAME shipkit-version COMMAND shipkit --version)
+add_test(NAME shipkit-refusal COMMAND shipkit worktree audit)
+set_tests_properties(
+  shipkit-refusal
+  PROPERTIES
+    WORKING_DIRECTORY /
+    PASS_REGULAR_EXPRESSION "git worktree list --porcelain"
+    FAIL_REGULAR_EXPRESSION "Sanitizer;runtime error:"
+)
+
 if(SHIPKIT_SANITIZER STREQUAL "rtsan")
   add_executable(shipkit-realtime realtime.cpp)
   target_link_libraries(shipkit-realtime PRIVATE shipkit::shipkit)

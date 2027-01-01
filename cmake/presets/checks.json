@@ -1,0 +1,368 @@
+{
+  "version": 10,
+  "include": ["shipkit.json"],
+  "configurePresets": [
+    {
+      "name": "sk-check",
+      "hidden": true,
+      "inherits": "sk-base",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/host-triplet.cmake"
+    },
+    {
+      "name": "sk-tsan",
+      "hidden": true,
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "SHIPKIT_SANITIZER": "tsan",
+        "SHIPKIT_HARDENING": "debug"
+      }
+    },
+    {
+      "name": "sk-coverage",
+      "$comment": "No compiler cache: Clang writes the folder for the counters into the object file, so a cached one counts for another build.",
+      "hidden": true,
+      "inherits": "sk-debug",
+      "cacheVariables": {
+        "CMAKE_CXX_FLAGS_DEBUG": "-g --coverage",
+        "CMAKE_EXE_LINKER_FLAGS_DEBUG": "--coverage",
+        "CMAKE_CXX_COMPILER_LAUNCHER": ""
+      }
+    },
+    {
+      "name": "linux-gcc16-asan",
+      "inherits": ["sk-linux", "sk-asan", "sk-check"],
+      "cacheVariables": {
+        "SHIPKIT_COMPILER": "gcc16"
+      }
+    },
+    {
+      "name": "linux-gcc16-tsan",
+      "inherits": ["sk-linux", "sk-tsan", "sk-check"],
+      "cacheVariables": {
+        "SHIPKIT_COMPILER": "gcc16"
+      }
+    },
+    {
+      "name": "linux-gcc16-coverage",
+      "$comment": "In strict mode (-std=c++26) GCC does not treat execve as built in and loses the counters of a child between fork and execve.",
+      "inherits": ["sk-linux", "sk-coverage", "sk-check"],
+      "cacheVariables": {
+        "SHIPKIT_COMPILER": "gcc16",
+        "COVERAGE_COMMAND": "gcov-16",
+        "CMAKE_CXX_STANDARD": "26",
+        "CMAKE_CXX_STANDARD_REQUIRED": true,
+        "CMAKE_CXX_EXTENSIONS": true
+      }
+    },
+    {
+      "name": "linux-clang23-asan",
+      "inherits": ["sk-linux", "sk-asan", "sk-check"],
+      "cacheVariables": {
+        "SHIPKIT_COMPILER": "clang23"
+      }
+    },
+    {
+      "name": "linux-clang23-tsan",
+      "inherits": ["sk-linux", "sk-tsan", "sk-check"],
+      "cacheVariables": {
+        "SHIPKIT_COMPILER": "clang23"
+      }
+    },
+    {
+      "name": "linux-clang23-coverage",
+      "inherits": ["sk-linux", "sk-coverage", "sk-check"],
+      "cacheVariables": {
+        "SHIPKIT_COMPILER": "clang23",
+        "COVERAGE_COMMAND": "llvm-cov-23 gcov"
+      }
+    },
+    {
+      "name": "appleclang-asan",
+      "inherits": ["sk-macos", "sk-asan", "sk-check"],
+      "cacheVariables": {
+        "SHIPKIT_COMPILER": "appleclang"
+      }
+    },
+    {
+      "name": "appleclang-tsan",
+      "inherits": ["sk-macos", "sk-tsan", "sk-check"],
+      "cacheVariables": {
+        "SHIPKIT_COMPILER": "appleclang"
+      }
+    },
+    {
+      "name": "appleclang-coverage",
+      "inherits": ["sk-macos", "sk-coverage", "sk-check"],
+      "cacheVariables": {
+        "SHIPKIT_COMPILER": "appleclang",
+        "COVERAGE_COMMAND": "xcrun llvm-cov gcov"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "linux-gcc16-asan",
+      "configurePreset": "linux-gcc16-asan"
+    },
+    {
+      "name": "linux-gcc16-tsan",
+      "configurePreset": "linux-gcc16-tsan"
+    },
+    {
+      "name": "linux-gcc16-coverage",
+      "configurePreset": "linux-gcc16-coverage"
+    },
+    {
+      "name": "linux-clang23-asan",
+      "configurePreset": "linux-clang23-asan"
+    },
+    {
+      "name": "linux-clang23-tsan",
+      "configurePreset": "linux-clang23-tsan"
+    },
+    {
+      "name": "linux-clang23-coverage",
+      "configurePreset": "linux-clang23-coverage"
+    },
+    {
+      "name": "appleclang-asan",
+      "configurePreset": "appleclang-asan"
+    },
+    {
+      "name": "appleclang-tsan",
+      "configurePreset": "appleclang-tsan"
+    },
+    {
+      "name": "appleclang-coverage",
+      "configurePreset": "appleclang-coverage"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "checks-asan",
+      "$comment": "The last options are the defaults again, so that a caller cannot turn a finding into a pass. A caller that sets log_path reads the reports itself.",
+      "hidden": true,
+      "inherits": "checks",
+      "environment": {
+        "ASAN_OPTIONS": "detect_leaks=1:$penv{ASAN_OPTIONS}:halt_on_error=1:exitcode=1",
+        "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1:$penv{UBSAN_OPTIONS}:exitcode=1"
+      }
+    },
+    {
+      "name": "checks-tsan",
+      "hidden": true,
+      "inherits": "checks",
+      "environment": {
+        "TSAN_OPTIONS": "second_deadlock_stack=1:$penv{TSAN_OPTIONS}:exitcode=66"
+      }
+    },
+    {
+      "name": "linux-gcc16-asan",
+      "configurePreset": "linux-gcc16-asan",
+      "inherits": "checks-asan"
+    },
+    {
+      "name": "linux-gcc16-tsan",
+      "configurePreset": "linux-gcc16-tsan",
+      "inherits": "checks-tsan"
+    },
+    {
+      "name": "linux-gcc16-coverage",
+      "configurePreset": "linux-gcc16-coverage",
+      "inherits": "checks"
+    },
+    {
+      "name": "linux-clang23-asan",
+      "configurePreset": "linux-clang23-asan",
+      "inherits": "checks-asan"
+    },
+    {
+      "name": "linux-clang23-tsan",
+      "configurePreset": "linux-clang23-tsan",
+      "inherits": "checks-tsan"
+    },
+    {
+      "name": "linux-clang23-coverage",
+      "configurePreset": "linux-clang23-coverage",
+      "inherits": "checks"
+    },
+    {
+      "name": "appleclang-asan",
+      "$comment": "Apple's AddressSanitizer has no leak check and stops every program at detect_leaks=1.",
+      "configurePreset": "appleclang-asan",
+      "inherits": "checks-asan",
+      "environment": {
+        "ASAN_OPTIONS": "detect_leaks=0:$penv{ASAN_OPTIONS}:halt_on_error=1:exitcode=1"
+      }
+    },
+    {
+      "name": "appleclang-tsan",
+      "$comment": "The tests take 50 minutes on a hosted runner. The limit only ends a run that hangs.",
+      "configurePreset": "appleclang-tsan",
+      "inherits": "checks-tsan",
+      "execution": {
+        "timeout": 4500
+      }
+    },
+    {
+      "name": "appleclang-coverage",
+      "configurePreset": "appleclang-coverage",
+      "inherits": "checks"
+    }
+  ],
+  "workflowPresets": [
+    {
+      "name": "linux-gcc16-asan",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "linux-gcc16-asan"
+        },
+        {
+          "type": "build",
+          "name": "linux-gcc16-asan"
+        },
+        {
+          "type": "test",
+          "name": "linux-gcc16-asan"
+        }
+      ]
+    },
+    {
+      "name": "linux-gcc16-tsan",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "linux-gcc16-tsan"
+        },
+        {
+          "type": "build",
+          "name": "linux-gcc16-tsan"
+        },
+        {
+          "type": "test",
+          "name": "linux-gcc16-tsan"
+        }
+      ]
+    },
+    {
+      "name": "linux-gcc16-coverage",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "linux-gcc16-coverage"
+        },
+        {
+          "type": "build",
+          "name": "linux-gcc16-coverage"
+        },
+        {
+          "type": "test",
+          "name": "linux-gcc16-coverage"
+        }
+      ]
+    },
+    {
+      "name": "linux-clang23-asan",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "linux-clang23-asan"
+        },
+        {
+          "type": "build",
+          "name": "linux-clang23-asan"
+        },
+        {
+          "type": "test",
+          "name": "linux-clang23-asan"
+        }
+      ]
+    },
+    {
+      "name": "linux-clang23-tsan",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "linux-clang23-tsan"
+        },
+        {
+          "type": "build",
+          "name": "linux-clang23-tsan"
+        },
+        {
+          "type": "test",
+          "name": "linux-clang23-tsan"
+        }
+      ]
+    },
+    {
+      "name": "linux-clang23-coverage",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "linux-clang23-coverage"
+        },
+        {
+          "type": "build",
+          "name": "linux-clang23-coverage"
+        },
+        {
+          "type": "test",
+          "name": "linux-clang23-coverage"
+        }
+      ]
+    },
+    {
+      "name": "appleclang-asan",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "appleclang-asan"
+        },
+        {
+          "type": "build",
+          "name": "appleclang-asan"
+        },
+        {
+          "type": "test",
+          "name": "appleclang-asan"
+        }
+      ]
+    },
+    {
+      "name": "appleclang-tsan",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "appleclang-tsan"
+        },
+        {
+          "type": "build",
+          "name": "appleclang-tsan"
+        },
+        {
+          "type": "test",
+          "name": "appleclang-tsan"
+        }
+      ]
+    },
+    {
+      "name": "appleclang-coverage",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "appleclang-coverage"
+        },
+        {
+          "type": "build",
+          "name": "appleclang-coverage"
+        },
+        {
+          "type": "test",
+          "name": "appleclang-coverage"
+        }
+      ]
+    }
+  ]
+}
