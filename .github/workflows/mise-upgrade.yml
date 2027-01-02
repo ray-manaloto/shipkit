@@ -110,7 +110,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
       - name: Open or update the pull request
         if: ${{ !inputs.recover_sha }}
-        uses: jdx/mise-action/upgrade@186c1e6956aee58542de6e7351b962c1cfdb5f59 # v5.9.0
+        uses: jdx/mise-action/upgrade@bc30249b41c81d3b2b854c6d75811b645312ae9f # v5.9.1
         env:
           MISE_NO_HOOKS: "1"
           ACTIONS_ID_TOKEN_REQUEST_URL: ""
