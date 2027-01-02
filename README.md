@@ -289,6 +289,11 @@ began on with a detached HEAD. `git status` in the worktree says how to finish o
 that, and `git bisect reset` a bisect. `worktree rm --force` prints the ids of that stash and that commit before
 it removes the worktree. `git branch <new name> <id>` keeps one.
 
+They also refuse when a file differs that `git status` was told to leave out, with
+`git update-index --assume-unchanged` or `--skip-worktree`. The message names up to three such files. Marked files
+that are unchanged or missing, as in a sparse checkout, do not matter. `git ls-files -v` shows the marks.
+`worktree rm --force` deletes such edits, like all other changes outside the plans, and does not name them.
+
 Shipkit reports plain terminals using the worktree. Move their shell to another directory or close them before retrying. Before retiring agent tabs or saving plans, Shipkit checks the registered worktree, Git locks, directory permissions and, for unforced Git removal, cleanliness and submodules.
 
 `--force-live-tabs` saves the named tabs' resume IDs in the Shipkit state directory before interrupting and closing them.

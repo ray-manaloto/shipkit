@@ -821,8 +821,55 @@ auto lock_age(std::filesystem::path const &path) -> std::string {
   return std::to_string(secs) + "s old";
 }
 
+// `entries` are lines of `ls-files --stage -z` for files with a mark that tells Git not to look for
+// edits. Here Git compares them all the same, in an index of our own: it has neither the marks nor
+// the file times, so Git reads every file, and the index of the worktree stays as it is.
+auto check_hidden_edits(GitClient const &git, std::filesystem::path const &root,
+                        std::string const &entries) -> Result<void> {
+  if (entries.empty()) {
+    return {};
+  }
+  std::error_code ec;
+  util::detail::StagingFolder const folder(std::filesystem::temp_directory_path(ec));
+  if (ec || !folder.ready()) {
+    return err(ExitCode::refused,
+               "cannot look for hidden edits: " + (ec ? ec.message() : folder.ready().error()));
+  }
+  ProcessResult edited;
+  for (auto const &args : std::initializer_list<std::vector<std::string>>{
+         {"update-index", "-z", "--index-info"},
+         {"update-index", "-q", "--refresh"}, // With -q, a file that differs is no failure.
+         // Without -z, Git quotes unusual names, so that each one is a line that can be printed.
+         {"diff-files", "--name-only"}}) {
+    // ignoreStat would set the mark again. The others can run a hook or write to the Git folder.
+    std::vector<std::string> all{"-c", "core.ignoreStat=false", "-c", "core.hooksPath=/dev/null",
+                                 "-c", "core.fsmonitor=false",  "-c", "core.splitIndex=false"};
+    all.insert(all.end(), args.begin(), args.end());
+    edited = git.run_raw(std::move(all), args.back() == "--index-info" ? entries : "", root,
+                         {{"GIT_INDEX_FILE", (folder.path() / "index").string()}});
+    // diff-files leaves out a file that it cannot look at, and only prints why.
+    if (edited.exit_code != 0 || (args.front() == "diff-files" && !edited.stderr_str.empty())) {
+      return err(ExitCode::refused, "cannot look for hidden edits in " + root.string() + ": "
+                                      + util::truncate_for_error(edited.stderr_str));
+    }
+  }
+  if (edited.stdout_str.empty()) {
+    return {};
+  }
+  auto names = util::split_lines(edited.stdout_str);
+  std::size_t const more = names.size() > 3 ? names.size() - 3 : 0;
+  names.resize(names.size() - more);
+  return err(
+    ExitCode::refused,
+    root.string() + " has edits that git status does not show, because the files are marked: "
+      + util::join(names, ", ") + (more > 0 ? " and " + std::to_string(more) + " more" : "")
+      + ". To see them there, run git update-index --no-assume-unchanged <file> or "
+        "git update-index --no-skip-worktree <file>");
+}
+
 auto preflight_retirement(GitClient const &git, ProcessRunner &runner,
-                          std::filesystem::path const &root, bool force) -> Result<void> {
+                          std::filesystem::path const &root, bool force, bool saves_plans)
+  -> Result<void> {
   auto entries = git.list_worktrees();
   if (!entries || entries->empty()) {
     return err(ExitCode::refused, "cannot list the registered worktrees: "
@@ -923,24 +970,44 @@ auto preflight_retirement(GitClient const &git, ProcessRunner &runner,
       return err(ExitCode::refused,
                  "cannot inspect submodule administration directory: " + ec.message());
     }
-    auto index = git.git({"ls-files", "--stage", "-z"}, {}, root);
+    // With -v, the mark of the file and a space come first.
+    auto index = git.git({"ls-files", "-v", "--stage", "-z"}, {}, root);
     if (!index) {
       return std::unexpected(index.error());
     }
+    std::string marked;
     for (auto bytes : std::views::split(*index, '\0')) {
       std::string_view entry(bytes.begin(), bytes.end());
-      if (!entry.starts_with("160000 ")) {
-        continue;
+      if (entry.empty()) {
+        continue; // After the last one.
       }
       auto tab = entry.find('\t');
-      if (tab == entry.npos || tab + 1 == entry.size()) {
-        return err(ExitCode::refused, "cannot read submodule path from Git index");
+      if (tab == entry.npos || tab < 2 || tab + 1 == entry.size()) {
+        return err(ExitCode::refused, "cannot read a path from the Git index");
+      }
+      // assume-unchanged is a small letter, skip-worktree an S. Submodules are checked below, and
+      // git status shows a merge conflict (a stage other than 0) in any case.
+      bool const hides = entry.front() == 'S' || (entry.front() >= 'a' && entry.front() <= 'z');
+      entry.remove_prefix(2);
+      tab -= 2;
+      if (!entry.starts_with("160000 ")) {
+        auto const name = entry.substr(tab + 1);
+        // Marked files in `.planning` are saved with the plans or refused there. A file that is
+        // not there, as in a sparse checkout, holds no edit.
+        if (hides && entry.substr(0, tab).ends_with(" 0")
+            && !(saves_plans && name.starts_with(".planning/"))
+            && std::filesystem::symlink_status(root / name, ec).type()
+                 != std::filesystem::file_type::not_found) {
+          marked.append(entry).push_back('\0');
+        }
+        continue;
       }
       if (std::filesystem::exists(root / entry.substr(tab + 1) / ".git", ec) || ec) {
         return err(ExitCode::refused,
                    "cannot remove a worktree with a populated or unreadable submodule gitlink");
       }
     }
+    return check_hidden_edits(git, root, marked);
   }
   return {};
 }
@@ -996,7 +1063,8 @@ auto GitClient::worktree_remove(std::filesystem::path const &wt_dir, bool force,
     return tracked_planning_files(*this, wt_dir);
   };
   auto preflight = [&]() -> Result<void> {
-    if (auto ready = preflight_retirement(*this, runner_, wt_dir, force); !ready) {
+    if (auto ready = preflight_retirement(*this, runner_, wt_dir, force, plan_archive.has_value());
+        !ready) {
       return ready;
     }
     if (plan_archive) {
@@ -1036,7 +1104,7 @@ auto GitClient::worktree_remove(std::filesystem::path const &wt_dir, bool force,
       return refuse_plans(saved.error());
     }
     // The worktree, the branch and the plans can also change while we save.
-    auto ready = preflight_retirement(*this, runner_, wt_dir, force);
+    auto ready = preflight_retirement(*this, runner_, wt_dir, force, true);
     ready = ready && verify ? verify() : ready;
     if (!ready) {
       return refuse(ready.error());
